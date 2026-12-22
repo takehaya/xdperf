@@ -298,11 +298,11 @@ DPDK 系のステートフル負荷ツール (TRex ASTF、WARP17、dperf) はい
 | 項目 | 範囲 |
 |---|---|
 | L3 / L2 | クライアントと同じ (IPv4 または IPv6、任意で 802.1Q)。受信側 NIC の rx-vlan-offload / veth hwaccel でタグが剥がれたフレームも受け付け、返信にタグを押し戻す |
-| 待ち受け | `--tcp-listen [ip]:port` の 1 ポート。IP を省略 (`:5201`) すると IPv4 の全アドレス、`[::]:5201` で IPv6 の全アドレス。`--tcp-listen 10.0.0.2:5201` のように指定すれば宛先アドレスも一致条件に入る |
+| 待ち受け | `--tcp-listen [ip]:port[,port\|lo-hi...]`（64K ビットのポートビットマップで単一・複数・範囲ポートに対応）。IP を省略 (`:5201`) すると IPv4 の全アドレス、`[::]:5201` で IPv6 の全アドレス。`--tcp-listen 10.0.0.2:80,443,5201-5216` のように指定すれば宛先アドレスも一致条件に入る |
 | 方向 | クライアント→サーバの一方向データ。受けたデータは捨てる。サーバからデータは送らない (固定レスポンス送信は将来) |
 | ACK | 既定は 1 セグメントごとに ACK (`--tcp-ack-every 1`)。N を指定すると N セグメントごと。PSH / FIN 付き、順序外、重複セグメントには即 ACK |
 | ウィンドウ | SYN-ACK / ACK で常に 65535 を広告。クライアントが SYN で Window Scale を提示していれば WS=7 (約 8MB) を返す。データは捨てるので実質無制限 |
-| オプション | SYN-ACK に MSS と (提示があれば) Window Scale。SACK / Timestamps は返さないので、Linux クライアントはそれらを無効にして動く |
+| オプション | SYN-ACK に MSS と (提示があれば) Window Scale / RFC 7323 Timestamps。Timestamps 交渉時は非 RST 応答へエコーし PAWS (`paws_drops`) を検査する。SACK は返さない |
 | 再送 | 自前のタイマーを持たない。SYN-ACK と FIN+ACK の再送は「相手が再送してきた SYN / FIN に応答する」形で行う (dperf と同じ reactive 方式) |
 | 状態の寿命 | LRU_HASH。Go 側のスイーパが 1 秒ごとに表を舐め、`--tcp-sweep-after` (既定 `max(65 * rto, 2s)`、13 節) より古い LAST_ACK (最終 ACK がロスした) は「閉じた」と数えて削除、同じく古い SYN_RCVD (半開き) は `syn_timeouts` として削除する。それ以外の滞留は LRU 追い出しか、同じ (IP, ポート) からの新しい SYN での再利用で消える。TIME_WAIT は持たない |
 | CPU | attach のみ (worker 不要)。処理は NIC の RSS が振った CPU で行う |
@@ -310,11 +310,11 @@ DPDK 系のステートフル負荷ツール (TRex ASTF、WARP17、dperf) はい
 ### 12.3 データ構造 (src/xdp_tcp_server.h)
 
 ```c
-struct tcp_srv_key {            // (相手の IP, 相手のポート, 自分の IP)。IPv4 は [0] のみ
+struct tcp_srv_key {            // (相手の IP, 相手のポート, 自分の IP, 自分のポート)。IPv4 は [0] のみ
     __u32 addr[4];
     __u32 local[4];             // 待ち受けがワイルドカードでも宛先 IP ごとに別フロー
     __u16 port;
-    __u16 pad;
+    __u16 local_port;           // 複数ポート待ち受け時にポート単位で分離
 };
 
 enum tcp_srv_state { TS_SYN_RCVD = 1, TS_ESTABLISHED, TS_LAST_ACK };
@@ -323,24 +323,28 @@ struct tcp_srv_flow {
     __u32 busy;           // atomic trylock (0=空き、1=処理中または削除済み)
     __u8  state;
     __u8  wscale_ok;      // クライアントが SYN で WS を提示した
+    __u8  ts_ok;          // クライアントが SYN で RFC 7323 Timestamps を提示した
+    __u8  pad8;
     __u16 unacked_segs;   // 最後に ACK を返してから受けたデータセグメント数 (ack_every 用)
+    __u16 pad16;
     __u32 iss, snd_nxt, rcv_nxt;
-    __u32 pad;
+    __u32 ts_recent;      // 直近の相手 TSval (RFC 7323 4.3)
+    __u32 ts_clock;       // 単調増加 1ms クロック
     __u64 bytes_rcvd;
     __u64 last_ns;
 };
 
 struct tcp_srv_cfg {
-    __u16 listen_port, vlan_id;
+    __u16 vlan_id, mss;   // SYN-ACK で広告する MSS
     __u8  vlan_pcp, ip_version, ack_every, any_addr;
-    __u16 mss;            // SYN-ACK で広告する MSS
     __u32 listen_ip[4];
+    __u32 listen_ports[2048]; // 65536-bit ポートビットマップ
 };
 
 struct tcp_srv_stats {  // PERCPU
     __u64 syn_rcvd, synack_sent, accepted, data_segs, bytes_rcvd, acks_sent, dup_acks_sent, out_of_order,
           fin_rcvd, fin_sent, closed, rst_rcvd, recycled, table_full, stray, unexpected, build_errors,
-          rst_sent, reset_est, recycled_est, bad_len, challenge_acks, busy_drops;
+          rst_sent, reset_est, recycled_est, bad_len, challenge_acks, busy_drops, paws_drops;
 };
 ```
 
@@ -382,10 +386,11 @@ TCP の再送に委ねる。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` 
    | SYN 以外 | なし | `stray++` | RST (ACK 付きなら `seq = SEG.ACK`、無ければ `RST|ACK`) |
    | ACK, `ack != snd_nxt` | SYN_RCVD | `unexpected++` | RST (`seq = SEG.ACK`) |
 
-4. 応答は受信フレームをその場で書き換えて XDP_TX する。MAC / IP / ポートの入れ替え、長さ、IPv4 ヘッダチェックサム、
-   TCP チェックサム (擬似ヘッダはパケットの IP ヘッダから計算) は、クライアント RX の ACK 生成と同じ
-   ヘルパ `tcp_reply_inplace` を共有する。SYN-ACK だけ 8 バイトのオプション (MSS、NOP、WS。WS 不要なら NOP×4) を付ける。
-   VLAN 設定時にタグ無しで届いたフレームには `bpf_xdp_adjust_head` でタグを押し戻す。
+4. 応答は受信フレームをその場で書き換えて XDP_TX する。`tcp_srv_reply_map` (PERCPU_ARRAY 1) に応答パラメータを書き、
+   global `__noinline` 関数 `tcp_srv_reply_inplace` に渡すことで verifier 検証を 1 回に抑える。
+   MAC / IP / ポートの入れ替え、長さ、IPv4 ヘッダチェックサム、TCP チェックサムを再計算し、
+   オプション長は定数サイズ 20 / 28 / 32 / 40B (`TCP_SRV_OPT_NONE` / `SYN` / `TS` / `SYN_TS`) で書き込む。
+   VLAN 設定時にタグ無しで届いたフレームには `bpf_xdp_adjust_head` でタグを最後に押し戻す。
 
 クライアント側との組み合わせで 1 点変更した: `xdp_tx_tcp` はこれまで全データセグメントに PSH を付けていたが、
 フローの最後のセグメントにだけ付けるようにした。`--tcp-ack-every N` のとき、末尾の端数セグメントが PSH で即 ACK され、
@@ -436,7 +441,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 
 - 自前の再送タイマーが無いので、相手が再送してこない限り SYN-ACK / FIN+ACK は再送されない。Linux クライアントは
   SYN / FIN を再送するので実用上は問題ない。
-- `--tcp-server` 1 プロセスで 1 待ち受けポート。複数ポートはプロセスを分ける (別デバイスでないと attach が競合する)。
+- `--tcp-listen` でカンマ区切り・範囲指定による複数ポートを 1 プロセスで待ち受けできる (`listen_ports[2048]`)。
 - 固定レスポンス (HTTP 風) の送信、SACK、QinQ、IPv6 拡張ヘッダは未対応。
 - 受信した TCP / IPv4 ヘッダのチェックサムは検証しない (クライアント RX も同じ)。ペイロード全体の和を XDP で取ると
   100G でのレスポンダのコストが数倍になるため。壊れたセグメントを ACK すると相手は再送しないので、バイト数は

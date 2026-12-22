@@ -122,7 +122,7 @@ sudo xdperf run --tcp-server --device eth0 --tcp-listen :5201 --tcp-ack-every 2
 | フラグ | 既定 | 意味 |
 |---|---|---|
 | `--tcp-server` | | XDP レスポンダを有効にする (`--recv` を含意)。`--swap-resp`、`--rx-device` とは併用不可 |
-| `--tcp-listen [ip]:port` | `:5201` | 待ち受け。IP 無しは IPv4 の全アドレス、`[::]:port` は IPv6 の全アドレス |
+| `--tcp-listen [ip]:port[,port\|lo-hi...]` | `:5201` | 待ち受け。カンマ区切りと `lo-hi` 範囲で複数ポート指定可（例: `:80,443,5201-5216`）。IP 無しは IPv4 の全アドレス、`[::]:...` は IPv6 の全アドレス |
 | `--tcp-max-conns` | 262144 | フローテーブル (LRU) の大きさ |
 | `--tcp-ack-every` | 1 | N 個の順序どおりのデータセグメントごとに ACK を返す。PSH / FIN 付き、重複、順序外のセグメントには常に即 ACK |
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |
@@ -143,7 +143,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 - 相手の最終 ACK がロスして LAST_ACK に残ったフローは、Go 側のスイーパが `--tcp-sweep-after` 後に「閉じた」と数えて削除します (`closed_implicit`)。完了しない SYN_RCVD も同様に `syn_timeouts` として削除します。終了時には経過時間に関係なく残りを数えます。
 - 状態の無いセグメント (未知の相手、掃除済み、LRU で追い出された) には RST を返します。Linux クライアントは固まらずにすぐエラーになります。
 - `--tcp-ack-every N` は PSH の無いセグメントを N 個ためてから ACK します。`tcpflow.go` クライアントはフロー最後とウィンドウが埋まるセグメントに PSH を付けるので停滞しませんが、PSH を付けない送信者が N 個未満で送信を止めると、相手の RTO まで ACK が出ません。N は 2〜4 程度に留めてください。
-- SYN-ACK に SACK / Timestamps は付けません。広告ウィンドウは 65535、相手が Window Scale を提示していれば WS=7 を返します (受けたデータは捨てるので実質無制限)。
+- SYN に RFC 7323 Timestamps が付いていれば SYN-ACK と以降の非 RST 応答でエコーし、PAWS 検査を行います（古い TSval は `paws_drops` に数えて現在の ACK を返します）。SACK は返しません。広告ウィンドウは 65535、相手が Window Scale を提示していれば WS=7 を返します (受けたデータは捨てるので実質無制限)。
 - フロー状態は LRU_HASH に置き、各エントリの `busy` に対する non-blocking な atomic trylock で同一フローへの並列更新を防ぎます。別 CPU が処理中のフローに同時に届いたパケットはスピンせず `busy_drops` として落とし、TCP の再送に委ねます（RSS が 4-tuple で同じキューに振る環境では通常 0 です）。
 
 `xdperf-sink` (カーネル TCP) と差し替えて同じ表に並べれば、「経路 (例: Cilium の NodePort) の限界」と「バックエンドの TCP スタックの限界」を切り分けられます。

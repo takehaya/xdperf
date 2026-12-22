@@ -278,16 +278,15 @@ type BpfTcpSrcIp struct {
 }
 
 type BpfTcpSrvCfg struct {
-	_          structs.HostLayout
-	ListenPort uint16
-	VlanId     uint16
-	VlanPcp    uint8
-	IpVersion  uint8
-	AckEvery   uint8
-	AnyAddr    uint8
-	Mss        uint16
-	Pad        uint16
-	ListenIp   [4]uint32
+	_           structs.HostLayout
+	VlanId      uint16
+	Mss         uint16
+	VlanPcp     uint8
+	IpVersion   uint8
+	AckEvery    uint8
+	AnyAddr     uint8
+	ListenIp    [4]uint32
+	ListenPorts [2048]uint32
 }
 
 type BpfTcpSrvFlow struct {
@@ -295,21 +294,46 @@ type BpfTcpSrvFlow struct {
 	Busy        uint32
 	State       uint8
 	WscaleOk    uint8
+	TsOk        uint8
+	Pad8        uint8
 	UnackedSegs uint16
+	Pad16       uint16
 	Iss         uint32
 	SndNxt      uint32
 	RcvNxt      uint32
-	Pad         uint32
+	TsRecent    uint32
+	TsClock     uint32
 	BytesRcvd   uint64
 	LastNs      uint64
 }
 
 type BpfTcpSrvKey struct {
-	_     structs.HostLayout
-	Addr  [4]uint32
-	Local [4]uint32
-	Port  uint16
-	Pad   uint16
+	_         structs.HostLayout
+	Addr      [4]uint32
+	Local     [4]uint32
+	Port      uint16
+	LocalPort uint16
+}
+
+type BpfTcpSrvReply struct {
+	_         structs.HostLayout
+	Seq       uint32
+	Ack       uint32
+	Tsval     uint32
+	Tsecr     uint32
+	L3Off     uint32
+	Mss       uint16
+	VlanId    uint16
+	Flags     uint8
+	OptKind   uint8
+	Wscale    uint8
+	IpVersion uint8
+	PushVlan  uint8
+	VlanPcp   uint8
+	OptWs     uint8
+	OptHasTs  uint8
+	OptTsval  uint32
+	Pad       uint32
 }
 
 type BpfTcpSrvStats struct {
@@ -337,6 +361,7 @@ type BpfTcpSrvStats struct {
 	BadLen        uint64
 	ChallengeAcks uint64
 	BusyDrops     uint64
+	PawsDrops     uint64
 }
 
 type BpfTcpStats struct {
@@ -525,6 +550,7 @@ type BpfMapSpecs struct {
 	TcpSrcIpMap     *ebpf.MapSpec `ebpf:"tcp_src_ip_map"`
 	TcpSrvCfgMap    *ebpf.MapSpec `ebpf:"tcp_srv_cfg_map"`
 	TcpSrvFlowMap   *ebpf.MapSpec `ebpf:"tcp_srv_flow_map"`
+	TcpSrvReplyMap  *ebpf.MapSpec `ebpf:"tcp_srv_reply_map"`
 	TcpSrvStatsMap  *ebpf.MapSpec `ebpf:"tcp_srv_stats_map"`
 	TcpStatsMap     *ebpf.MapSpec `ebpf:"tcp_stats_map"`
 	TcpTemplateMap  *ebpf.MapSpec `ebpf:"tcp_template_map"`
@@ -603,6 +629,7 @@ type BpfMaps struct {
 	TcpSrcIpMap     *ebpf.Map `ebpf:"tcp_src_ip_map"`
 	TcpSrvCfgMap    *ebpf.Map `ebpf:"tcp_srv_cfg_map"`
 	TcpSrvFlowMap   *ebpf.Map `ebpf:"tcp_srv_flow_map"`
+	TcpSrvReplyMap  *ebpf.Map `ebpf:"tcp_srv_reply_map"`
 	TcpSrvStatsMap  *ebpf.Map `ebpf:"tcp_srv_stats_map"`
 	TcpStatsMap     *ebpf.Map `ebpf:"tcp_stats_map"`
 	TcpTemplateMap  *ebpf.Map `ebpf:"tcp_template_map"`
@@ -642,6 +669,7 @@ func (m *BpfMaps) Close() error {
 		m.TcpSrcIpMap,
 		m.TcpSrvCfgMap,
 		m.TcpSrvFlowMap,
+		m.TcpSrvReplyMap,
 		m.TcpSrvStatsMap,
 		m.TcpStatsMap,
 		m.TcpTemplateMap,
