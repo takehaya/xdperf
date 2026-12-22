@@ -103,7 +103,7 @@ func newApp(version string) *cli.App {
 			Name:   "count, c",
 			EnvVar: "XDPERF_COUNT",
 			Usage: "TX worker frame limit (e.g., 100k, 1m); mixed TCP may finish earlier. " +
-				"With --infinite, sets the packet pool size when packet variants are present (omit for TCP-only sets). " +
+				"With --infinite, sets the packet pool size when packet variants are present (rejected for TCP-only sets). " +
 				"Finite TCP-only sets may omit count and duration.",
 		},
 		cli.DurationFlag{
@@ -135,7 +135,7 @@ func newApp(version string) *cli.App {
 		cli.BoolFlag{
 			Name:   "infinite",
 			EnvVar: "XDPERF_INFINITE",
-			Usage:  "enable infinite mode: send until interrupted, at maximum speed unless the plugin sets a schedule (drains TCP flows cleanly). Requires --send",
+			Usage:  "enable infinite mode: send until interrupted (or all TCP flows complete), at maximum speed unless the plugin sets a schedule (drains TCP flows cleanly). Requires --send",
 		},
 		cli.IntFlag{
 			Name:   "batch-size",

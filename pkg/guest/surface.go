@@ -215,7 +215,7 @@ type GeneratorCleanupResponse struct {
 // Destinations may differ between groups. Byte slices serialize as base64 JSON.
 type TCPFlowVariant struct {
 	// Connections repeats the Flows slots: nil = once, positive = total attempts,
-	// zero = until --duration. Ports cycle after a quarantine when needed.
+	// zero = until --duration or --infinite. Ports cycle after a quarantine when needed.
 	Connections *uint32 `json:"connections,omitempty"`
 	// CPS limits initial connection attempts per second; zero is closed-loop.
 	CPS uint32 `json:"cps,omitempty"`
@@ -257,17 +257,17 @@ type TCPFlowVariant struct {
 	Flows []TCPFlow `json:"flows"`
 }
 
-// TCPFlow.Bytes is a decimal uint64 string; zero requires --count or --duration.
-// With ResponseBytes, Bytes is the size of each request and zero means no
-// request (a download).
+// TCPFlow.Bytes is a decimal uint64 string; zero requires --count, --duration,
+// or --infinite. With ResponseBytes, Bytes is the size of each request and zero
+// means no request (a download).
 type TCPFlow struct {
 	Bytes string `json:"bytes"`
 	// ResponseBytes is a decimal uint64 string above zero: the peer answers
 	// each request with this many bytes. Empty keeps the one-way upload.
 	ResponseBytes string `json:"response_bytes,omitempty"`
 	// Rounds is the number of request/response rounds: nil = 1, 0 = until
-	// --duration or --count (not with Connections). Requires ResponseBytes;
-	// a download (Bytes "0") has exactly one round.
+	// --duration, --count, or --infinite (not with Connections). Requires
+	// ResponseBytes; a download (Bytes "0") has exactly one round.
 	Rounds *uint32 `json:"rounds,omitempty"`
 }
 

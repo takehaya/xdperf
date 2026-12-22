@@ -249,7 +249,7 @@ At count, the sender skips drain, lingers for 2×RTO, and warns about unfinished
 Finite TCP-only sets need neither count nor duration, and TCP-only duration needs no PPS.
 A zero-byte (unlimited) flow requires count, duration, or `--infinite`.
 Sets containing packets require count, duration, or `--infinite` (with `--count` as the packet Diff pool size); duration with packets requires PPS.
-`--infinite` runs at maximum speed (ignoring `--pps`) until SIGINT/SIGTERM, draining open TCP flows cleanly; TCP-only sets omit `--count`.
+`--infinite` runs at maximum speed (ignoring `--pps`, except when `cps` is set which rejects `--pps`) until SIGINT/SIGTERM or all TCP flows complete, draining open TCP flows cleanly; TCP-only sets reject `--count`.
 PPS limits TX iterations, including TCP iterations that send nothing.
 Mixed mode rejects `--rx-device` and `--swap-resp`.
 The packet Diff pool remains `min(count, 131072 × parallelism)` and count must be at least parallelism when specified.
@@ -590,9 +590,10 @@ Enable infinite mode. In this mode, packets are sent continuously, at maximum sp
 
 **Constraints:**
 - Requires `--send` mode (enabled by default)
-- Requires `--count` to specify the packet pool size
+- Requires `--count` to specify the packet pool size when packet variants are present; rejected for TCP-only sets
 - Cannot be used with `--duration`
-- `--pps` is ignored when the plugin sets no schedule; a plugin schedule still applies and paces the run (and rejects `--pps`)
+- `--pps` is ignored when the plugin sets no schedule; a plugin schedule still applies and paces the run (and rejects `--pps`). TCP variants with `cps` still reject `--pps`
+- In TCP/mixed modes, exits early once all finite TCP flows complete; include an unlimited TCP flow (`bytes: "0"`, `rounds: 0`, or `connections: 0`) to run until SIGINT/SIGTERM
 
 ```shell
 # Infinite mode with 10k packet pool and 4 parallel threads
@@ -728,5 +729,5 @@ in [TCP and mixed modes](#tcp-and-mixed-modes).
 | `--cpu-mode <cpu list>` lists each CPU once | A CPU may not appear twice, also not through overlapping ranges (`0-2,1`) |
 | Plugin name format | Must be `<name>.<language>` unless `--plugin-language` is specified |
 | Plugin schedule excludes `--pps` and `--duration` | The schedule sets the rate; bound the run with `--count` or use `--infinite` |
-| `--infinite` requires `--count` | Packet pool size must be specified |
+| `--infinite` and `--count` | Packet-bearing sets require `--count` as the packet pool size; TCP-only sets reject `--count` |
 | `--infinite` cannot use `--duration` | Duration is not applicable in infinite mode |

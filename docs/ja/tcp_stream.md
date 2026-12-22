@@ -46,7 +46,7 @@ sudo xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin --durati
 全 TCP フローが先に完了すれば count 未満で終了します。
 count に達すると、drain は行わず、短時間の linger の後に未完了フローの警告を出して終了します (失敗したフローも、最後の往復の前に相手が閉じたフローもなければ、終了コードは 0 です)。
 `--duration` とシグナルでは drain で接続を閉じ、この終了処理のフレームは count の対象外です。
-`--infinite` は `--pps` を無視して最高速で送信し、SIGINT/SIGTERM で TCP フローを drain して終了します (TCP のみの集合では `--count` を省略します)。
+`--infinite` は `--pps` を無視して最高速で送信し (ただし `cps` 指定時は `--pps` 併用不可)、SIGINT/SIGTERM を受けるか全 TCP フローが完了するまで動作して接続を drain します (TCP のみの集合では `--count` を指定できません)。
 `--pps` は待機を含む TX イテレーション数の上限で、TCP だけの duration 実行には不要です。
 `--rx-device` と `--swap-resp` は TCP フローと併用できません。
 `--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp` は responder 専用で、`--tcp-server` がなければ明示指定を拒否します (環境変数も同様)。

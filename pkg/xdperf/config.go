@@ -156,10 +156,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("duration must be non-negative")
 	}
 
-	// Infinite mode validation (must be checked before count/duration validation).
-	// Whether --count is required depends on whether the plugin returns packet
-	// variants (which need a diff pool); validateRunBounds checks that after
-	// calling the plugin.
+	// Infinite mode validation. Whether --count is required or rejected depends on
+	// whether the plugin returns packet variants (which need a diff pool);
+	// validateRunBounds checks that after calling the plugin.
 	if c.Infinite {
 		if !c.Sender {
 			return fmt.Errorf("--infinite requires --send to be specified")

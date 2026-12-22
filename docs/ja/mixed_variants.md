@@ -77,7 +77,7 @@ packet 側は有限の重み付き Diff プールを使うため、丸めも生�
 
 `flows[].bytes` は uint64 の十進文字列です。
 `"65536"` のように指定し、CLI の `1g` のような接尾辞は使えません。
-`"0"` は `--count` または `--duration` が必要な無制限フローです。
+`"0"` は `--count`、`--duration`、または `--infinite` が必要な無制限フローです。
 フロー番号は TCP バリアント順、各 `flows` 配列順に割り当て、送信元ポートは `tcp_port_base + フロー番号` (省略時の先頭は 10000) になります。
 全フローでポートを共有せず、ポート範囲は 65535 以下に収めます。
 
@@ -102,7 +102,7 @@ packet 側は有限の重み付き Diff プールを使うため、丸めも生�
 | `tcp_flow.encapsulation` | トンネルの内側 L3/L4 オフセットと、外側の長さ、IPv4/UDP チェックサムの修正表。明示的な base_packet が必要 |
 | `tcp_flow.timestamps` | `true` で SYN に Timestamps を提示する。合意した相手だけに以後も付け、TSval、TSecr、PAWS はエンジンが管理する。RTO の動的推定は行わない |
 | `tcp_flow.payload_pattern` | 最大 256 バイトの base64 列。64 bit のストリーム位置に合わせて繰り返し、再送でも同じ位置の内容を生成する。省略と全ゼロはゼロペイロード経路を使う |
-| `tcp_flow.flows[].response_bytes` / `rounds` | リクエスト/レスポンスの往復。`response_bytes` は 0 より大きい十進文字列で、指定時の `bytes` はリクエスト 1 回あたりのバイト数。`rounds` は省略時に 1、0 は `--duration` または `--count` の上限までの繰り返し。`bytes: "0"` はリクエストなしのダウンロードで、指定可能な `rounds` は 1 のみ |
+| `tcp_flow.flows[].response_bytes` / `rounds` | リクエスト/レスポンスの往復。`response_bytes` は 0 より大きい十進文字列で、指定時の `bytes` はリクエスト 1 回あたりのバイト数。`rounds` は省略時に 1、0 は `--duration`、`--count`、または `--infinite` までの繰り返し。`bytes: "0"` はリクエストなしのダウンロードで、指定可能な `rounds` は 1 のみ |
 | `tcp_flow.close` / `response_until_fin` / `response_timeout_ms` | 往復するバリアントの設定。`close` は `client` (既定) または `server`。`response_until_fin` は相手の FIN までを 1 回の応答として扱う設定で、`response_bytes` と `rounds` は指定不可。`response_timeout_ms` は省略時に 10000。往復しないバリアントでは指定不可。詳細は [tcp_stream.md](tcp_stream.md#リクエストとレスポンスの往復) を参照 |
 | `variable_params` | tcp_flow の子ではなくバリアント直下に置く。明示的な base_packet が必要。内側送信元 IP のバイト部分範囲だけを、起動時にフローごとに一度評価する |
 | `checksums` | TCP バリアントでは使用できない。TCP と IP のチェックサムはエンジンが生成する |
@@ -193,8 +193,8 @@ SYN、データ、FIN、再送、プローブ、RST を含み、idle、build 失
 TCP だけの場合は packet 用のベースパケットと Diff を初期化せず、すべての送信機会を TCP に配分します。
 TCP だけなら `--duration` に `--pps` は不要です。
 packet を含む集合で時間指定する場合は `--count` を省き、`--duration` と `--pps` を指定します。
-packet を含む集合では Diff プールを初期化するため `--count` または `--duration` が必要です (`--infinite` では `--count` で Diff プール長を指定し、`--pps` は無視してシグナルまで送信します)。
-TCP のみの集合で `--infinite` を使う場合は Diff プールが無いため `--count` を省略します。
+packet を含む集合では Diff プールを初期化するため `--count` または `--duration` が必要です (`--infinite` では `--count` で Diff プール長を指定し、`--pps` は無視してシグナルを受けるか全 TCP フローが完了するまで送信します。`cps` 指定時は `--pps` を拒否します)。
+TCP のみの集合で `--infinite` を使う場合は Diff プールが無いため `--count` を指定できません。
 混合の `--pps` は TX イテレーション数の上限であり、実際の送信フレーム数ではありません。
 `--count` を指定する場合は worker 数以上である必要があります。
 
