@@ -42,7 +42,6 @@ func decimalUint64(s string) (uint64, error) {
 
 type mixedGroup struct {
 	weight, first, count uint32
-	templateFirst        uint32
 	variant              guest.PacketVariant
 	window, mss          int
 	rto                  time.Duration
@@ -172,7 +171,6 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 	if set.TCPPortBase != 0 {
 		portBase = int(set.TCPPortBase)
 	}
-	nextTemplate := uint32(16)
 	for i, v := range set.Variants {
 		if v.Weight == 0 {
 			return fmt.Errorf("mixed variant %d requires positive weight", i)
@@ -323,11 +321,6 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 			if f.ResponseTimeoutMillis != 0 {
 				group.respTimeoutMs = f.ResponseTimeoutMillis
 			}
-		}
-		if len(v.Params) != 0 {
-			group.templateFirst = nextTemplate
-			nextTemplate += group.count
-			plan.features.TemplateEntries = nextTemplate
 		}
 		plan.groups = append(plan.groups, group)
 		for k, flow := range f.Flows {

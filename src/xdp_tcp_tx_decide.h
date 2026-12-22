@@ -29,6 +29,7 @@ static __always_inline int TCP_DECIDE_NAME(struct tcp_flow *f, const struct tcp_
 
     bpf_spin_lock(&f->lock);
     a->src_port = f->src_port;
+    a->src_ip_id = f->src_ip_id;
     __u8 state = f->state;
 
     if (state == TF_CLOSED) {

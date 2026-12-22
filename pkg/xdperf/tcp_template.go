@@ -125,101 +125,123 @@ func (x *Xdperf) templateMSS(t *tcpTarget, mss, options int) error {
 	return nil
 }
 
-// initTCPTemplates also handles destination-only groups for plugins such as tcpflow.go.
-func (x *Xdperf) initTCPTemplates(fallback *tcpTarget, frame []byte, cfg coreelf.BpfTcpCfg) error {
+// initTCPTemplates populates one template per TCP group and deduplicates
+// per-flow inner source IP overrides into tcp_src_ip_map.
+// It also handles destination-only groups for plugins such as tcpflow.go.
+func (x *Xdperf) initTCPTemplates(fallback *tcpTarget, frame []byte, cfg coreelf.BpfTcpCfg) ([]uint32, []coreelf.BpfTcpSrcIp, error) {
+	type srcIPKey struct {
+		group int
+		addr  [4]uint32
+	}
+	flowSrcIPID := make([]uint32, x.mixed.flows)
+	// Index 0 is reserved (0 means use template cfg.src_ip).
+	srcIPs := []coreelf.BpfTcpSrcIp{{}}
+	seen := make(map[srcIPKey]uint32)
+
 	for i, group := range x.mixed.groups {
 		payload, err := tcpPayload(group.variant.TCPFlow.PayloadPattern)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		if err := x.bpfobjs.TcpPayloadMap.Put(uint32(i), payload); err != nil {
-			return err
+			return nil, nil, err
 		}
-		count := uint32(1)
-		if len(group.variant.Params) != 0 {
-			count = group.count
+		t, b := fallback, frame
+		f := group.variant.TCPFlow
+		if len(group.variant.Base.Data) != 0 {
+			t, err = parseTCPVariant(group.variant)
+			if err != nil {
+				return nil, nil, err
+			}
+			b = append([]byte(nil), group.variant.Base.Data...)
+		} else if f.Destination != x.mixed.destination || len(x.mixed.groups[0].variant.Base.Data) != 0 {
+			t, err = x.resolveTCPTarget(f.Destination, group.mss)
+			if err != nil {
+				return nil, nil, err
+			}
+			b, err = buildTCPTemplate(t, uint16(x.mixed.portBase))
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		syn, err := tcpFlowOptions(f, true)
+		if err != nil {
+			return nil, nil, err
+		}
+		data, err := tcpFlowOptions(f, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		extra := 0
+		if f.Timestamps {
+			extra = 12
+		}
+		tc := *t
+		if err := x.templateMSS(&tc, group.mss, len(data)+extra); err != nil {
+			return nil, nil, err
+		}
+		if x.Device != nil && int(tc.hdrLen)+tcpSynOptLen+len(syn)+extra > x.Device.MTU+14 {
+			return nil, nil, fmt.Errorf("TCP SYN exceeds device MTU")
+		}
+		c := cfg
+		c.WindowSegs, c.RtoNs, c.IpIdShared = uint32(group.window), uint64(group.rto), group.ipIDShared
+		c.CloseByServer, c.UntilFin, c.RespTimeoutMs = group.closeByServer, group.untilFin, group.respTimeoutMs
+		c.Mss, c.DstPort, c.HdrLen, c.L3Off, c.L4Off, c.IpVersion = tc.mss, tc.dstPort, tc.hdrLen, tc.l3Off, tc.l4Off, tc.ipVersion
+		c.PseudoSum, c.SrcIp, c.DstIp = pseudoHeaderAddrSum(tc.srcIP, tc.dstIP), ipTo4Words(tc.srcIP), ipTo4Words(tc.dstIP)
+		v := coreelf.BpfTcpTemplate{Cfg: c, SynLen: uint8(tcpSynOptLen + len(syn)), DataLen: uint8(len(data))}
+		v.PayloadId = uint8(i)
+		if f.Timestamps {
+			v.Timestamps = 1
+		}
+		copy(v.Prefix[:], b[:tc.l4Off])
+		copy(v.TcpHeader[:], b[tc.l4Off:tc.hdrLen])
+		if tc.ipVersion == 4 {
+			v.Prefix[tc.l3Off+1] &^= 3
+		} else {
+			v.Prefix[tc.l3Off+1] &^= 0x30
+		}
+		copy(v.SynOptions[:], []byte{2, 4, byte(tc.mss >> 8), byte(tc.mss), 1, 3, 3, 7})
+		copy(v.SynOptions[8:], syn)
+		copy(v.DataOptions[:], data)
+		v.SynSum = tcpOptionSum(v.SynOptions[:])
+		v.DataSum = tcpOptionSum(v.DataOptions[:])
+		if f.Encapsulation != nil {
+			if err := initTCPEncapsulation(&v, group.variant); err != nil {
+				return nil, nil, err
+			}
+		}
+		if err := x.bpfobjs.TcpTemplateMap.Put(uint32(i), v); err != nil {
+			return nil, nil, fmt.Errorf("TCP template %d: %w", i, err)
+		}
+
+		if len(group.variant.Params) == 0 {
+			continue
 		}
 		state := newVariantState(group.variant.Params)
-		for n := uint32(0); n < count; n++ {
-			g := group
-			if len(g.variant.Params) != 0 {
-				g.variant, err = nextTCPFlowVariant(group.variant, state)
-				if err != nil {
-					return fmt.Errorf("TCP flow %d: %w", group.first+n, err)
-				}
-			}
-			t, b := fallback, frame
-			f := g.variant.TCPFlow
-			if len(g.variant.Base.Data) != 0 {
-				var err error
-				t, err = parseTCPVariant(g.variant)
-				if err != nil {
-					return err
-				}
-				b = append([]byte(nil), g.variant.Base.Data...)
-			} else if f.Destination != x.mixed.destination || len(x.mixed.groups[0].variant.Base.Data) != 0 {
-				var err error
-				t, err = x.resolveTCPTarget(f.Destination, g.mss)
-				if err != nil {
-					return err
-				}
-				b, err = buildTCPTemplate(t, uint16(x.mixed.portBase))
-				if err != nil {
-					return err
-				}
-			}
-			syn, err := tcpFlowOptions(f, true)
+		for n := uint32(0); n < group.count; n++ {
+			gv, err := nextTCPFlowVariant(group.variant, state)
 			if err != nil {
-				return err
+				return nil, nil, fmt.Errorf("TCP flow %d: %w", group.first+n, err)
 			}
-			data, err := tcpFlowOptions(f, false)
+			ft, err := parseTCPVariant(gv)
 			if err != nil {
-				return err
+				return nil, nil, fmt.Errorf("TCP flow %d: %w", group.first+n, err)
 			}
-			extra := 0
-			if f.Timestamps {
-				extra = 12
+			addr := ipTo4Words(ft.srcIP)
+			key := srcIPKey{group: i, addr: addr}
+			id, ok := seen[key]
+			if !ok {
+				id = uint32(len(srcIPs))
+				seen[key] = id
+				srcIPs = append(srcIPs, coreelf.BpfTcpSrcIp{
+					Addr:      addr,
+					PseudoSum: pseudoHeaderAddrSum(ft.srcIP, tc.dstIP),
+				})
 			}
-			tc := *t
-			if err := x.templateMSS(&tc, g.mss, len(data)+extra); err != nil {
-				return err
-			}
-			if x.Device != nil && int(tc.hdrLen)+tcpSynOptLen+len(syn)+extra > x.Device.MTU+14 {
-				return fmt.Errorf("TCP SYN exceeds device MTU")
-			}
-			c := cfg
-			c.WindowSegs, c.RtoNs, c.IpIdShared = uint32(g.window), uint64(g.rto), g.ipIDShared
-			c.CloseByServer, c.UntilFin, c.RespTimeoutMs = g.closeByServer, g.untilFin, g.respTimeoutMs
-			c.Mss, c.DstPort, c.HdrLen, c.L3Off, c.L4Off, c.IpVersion = tc.mss, tc.dstPort, tc.hdrLen, tc.l3Off, tc.l4Off, tc.ipVersion
-			c.PseudoSum, c.SrcIp, c.DstIp = pseudoHeaderAddrSum(tc.srcIP, tc.dstIP), ipTo4Words(tc.srcIP), ipTo4Words(tc.dstIP)
-			v := coreelf.BpfTcpTemplate{Cfg: c, SynLen: uint8(tcpSynOptLen + len(syn)), DataLen: uint8(len(data))}
-			v.PayloadId = uint8(i)
-			if f.Timestamps {
-				v.Timestamps = 1
-			}
-			copy(v.Prefix[:], b[:tc.l4Off])
-			copy(v.TcpHeader[:], b[tc.l4Off:tc.hdrLen])
-			if tc.ipVersion == 4 {
-				v.Prefix[tc.l3Off+1] &^= 3
-			} else {
-				v.Prefix[tc.l3Off+1] &^= 0x30
-			}
-			copy(v.SynOptions[:], []byte{2, 4, byte(tc.mss >> 8), byte(tc.mss), 1, 3, 3, 7})
-			copy(v.SynOptions[8:], syn)
-			copy(v.DataOptions[:], data)
-			v.SynSum = tcpOptionSum(v.SynOptions[:])
-			v.DataSum = tcpOptionSum(v.DataOptions[:])
-			if f.Encapsulation != nil {
-				if err := initTCPEncapsulation(&v, g.variant); err != nil {
-					return err
-				}
-			}
-			if err := x.bpfobjs.TcpTemplateMap.Put(group.templateID(group.first+n, i), v); err != nil {
-				return fmt.Errorf("TCP template %d: %w", i, err)
-			}
+			flowSrcIPID[group.first+n] = id
 		}
 	}
-	return nil
+	return flowSrcIPID, srcIPs, nil
 }
 
 func tcpOptionSum(b []byte) uint32 {

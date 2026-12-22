@@ -80,6 +80,7 @@ struct tcp_flow {
     __u32 template_id; // mixed group, occupies existing alignment padding
     __u32 ts_recent;
     __u32 ts_clock;
+    __u32 src_ip_id; // 0 = template cfg.src_ip; >=1 = tcp_src_ip_map index
     __u64 ts_recent_ns;
     __u64 bytes_target; // bytes to send on this flow (0 = unlimited, until drain)
     __u64 bytes_acked;  // payload bytes acked (64-bit: never derived from 32-bit seq numbers)
@@ -195,6 +196,18 @@ struct {
     __type(key, __u32);
     __type(value, struct tcp_template);
 } tcp_template_map SEC(".maps");
+
+// Per-flow inner source IP overrides (index 0 is reserved: 0 uses template cfg.src_ip).
+struct tcp_src_ip {
+    __u32 addr[4];    // network byte order; IPv4 uses addr[0]
+    __u32 pseudo_sum; // 16-bit word sum of src+dst address (unfolded)
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 64); // resized by Go when >63 distinct per-flow source IPs are used
+    __type(key, __u32);
+    __type(value, struct tcp_src_ip);
+} tcp_src_ip_map SEC(".maps");
 
 // Patterns are shared by group, including expanded per-flow templates.
 struct tcp_payload {
@@ -435,6 +448,8 @@ struct tcp_tx_action {
     __u8 flags;
     __u8 kind;
     __u16 ip_id;
+    __u16 _pad;
+    __u32 src_ip_id;
 };
 
 // Optional state never enlarges the legacy action or its stack frame.

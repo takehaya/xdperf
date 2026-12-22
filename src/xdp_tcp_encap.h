@@ -12,10 +12,19 @@ const volatile __u32 mixed_has_lco SEC(".rodata.mixed") = 1;
 // A global function, so the verifier checks the unrolled fixups once instead of
 // once per caller state: 15k-37k fewer RX instructions on 6.1 with nested
 // outer headers. The verifier treats t as memory that may be NULL.
-__noinline int tcp_encap_patch(struct xdp_md *ctx, const struct tcp_template *t, __u32 tcp_len, __u32 flow, __u16 ip_id)
+__noinline int tcp_encap_patch(struct xdp_md *ctx, const struct tcp_template *t, __u32 tcp_len, __u32 flow, __u64 packed_id)
 {
     if (!t)
         return -1;
+    __u16 ip_id = (__u16)(packed_id & 0xffff);
+    __u32 src_ip_id = (__u32)(packed_id >> 16);
+    __u32 inner_pseudo = t->cfg.pseudo_sum;
+    if (src_ip_id) {
+        const struct tcp_src_ip *sip = bpf_map_lookup_elem(&tcp_src_ip_map, &src_ip_id);
+        if (!sip)
+            return -1;
+        inner_pseudo = sip->pseudo_sum;
+    }
     __u8 *data = (void *)(long)ctx->data;
     void *end = (void *)(long)ctx->data_end;
     if (t->length_count > 8 || t->outer_ip_count > 4 || t->udp_count > 4)
@@ -82,7 +91,7 @@ __noinline int tcp_encap_patch(struct xdp_md *ctx, const struct tcp_template *t,
                 __u64 sum = t->udps[i].pseudo_sum + IPPROTO_UDP + udp_len;
                 // A valid inner TCP segment sums to the complement of its
                 // pseudo header. This remains true for odd payload lengths.
-                __u16 inner = tcp_csum_fold(t->cfg.pseudo_sum + IPPROTO_TCP + tcp_len);
+                __u16 inner = tcp_csum_fold(inner_pseudo + IPPROTO_TCP + tcp_len);
                 if ((l4 - off) & 1)
                     inner = (inner >> 8) | (inner << 8);
                 sum += inner;

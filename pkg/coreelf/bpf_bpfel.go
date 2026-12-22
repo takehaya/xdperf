@@ -211,7 +211,7 @@ type BpfTcpFlow struct {
 	TemplateId   uint32
 	TsRecent     uint32
 	TsClock      uint32
-	_            [4]byte
+	SrcIpId      uint32
 	TsRecentNs   uint64
 	BytesTarget  uint64
 	BytesAcked   uint64
@@ -251,6 +251,12 @@ type BpfTcpPayload struct {
 	Bytes  [512]uint8
 	Period uint16
 	Pad    uint16
+}
+
+type BpfTcpSrcIp struct {
+	_         structs.HostLayout
+	Addr      [4]uint32
+	PseudoSum uint32
 }
 
 type BpfTcpSrvCfg struct {
@@ -490,6 +496,7 @@ type BpfMapSpecs struct {
 	TcpLoadMap      *ebpf.MapSpec `ebpf:"tcp_load_map"`
 	TcpPayloadMap   *ebpf.MapSpec `ebpf:"tcp_payload_map"`
 	TcpSlotMap      *ebpf.MapSpec `ebpf:"tcp_slot_map"`
+	TcpSrcIpMap     *ebpf.MapSpec `ebpf:"tcp_src_ip_map"`
 	TcpSrvCfgMap    *ebpf.MapSpec `ebpf:"tcp_srv_cfg_map"`
 	TcpSrvFlowMap   *ebpf.MapSpec `ebpf:"tcp_srv_flow_map"`
 	TcpSrvStatsMap  *ebpf.MapSpec `ebpf:"tcp_srv_stats_map"`
@@ -561,6 +568,7 @@ type BpfMaps struct {
 	TcpLoadMap      *ebpf.Map `ebpf:"tcp_load_map"`
 	TcpPayloadMap   *ebpf.Map `ebpf:"tcp_payload_map"`
 	TcpSlotMap      *ebpf.Map `ebpf:"tcp_slot_map"`
+	TcpSrcIpMap     *ebpf.Map `ebpf:"tcp_src_ip_map"`
 	TcpSrvCfgMap    *ebpf.Map `ebpf:"tcp_srv_cfg_map"`
 	TcpSrvFlowMap   *ebpf.Map `ebpf:"tcp_srv_flow_map"`
 	TcpSrvStatsMap  *ebpf.Map `ebpf:"tcp_srv_stats_map"`
@@ -595,6 +603,7 @@ func (m *BpfMaps) Close() error {
 		m.TcpLoadMap,
 		m.TcpPayloadMap,
 		m.TcpSlotMap,
+		m.TcpSrcIpMap,
 		m.TcpSrvCfgMap,
 		m.TcpSrvFlowMap,
 		m.TcpSrvStatsMap,

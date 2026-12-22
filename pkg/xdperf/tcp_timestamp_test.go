@@ -181,8 +181,8 @@ func TestTCPFlowParamsBPF(t *testing.T) {
 			x := setupFlowExtensions(t, v)
 			for i := uint32(0); i < 2; i++ {
 				f := lookupExtensionFlow(t, x, i)
-				if f.TemplateId != 16+i {
-					t.Fatal("wrong expanded template", f.TemplateId)
+				if f.TemplateId != 0 || f.SrcIpId != 1+i {
+					t.Fatalf("flow %d: got template=%d src_ip_id=%d, want 0 and %d", i, f.TemplateId, f.SrcIpId, 1+i)
 				}
 				f.Iss = 100
 				selectExtensionFlow(t, x, i, f)
@@ -209,12 +209,57 @@ func TestTCPFlowParamsBPF(t *testing.T) {
 			if err := x.updateTCPCfg(func(c *coreelf.BpfTcpCfg) { c.Drain = 1 }); err != nil {
 				t.Fatal(err)
 			}
-			for _, id := range []uint32{16, 17} {
-				var tm coreelf.BpfTcpTemplate
-				if err := x.bpfobjs.TcpTemplateMap.Lookup(id, &tm); err != nil || tm.Cfg.Drain != 1 {
-					t.Fatal("expanded template drain", err)
-				}
+			var tm coreelf.BpfTcpTemplate
+			if err := x.bpfobjs.TcpTemplateMap.Lookup(uint32(0), &tm); err != nil || tm.Cfg.Drain != 1 {
+				t.Fatal("group template drain", err)
 			}
 		})
 	}
+	// Verify outer IPv6 UDP LCO checksum stays valid when per-flow source IP overrides inner pseudo_sum.
+	t.Run("vxlan-v6-lco-src-ip", func(t *testing.T) {
+		v := tcpTestTunnel("vxlan", true, true, "lco")
+		parsed, err := parseTCPVariant(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := uint64(parsed.l3Off) + 23 // last byte of inner IPv6 src address
+		v.Params = []guest.VariableParams{{ByteStart: start, ByteSize: 1, ByteRange: guest.TemplateRange{Start: 0x11, End: 0x12}, PatternType: guest.ValuePatternTypeSequential}}
+		v.TCPFlow.Flows = []guest.TCPFlow{{Bytes: "20000"}, {Bytes: "20000"}}
+		x := setupFlowExtensions(t, v)
+		for i := uint32(0); i < 2; i++ {
+			f := lookupExtensionFlow(t, x, i)
+			if f.TemplateId != 0 || f.SrcIpId != 1+i {
+				t.Fatalf("flow %d: template=%d src_ip_id=%d", i, f.TemplateId, f.SrcIpId)
+			}
+			f.Iss = 100
+			selectExtensionFlow(t, x, i, f)
+			action, syn, err := x.bpfobjs.XdpTxTcpMixed.Test(bytes.Repeat([]byte{0xa5}, 2049))
+			if err != nil || action != 3 || syn[start] != byte(0x11+i) {
+				t.Fatalf("flow %d SYN: action=%d err=%v byte=%#x", i, action, err, syn[start])
+			}
+			// Outer IPv6 UDP starts at offset 54 (Eth 14 + IPv6 40); check LCO checksum == 0 (valid).
+			if s := verifyIPv6UDPChecksum(syn, 14, 54); s != 0 {
+				t.Fatalf("flow %d SYN outer IPv6 UDP LCO checksum residual = %#x", i, s)
+			}
+		}
+	})
+}
+
+func verifyIPv6UDPChecksum(pkt []byte, ipOff, udpOff int) uint16 {
+	udpLen := int(binary.BigEndian.Uint16(pkt[udpOff+4:]))
+	var sum uint32
+	for i := 0; i < 32; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(pkt[ipOff+8+i:]))
+	}
+	sum += 17 + uint32(udpLen) // IPPROTO_UDP
+	for i := 0; i+1 < udpLen; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(pkt[udpOff+i:]))
+	}
+	if udpLen%2 == 1 {
+		sum += uint32(pkt[udpOff+udpLen-1]) << 8
+	}
+	for sum > 0xffff {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
 }
