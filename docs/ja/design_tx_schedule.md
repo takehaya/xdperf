@@ -1,6 +1,7 @@
 # 設計: 送信時刻のスケジュール
 
 パケット専用の送信（TCP フローを含まない実行）で、いつ送るかを制御する仕組みを説明する。
+測定の手順は [測定ガイド](tx_schedule_measurement.md) にある。
 使い方は [CLI の `--pps`](../cli.md#--pps) と [プラグインの Departure times](../../plugins/README.md#departure-times) を参照する。
 
 ## 背景

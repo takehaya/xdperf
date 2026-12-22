@@ -20,6 +20,10 @@ const MaxDiffEntries uint32 = 131072
 // src/xdp_pace.h.
 const MaxPaceGaps uint32 = 131072
 
+// MaxGapRecords bounds the arrivals kept by xdperf-gap. Must match
+// MAX_GAP_RECORDS in src/xdp_gap.c.
+const MaxGapRecords = 1 << 22
+
 // XdpMd is the XDP metadata structure for BPF_PROG_RUN.
 // This structure must match the kernel's xdp_md structure.
 type XdpMd struct {
@@ -33,6 +37,7 @@ type XdpMd struct {
 }
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc $BPF_CLANG -cflags $BPF_CFLAGS Bpf ../../src/xdp_prog.c -- -mcpu=v3 -I ./src -I /usr/include/x86_64-linux-gnu
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc $BPF_CLANG -cflags $BPF_CFLAGS -output-stem bpf_gap Gap ../../src/xdp_gap.c -- -mcpu=v3 -I ./src -I /usr/include/x86_64-linux-gnu
 
 // ReadCollection loads the BPF objects with diff_map sized to diffMapSize.
 // See ReadCollectionWithSizes for the general form.

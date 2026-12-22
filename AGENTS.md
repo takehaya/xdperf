@@ -63,6 +63,7 @@ CLI (cmd/xdperf/main.go) → 設定パース → Xdperf初期化
 
 - **cmd/xdperf/** — urfave/cliを使用したCLIエントリポイント。`run` (トラフィック生成/受信) と `probe` (XDP機能検出) の2コマンド。
 - **cmd/xdperf-sink/** — TCP/UDP を受信し、コネクション数・バイト数を数える小さなシンク。TCP フローの送信先や Kubernetes 上のバックエンド Pod として使う。`-respond Q:R` を指定すると、Q バイトのリクエストごとに R バイトを返し、往復通信 (`response_bytes`) の相手になる。veth 向けに pass-through XDP を attach する `-xdp-pass-dev` を備える。
+- **cmd/xdperf-gap/** — 到着時刻を記録し、予定した送信時刻と比べる受信ツール。NIC の受信時刻（対応ドライバ）かソフトウェア時刻を使う。BPF は `src/xdp_gap.c`。測定手順は [docs/ja/tx_schedule_measurement.md](docs/ja/tx_schedule_measurement.md)。
 - **pkg/xdperf/** — コアロジック: `Xdperf`構造体がライフサイクル全体を管理。設定バリデーション、eBPFアタッチ、Diff生成、PPSレート制限、統計収集。
   - `generator.go` — Diffベースパケット生成のコア。プラグインからの`PacketVariantSet`をBPF用の`DiffEntry`に変換。Sequential/Mixedの2つのバリアント選択モード、重み付き分配をサポート。
   - `bpf.go` — BPFマップ初期化 (`initBasePacketMaps`, `initDiffMap`, `initChecksumMetaMaps`, `initPktStateMap`)。エントリをCPUごとに分配。
@@ -75,7 +76,7 @@ CLI (cmd/xdperf/main.go) → 設定パース → Xdperf初期化
   - `tcp_server.go` — XDP TCP レスポンダ (`--tcp-server`)。UDP の `--swap-resp` の TCP 版で、待ち受けアドレスの解釈、`tcp_srv_cfg` 初期化、統計、古い LAST_ACK / SYN_RCVD エントリを回収するスイーパ。設計は design_xdp_tcp.md の 12 節。
   - `metrics.go` — OTLPメトリクス送信の計装。`ObservableCounter` のコールバックでBPF統計マップとNIC sysfsカウンタを累積値として読む (stdout表示系とは独立)。
 - **pkg/numa/** — NUMA対応のworker CPU選択 (`--cpu-mode`)。`DetectTopology`/`DetectNICNode`でNICのNUMAノードを検出し、`SelectCPUs`/`ParseCPUMode`/`ParseCPUList`で`auto`/`local`/`balanced`/`node:<N>`/CPUリストを解決。マルチソケット機でNICローカルノードにworkerを寄せ、クロスノードメモリアクセスを削減する。
-- **pkg/coreelf/** — cilium/ebpfによるeBPFオブジェクト読込。`go:generate`ディレクティブで`bpf2go`を実行し`src/xdp_prog.c`をコンパイル。`ReadCollection()`がdiff_mapサイズを動的に調整。
+- **pkg/coreelf/** — cilium/ebpfによるeBPFオブジェクト読込。`go:generate`ディレクティブで`bpf2go`を実行し`src/xdp_prog.c` と `src/xdp_gap.c` をコンパイル。`ReadCollection()`がdiff_mapサイズを動的に調整。
 - **pkg/plugin/** — wazeroランタイムによるWASMプラグインマネージャ。`.wasm`バイナリを読込、ホスト関数 (ログ、メトリクス、ARP解決) を公開、プラグインライフサイクル (init → process → cleanup) を管理。ホスト・ゲスト間はJSONベースで通信。
 - **cmd/packetdefs-gen/**、**internal/packetdefs/**：C共有ヘッダとmanifestからBTFを抽出し、bpfel/bpfeb/wasm32のレイアウトを照合する。生成先は `pkg/guest/packetdefs/vxlan/`。`make packetdefs-gen` で更新し、通常のプラグインビルドではコミット済み生成物を使う。設計は [docs/ja/design_c_to_go_shared_defs.md](docs/ja/design_c_to_go_shared_defs.md)。
 - **pkg/guest/** — WASMプラグインがインポートするSDK。`PacketVariantSet`、`PacketVariant`、`ChecksumSpec`、`VariableParams`等の型を提供。プラグインは`//go:wasmexport`で`plugin_init`、`plugin_process`、`plugin_cleanup`をエクスポートする必要あり。
@@ -103,6 +104,7 @@ Cソースは`src/`に配置:
 - `xdp_prog.h` — XDPプログラム共通の定義・マップ宣言。
 - `xdp_packet.h` — データ構造定義 (`base_packet`, `diff_entry`, `diff_value`, `checksum_meta`, `pkt_state`)
 - `xdp_pace.h` — 送信時刻のゲート `xdp_tx_paced`。時刻前は `XDP_DROP`、時刻になれば `xdp_tx` へ tail call する。使う実行でだけロードする。
+- `xdp_gap.c` — `xdperf-gap` 用の独立した受信プログラム。`xdp_prog.c` とは別のオブジェクト（`bpf_gap_*`）になる。
 - `xdp_checksum.h` — IPv4/IPv6/TCP/UDP/ICMPv6チェックサム計算。`bpf_loop`とsafeコールバックでverifier制約を回避。
 - `xdp_utils.h` — ユーティリティマクロ
 - `xdp_tcp.h` — TCP ストリームモードのデータ構造・マップと `xdp_tx_tcp_mixed` プログラムと共有状態機械。フロー状態は `tcp_flow_map` (ARRAY + `bpf_spin_lock`) に置き、TX/RX 間で共有する。受信フレームをその場で応答に書き換える `tcp_reply_inplace` もここ (レスポンダと共有)。

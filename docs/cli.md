@@ -258,6 +258,7 @@ Packet-only runs space packets evenly: with several workers, each sends every Nt
 Workers wait inside the XDP program, so each uses a full CPU even at a low rate; only gaps above 200 ms are spent asleep.
 A run starts about 100 ms after setup, which leaves time to enter `bpf_prog_run`.
 For bursts, Poisson arrivals or other patterns, let the plugin return a schedule; see [Departure times](../plugins/README.md#departure-times).
+To check the actual spacing, see the [measurement guide](ja/tx_schedule_measurement.md) (Japanese).
 Runs with TCP flow variants still send in batches: there, `--pps` limits TX iterations.
 
 **Note:** Sets containing packets require `--count` or `--duration` with `--pps`.
