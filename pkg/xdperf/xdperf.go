@@ -96,7 +96,7 @@ func calculateTCPMapSizes(cfg Config, resp *guest.GeneratorProcessResponse) (flo
 		capacity = 65536 - portBase
 	}
 	var hasTCP, hasRepeat bool
-	var totalFlows, totalSlots, maxSrcIPs, maxRxIPs uint64
+	var total1DFlows, total2DFlows, totalSlots, maxSrcIPs, maxRxIPs uint64
 	for _, v := range set.Variants {
 		if v.Kind != "tcp_flow" || v.TCPFlow == nil {
 			continue
@@ -110,23 +110,30 @@ func calculateTCPMapSizes(cfg Config, resp *guest.GeneratorProcessResponse) (flo
 		if v.TCPFlow.Connections != nil {
 			hasRepeat = true
 			totalSlots += uint64(len(v.TCPFlow.Flows))
-			if *v.TCPFlow.Connections == 0 {
-				totalFlows += capacity * kIPs
-			} else {
-				// 2D grids round port allocation up to ceil(attempts/kIPs)*kIPs.
-				totalFlows += min(uint64(*v.TCPFlow.Connections)+kIPs-1, capacity*kIPs)
-			}
 			if kIPs > 1 {
 				maxRxIPs += kIPs
+				if *v.TCPFlow.Connections == 0 {
+					total2DFlows += capacity * kIPs
+				} else {
+					// 2D grids round port allocation up to ceil(attempts/kIPs)*kIPs.
+					total2DFlows += min(uint64(*v.TCPFlow.Connections)+kIPs-1, capacity*kIPs)
+				}
+			} else {
+				if *v.TCPFlow.Connections == 0 {
+					total1DFlows += capacity
+				} else {
+					total1DFlows += min(uint64(*v.TCPFlow.Connections), capacity)
+				}
 			}
 		} else {
-			totalFlows += uint64(len(v.TCPFlow.Flows))
+			total1DFlows += uint64(len(v.TCPFlow.Flows))
 			totalSlots += uint64(len(v.TCPFlow.Flows))
 		}
 	}
 	if !hasTCP {
 		return 1, 1, 1, 1
 	}
+	totalFlows := min(total1DFlows, capacity) + total2DFlows
 	flowEntries = uint32(min(max(totalFlows, 1), maxTCPFlows))
 	if hasRepeat {
 		slotEntries = uint32(min(max(totalSlots, 1), maxTCPFlows))

@@ -721,6 +721,57 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 			t.Fatal("accepted >256 sequential source IPs in 2D mode")
 		}
 	})
+
+	t.Run("2D finite slots above attempts are retired", func(t *testing.T) {
+		// port_base=65530 -> 6 ports; 4 IPs, attempts=10 -> needPorts=3 -> flowCount=12 (reuse=false).
+		// With 11 slots (> attempts=10, < flowCount=12), slot 10 MUST be retired to MaxUint32.
+		resp := mixedResponse()
+		resp.VariablePacketTemplate.TCPPortBase = 65530
+		v := mk2DVariant(0xc000020a, 4)
+		v.TCPFlow.Connections = ptrConnections(10)
+		v.TCPFlow.Flows = make([]guest.TCPFlow, 11)
+		for i := range v.TCPFlow.Flows {
+			v.TCPFlow.Flows[i] = guest.TCPFlow{Bytes: "1024"}
+		}
+		resp.VariablePacketTemplate.Variants = []guest.PacketVariant{v}
+		cfg := mixedConfig()
+		cfg.Count = 0
+		spec, err := coreelf.LoadBpf()
+		if err != nil {
+			t.Fatal(err)
+		}
+		x := &Xdperf{bpfSpec: spec, cfg: cfg, Device: &net.Interface{MTU: 1500}, cpus: []int{0}, Logger: zap.NewNop()}
+		if err := x.prepareMixed(resp); err != nil {
+			t.Fatal(err)
+		}
+		if x.mixed.connections != 12 || x.mixed.flows != 11 {
+			t.Fatalf("plan: %+v", x.mixed)
+		}
+		x.bpfobjs = loadMixedTestObjects(t, x.mixed.features)
+		target, err := parseTCPBase(v.Base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		target.mss = 1024
+		if err := x.initTCPMaps(target, v.Base.Data); err != nil {
+			t.Fatal(err)
+		}
+		for s := uint32(0); s < 10; s++ {
+			var cur uint32
+			want := (s%4)*3 + (s / 4)
+			if err := x.bpfobjs.TcpSlotMap.Lookup(s, &cur); err != nil || cur != want {
+				t.Fatalf("slot[%d]: got %d err=%v, want %d", s, cur, err, want)
+			}
+		}
+		var cur10 uint32
+		if err := x.bpfobjs.TcpSlotMap.Lookup(uint32(10), &cur10); err != nil || cur10 != math.MaxUint32 {
+			t.Fatalf("slot[10]: got %d err=%v, want MaxUint32", cur10, err)
+		}
+		var closed uint32
+		if err := x.bpfobjs.MixedClosedMap.Lookup(uint32(0), &closed); err != nil || closed != 1 {
+			t.Fatalf("closed=%d err=%v, want 1", closed, err)
+		}
+	})
 }
 
 func TestTCP2DAnd1DMixedGroupsBPF(t *testing.T) {

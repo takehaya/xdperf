@@ -95,13 +95,27 @@ func plugin_process(_, _, _, _ uint32) int32 {
 	}
 	if req.SrcIP != "" || req.SrcIPCount > 0 {
 		srcIP := net.ParseIP(req.SrcIP)
+		if srcIP == nil {
+			guest.Log(3, "tcpflow.go: src_ip must be a valid IP literal when src_ip or src_ip_count is set")
+			return -1
+		}
 		dstIP := net.ParseIP(req.DstIP)
+		if dstIP == nil {
+			guest.Log(3, "tcpflow.go: dst_ip must be a valid IP literal")
+			return -1
+		}
 		dstMAC, err := net.ParseMAC(req.DstMAC)
-		if srcIP == nil || dstIP == nil || err != nil || len(dstMAC) != 6 || len(req.DeviceMacAddr) != 6 {
+		if err != nil || len(dstMAC) != 6 {
+			guest.Log(3, "tcpflow.go: dst_mac must be a valid 6-byte MAC address when src_ip or src_ip_count is set")
+			return -1
+		}
+		if len(req.DeviceMacAddr) != 6 {
+			guest.Log(3, "tcpflow.go: missing 6-byte device MAC address")
 			return -1
 		}
 		base, srcOff, err := buildTCPBasePacket(req.DeviceMacAddr, dstMAC, srcIP, dstIP, req.TCPPort)
 		if err != nil {
+			guest.Log(3, "tcpflow.go: "+err.Error())
 			return -1
 		}
 		variant.Base = guest.BasePacket{Data: base, Length: uint16(len(base))}
@@ -109,6 +123,7 @@ func plugin_process(_, _, _, _ uint32) int32 {
 			start := uint64(binary.BigEndian.Uint32(base[srcOff : srcOff+4]))
 			end := start + uint64(req.SrcIPCount) - 1
 			if end > 0xffffffff {
+				guest.Log(3, "tcpflow.go: src_ip_count overflows the 32-bit source IP sweep range")
 				return -1
 			}
 			variant.Params = []guest.VariableParams{{

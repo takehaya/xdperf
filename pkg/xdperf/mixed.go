@@ -515,6 +515,23 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 			g.flowCount = kIPs * ports2D[i]
 			g.gridSrcIPs = gridIPsList[i]
 			plan.features.Grid2DRX = true
+			if x.Logger != nil {
+				x.Logger.Info("TCP 2D source-IP grid configured",
+					zap.Int("group", i),
+					zap.Uint32("grid_ips", g.gridIPs),
+					zap.Uint32("grid_ports", g.gridPorts),
+					zap.Uint32("flows", g.flowCount),
+				)
+			}
+		} else if g.repeat && len(g.variant.Params) != 0 && x.Logger != nil {
+			if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); (seq && rawCard > uint64(len(g.flowBytes))) || (!seq && len(g.flowBytes) < maxGridIPsPerGroup) {
+				x.Logger.Warn("repeating TCP group stays in 1D mode because connections <= allocated ports; only the first slots source IPs are used",
+					zap.Int("group", i),
+					zap.Uint64("connections", g.attempts),
+					zap.Int("allocated_ports", alloc[i]),
+					zap.Int("slots", len(g.flowBytes)),
+				)
+			}
 		}
 		if uint64(flowCursor)+uint64(g.flowCount) > maxTCPFlows {
 			return fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)

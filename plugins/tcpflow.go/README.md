@@ -28,7 +28,7 @@ Zero or omitted tuning fields use the defaults below.
 | `rto_ms` | 200 | Positive retransmission timeout in milliseconds |
 | `ip_id` | `flow` | IPv4 ID mode: `flow` or `shared`; empty uses the default |
 | `port_base` | 10000 | First source port for the entire set; repetition cycles through ports up to 65535 |
-| `src_ip` / `src_ip_count` / `dst_mac` | omitted | Optional explicit source IP range (`src_ip` + `dst_mac`, sweeping up to 256 consecutive IPs per group) to expand `connections` across a 2D `(src_ip, src_port)` pool up to 2,097,152 flows |
+| `src_ip` / `src_ip_count` / `dst_mac` | omitted | Optional explicit source IP range (`src_ip` + `dst_mac`, sweeping up to 256 consecutive IPs per group). Activates 2D `(src_ip, src_port)` expansion (up to 2,097,152 flows) when `connections` is `0` or exceeds the group's allocated ports |
 
 Request/response fields are off by default; see [Request/response rounds](#requestresponse-rounds).
 
@@ -132,7 +132,7 @@ After each new SYN, at least one iteration services data, retransmissions or FIN
 `port_exhausted` remains false because repetition waits for quarantine expiry.
 CSV remains available for finite attempts within the port capacity, with the connection number in `flow`.
 `--tcp-flow-report` is rejected when reuse is possible (`connections: 0` or a limit above port capacity), since retained states cannot preserve the complete CSV history.
-Source-IP `variable_params` are rejected with positive CPS or possible reuse.
+Source-IP `variable_params` (and `src_ip`/`src_ip_count`/`dst_mac`) work with `cps` and port reuse: when `connections` is `0` or exceeds the group's allocated ports, up to 256 distinct source IPs per group expand the pool into a 2D `(src_ip, src_port)` grid (up to 2,097,152 total flows). Within allocated ports, 1D mode uses one port per connection and assigns per-slot source IPs.
 Runs with failed connections still write the summary JSON and exit non-zero.
 
 ## Request/response rounds

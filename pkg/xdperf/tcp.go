@@ -387,8 +387,9 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 		for _, g := range x.mixed.groups {
 			for s := uint32(0); s < g.slots; s++ {
 				slot := g.slotFirst + s
+				retired := s >= g.flowCount || (g.attempts > 0 && uint64(s) >= g.attempts)
 				current := g.flowFirst + s
-				if s >= g.flowCount {
+				if retired {
 					current = math.MaxUint32
 				} else if g.gridIPs > 1 {
 					current = g.flowFirst + (s%g.gridIPs)*g.gridPorts + (s / g.gridIPs)
@@ -396,7 +397,7 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 				if err := x.bpfobjs.TcpSlotMap.Put(slot, current); err != nil {
 					return err
 				}
-				if s >= g.flowCount {
+				if retired {
 					owner := slot % uint32(len(x.cpus))
 					var closed uint32
 					if err := x.bpfobjs.MixedClosedMap.Lookup(owner, &closed); err != nil {
