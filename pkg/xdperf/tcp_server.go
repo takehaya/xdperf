@@ -242,6 +242,9 @@ func (x *Xdperf) sweepTCPServerFlows(sw *tcpServerSweep, stale uint64) error {
 	}
 	var victims []victim
 	consider := func(k coreelf.BpfTcpSrvKey, v coreelf.BpfTcpSrvFlow) {
+		if v.Busy != 0 {
+			return
+		}
 		if v.State != tcpSrvLastAck && v.State != tcpSrvSynRcvd {
 			return
 		}
@@ -295,8 +298,8 @@ func (x *Xdperf) sweepTCPServerFlows(sw *tcpServerSweep, stale uint64) error {
 			}
 			return err
 		}
-		if cur.State != vc.val.State || cur.Iss != vc.val.Iss || cur.LastNs != vc.val.LastNs {
-			continue // the flow moved on (new packet or recycled by a new SYN)
+		if cur.Busy != 0 || cur.State != vc.val.State || cur.Iss != vc.val.Iss || cur.LastNs != vc.val.LastNs {
+			continue // the flow is held on a CPU or moved on (new packet or recycled by a new SYN)
 		}
 		if err := m.Delete(&vc.key); err != nil {
 			if errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -474,6 +477,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 			Unexpected:          s.Unexpected,
 			BadLength:           s.BadLen,
 			ChallengeAcks:       s.ChallengeAcks,
+			BusyDrops:           s.BusyDrops,
 			BuildErrors:         s.BuildErrors,
 		}
 	}
@@ -502,6 +506,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Uint64("unexpected", s.Unexpected),
 		zap.Uint64("bad_length", s.BadLen),
 		zap.Uint64("challenge_acks", s.ChallengeAcks),
+		zap.Uint64("busy_drops", s.BusyDrops),
 		zap.Uint64("build_errors", s.BuildErrors),
 	)
 	return x.writeSummary()

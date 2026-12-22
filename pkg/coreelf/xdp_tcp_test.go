@@ -1115,11 +1115,16 @@ func srvStats(t *testing.T, objs *BpfObjects) BpfTcpSrvStats {
 	}
 	var s BpfTcpSrvStats
 	for _, r := range recs {
+		s.Recycled += r.Recycled
 		s.RecycledEst += r.RecycledEst
 		s.ChallengeAcks += r.ChallengeAcks
 		s.BadLen += r.BadLen
 		s.BytesRcvd += r.BytesRcvd
 		s.Unexpected += r.Unexpected
+		s.BusyDrops += r.BusyDrops
+		s.TableFull += r.TableFull
+		s.Closed += r.Closed
+		s.ResetEst += r.ResetEst
 	}
 	return s
 }
@@ -1511,6 +1516,101 @@ func TestTcpServerPassesForeignTraffic(t *testing.T) {
 	s.dst = net.IP{192, 168, 110, 77}
 	if ret, _ := srvRun(t, objs, s); ret != xdpTx {
 		t.Fatalf("any_addr: ret %d", ret)
+	}
+}
+
+func TestTcpServerTrylockDropsBusyFlow(t *testing.T) {
+	objs := loadTCPObjs(t)
+	setupServer(t, objs, false, 1, false)
+	iss := handshake(t, objs, false)
+
+	// Hold the per-flow lock externally to simulate another RX queue owning the entry.
+	f, ok := srvFlow(t, objs, false)
+	if !ok || f.Busy != 0 {
+		t.Fatalf("after handshake: ok=%v busy=%d, want ok=true busy=0", ok, f.Busy)
+	}
+	f.Busy = 1
+	f.LastNs = 42
+	k := srvKey(false)
+	if err := objs.TcpSrvFlowMap.Put(&k, &f); err != nil {
+		t.Fatal(err)
+	}
+
+	// DATA, SYN, FIN, and RST must all drop with busy_drops++ without touching state.
+	for _, s := range []seg{
+		toServer(false, 101, iss+1, tcpACK|tcpPSH, 500),
+		toServer(false, 9000, 0, tcpSYN, 0),
+		toServer(false, 101, iss+1, tcpFIN|tcpACK, 0),
+		toServer(false, 101, 0, tcpRST, 0),
+	} {
+		if ret, _ := srvRun(t, objs, s); ret != xdpDrop {
+			t.Fatalf("busy flow flags %#x: ret %d, want XDP_DROP", s.flags, ret)
+		}
+	}
+	if st := srvStats(t, objs); st.BusyDrops != 4 || st.BytesRcvd != 0 || st.ResetEst != 0 {
+		t.Fatalf("busy stats: %+v, want busy_drops=4 bytes=0 reset_est=0", st)
+	}
+	got, ok := srvFlow(t, objs, false)
+	if !ok || got.Busy != 1 || got.State != tsEstablished || got.BytesRcvd != 0 || got.LastNs != 42 {
+		t.Fatalf("busy flow mutated: ok=%v %+v", ok, got)
+	}
+
+	// Release lock: normal data now succeeds and leaves busy=0.
+	got.Busy = 0
+	if err := objs.TcpSrvFlowMap.Put(&k, &got); err != nil {
+		t.Fatal(err)
+	}
+	if ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 500)); ret != xdpTx || d.tcp.Ack != 601 {
+		t.Fatalf("after unlock: ret %d ack %d", ret, d.tcp.Ack)
+	}
+	got, ok = srvFlow(t, objs, false)
+	if !ok || got.Busy != 0 || got.BytesRcvd != 500 {
+		t.Fatalf("after unlocked data: ok=%v %+v", ok, got)
+	}
+}
+
+func TestTcpServerInPlaceRecycleResetsFieldsAndUnlocks(t *testing.T) {
+	objs := loadTCPObjs(t)
+	setupServer(t, objs, false, 4, false)
+	iss := handshake(t, objs, false)
+	// Accumulate bytes and unacked_segs before entering LAST_ACK.
+	if ret, _ := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK, 1000)); ret != xdpDrop {
+		t.Fatalf("data: ret %d", ret)
+	}
+	if ret, d := srvRun(t, objs, toServer(false, 1101, iss+1, tcpFIN|tcpACK, 0)); ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK {
+		t.Fatalf("FIN: ret %d", ret)
+	}
+	// Recycle in place with a new SYN.
+	ret, d := srvRun(t, objs, toServer(false, 9000, 0, tcpSYN, 0))
+	if ret != xdpTx || tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != 9001 {
+		t.Fatalf("recycle SYN: ret %d flags %#x ack %d", ret, tcpFlags(d.tcp), d.tcp.Ack)
+	}
+	f, ok := srvFlow(t, objs, false)
+	if !ok || f.Busy != 0 || f.State != tsSynRcvd || f.BytesRcvd != 0 || f.UnackedSegs != 0 || f.RcvNxt != 9001 {
+		t.Fatalf("after in-place recycle: ok=%v %+v", ok, f)
+	}
+	if st := srvStats(t, objs); st.Recycled != 1 || st.RecycledEst != 1 || st.TableFull != 0 || st.BusyDrops != 0 {
+		t.Fatalf("recycle stats: %+v", st)
+	}
+	// Non-ACK drop path and bad-ACK RST path must also leave busy=0.
+	if ret, _ := srvRun(t, objs, toServer(false, 9001, 0, 0, 0)); ret != xdpDrop {
+		t.Fatalf("non-ACK: ret %d", ret)
+	}
+	if f, _ := srvFlow(t, objs, false); f.Busy != 0 {
+		t.Fatalf("non-ACK leaked busy=%d", f.Busy)
+	}
+	if ret, d := srvRun(t, objs, toServer(false, 9001, 12345, tcpACK, 0)); ret != xdpTx || tcpFlags(d.tcp) != tcpRST {
+		t.Fatalf("bad ACK: ret %d", ret)
+	}
+	if f, _ := srvFlow(t, objs, false); f.Busy != 0 {
+		t.Fatalf("bad ACK leaked busy=%d", f.Busy)
+	}
+	// RST off rcv_nxt in SYN_RCVD drops and leaves busy=0.
+	if ret, _ := srvRun(t, objs, toServer(false, 555, 0, tcpRST, 0)); ret != xdpDrop {
+		t.Fatalf("off-rcv_nxt RST in SYN_RCVD: ret %d", ret)
+	}
+	if f, _ := srvFlow(t, objs, false); f.Busy != 0 {
+		t.Fatalf("off-rcv_nxt RST leaked busy=%d", f.Busy)
 	}
 }
 

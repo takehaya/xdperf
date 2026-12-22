@@ -292,12 +292,14 @@ type BpfTcpSrvCfg struct {
 
 type BpfTcpSrvFlow struct {
 	_           structs.HostLayout
+	Busy        uint32
 	State       uint8
 	WscaleOk    uint8
 	UnackedSegs uint16
 	Iss         uint32
 	SndNxt      uint32
 	RcvNxt      uint32
+	Pad         uint32
 	BytesRcvd   uint64
 	LastNs      uint64
 }
@@ -334,6 +336,7 @@ type BpfTcpSrvStats struct {
 	RecycledEst   uint64
 	BadLen        uint64
 	ChallengeAcks uint64
+	BusyDrops     uint64
 }
 
 type BpfTcpStats struct {

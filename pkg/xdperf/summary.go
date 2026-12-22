@@ -188,5 +188,6 @@ type tcpServerSummary struct {
 	Unexpected          uint64 `json:"unexpected"`
 	BadLength           uint64 `json:"bad_length"`
 	ChallengeAcks       uint64 `json:"challenge_acks"`
+	BusyDrops           uint64 `json:"busy_drops"`
 	BuildErrors         uint64 `json:"build_errors"`
 }

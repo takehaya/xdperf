@@ -320,10 +320,12 @@ struct tcp_srv_key {            // (相手の IP, 相手のポート, 自分の 
 enum tcp_srv_state { TS_SYN_RCVD = 1, TS_ESTABLISHED, TS_LAST_ACK };
 
 struct tcp_srv_flow {
+    __u32 busy;           // atomic trylock (0=空き、1=処理中または削除済み)
     __u8  state;
     __u8  wscale_ok;      // クライアントが SYN で WS を提示した
     __u16 unacked_segs;   // 最後に ACK を返してから受けたデータセグメント数 (ack_every 用)
     __u32 iss, snd_nxt, rcv_nxt;
+    __u32 pad;
     __u64 bytes_rcvd;
     __u64 last_ns;
 };
@@ -338,17 +340,20 @@ struct tcp_srv_cfg {
 struct tcp_srv_stats {  // PERCPU
     __u64 syn_rcvd, synack_sent, accepted, data_segs, bytes_rcvd, acks_sent, dup_acks_sent, out_of_order,
           fin_rcvd, fin_sent, closed, rst_rcvd, recycled, table_full, stray, unexpected, build_errors,
-          rst_sent, reset_est, recycled_est, bad_len;
+          rst_sent, reset_est, recycled_est, bad_len, challenge_acks, busy_drops;
 };
 ```
 
 マップ: `tcp_srv_flow_map` (LRU_HASH、`--tcp-max-conns`、既定 262144。`--tcp-server` 以外のモードでは 1 に縮める)、
 `tcp_srv_cfg_map` (ARRAY 1)、`tcp_srv_stats_map` (PERCPU_ARRAY 1)。
 
-クライアント側 (`tcp_flow_map`) と違い **spin lock を持たない**。1 フローのパケットは NIC の RSS (veth では送信 CPU) で
-同じ CPU に届くので、同一フローの更新は実際には直列化されている。`bpf_spin_lock` は LRU_HASH に置けないため、
-LRU による自動掃除を優先した。RSS が同一フローを複数キューに散らす異常系では統計が僅かにずれ得るが、
-データを捨てるレスポンダなので致命的ではない。
+クライアント側 (`tcp_flow_map`) と違い `bpf_spin_lock` は LRU_HASH に置けないため、
+各エントリの `busy` に対する non-blocking な atomic `cmpxchg` trylock で同一フローへの並列更新を防ぐ。
+すでに別の CPU が処理中 (`busy == 1`) のフローへのパケットはスピンせず即 `XDP_DROP` (`busy_drops++`) とし、
+TCP の再送に委ねる。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` を `busy_drops++` として数え、
+既存エントリの再利用 (fast recycle) はロックを保持したまま in-place で書き換える。
+削除時は `busy = 1` のまま `bpf_map_delete_elem` する (delete poisoning) ことで、並行参照中の CPU による誤操作を防ぎ、
+スイーパも `busy != 0` のエントリをスキップする。
 
 ### 12.4 受信プログラム `xdp_rx_tcp_server`
 

@@ -10,12 +10,13 @@
 // There is no timer: SYN-ACK and FIN+ACK are retransmitted only when the
 // peer retransmits its SYN / FIN (reactive, like dperf's server side). Flow
 // state lives in an LRU hash keyed by (peer address, peer port, local
-// address); stale
-// entries are evicted by the LRU or recycled by a new SYN from the same
-// peer. No spin lock: one flow's packets arrive on one RSS queue, so the
-// updates are serialized by the NIC in practice. See docs/ja/design_xdp_tcp.md
-// section 12.
+// address); stale entries are evicted by the LRU or recycled by a new SYN from
+// the same peer. Concurrent packets for the same flow across multiple RX queues
+// are serialized by a non-blocking per-flow atomic trylock (busy): a colliding
+// packet is dropped (busy_drops++) rather than spinning in NAPI, letting TCP
+// retransmission recover cleanly. See docs/ja/design_xdp_tcp.md section 12.
 
+#include <linux/errno.h>
 #include "xdp_tcp.h"
 
 #define TCP_SRV_DEFAULT_MAX_FLOWS 262144
@@ -34,15 +35,28 @@ struct tcp_srv_key {
 };
 
 struct tcp_srv_flow {
+    __u32 busy; // atomic trylock: 0 = idle, 1 = held (kept 1 on delete)
     __u8 state;
     __u8 wscale_ok;     // peer offered window scaling in its SYN
     __u16 unacked_segs; // data segments received since the last ACK we sent
     __u32 iss;          // our ISN
     __u32 snd_nxt;      // next seq we would send (iss+1, +1 after our FIN)
     __u32 rcv_nxt;      // next expected peer seq (= the ack we send)
+    __u32 pad;
     __u64 bytes_rcvd;
     __u64 last_ns;
 };
+
+static __always_inline int tcp_srv_trylock(struct tcp_srv_flow *f)
+{
+    return __sync_val_compare_and_swap(&f->busy, 0, 1) == 0;
+}
+
+static __always_inline void tcp_srv_unlock(struct tcp_srv_flow *f)
+{
+    // BPF_XCHG provides full barrier semantics on all architectures (including ARM64).
+    (void)__sync_lock_test_and_set(&f->busy, 0);
+}
 
 struct tcp_srv_cfg {
     __u16 listen_port;
@@ -79,6 +93,7 @@ struct tcp_srv_stats {
     __u64 recycled_est;   // new SYNs that replaced an established (or closing) flow
     __u64 bad_len;        // IP / TCP lengths inconsistent with the frame: dropped
     __u64 challenge_acks; // ACKs sent for a SYN on an established flow or an RST off rcv_nxt (RFC 5961)
+    __u64 busy_drops;     // packets dropped due to per-flow trylock or BPF_NOEXIST contention
 };
 
 struct {
@@ -214,6 +229,10 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
 
     __u64 now = bpf_ktime_get_ns();
     struct tcp_srv_flow *f = bpf_map_lookup_elem(&tcp_srv_flow_map, &key);
+    if (f && !tcp_srv_trylock(f)) {
+        st->busy_drops++;
+        return XDP_DROP;
+    }
     struct tcp_reply r = {0};
 
     if (flags & TCPF_RST) {
@@ -225,13 +244,15 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
         // gets a challenge ACK on a synchronized flow (a genuine peer answers
         // with an RST at the right seq) and is ignored in SYN_RCVD.
         if (seq == f->rcv_nxt) {
-            if (f->state != TS_SYN_RCVD)
+            __u8 was_est = (f->state != TS_SYN_RCVD);
+            if (bpf_map_delete_elem(&tcp_srv_flow_map, &key) == 0 && was_est)
                 st->reset_est++;
-            bpf_map_delete_elem(&tcp_srv_flow_map, &key);
+            // Leave f->busy = 1 (delete poisoning) so any concurrent CPU
+            // holding an RCU pointer to this slot fails trylock and drops.
             return XDP_DROP;
         }
         if (f->state == TS_SYN_RCVD)
-            return XDP_DROP;
+            goto drop;
         r.seq = f->snd_nxt;
         r.ack = f->rcv_nxt;
         r.flags = TCPF_ACK;
@@ -253,41 +274,60 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
             st->challenge_acks++;
             goto send;
         }
-        struct tcp_srv_flow nf = {0};
         if (f && f->state == TS_SYN_RCVD && f->rcv_nxt == seq + 1) {
             // Same SYN again: our SYN-ACK was lost, resend the same one. The
             // entry is alive: refresh its age for the control-plane sweeper.
             f->last_ns = now;
-            nf = *f;
+            r.seq = f->iss;
+            r.ack = f->rcv_nxt;
+            r.wscale = f->wscale_ok ? 7 : 0xFF;
         } else {
-            if (f) {
-                // fast recycle of a stale entry (no TIME_WAIT): a SYN_RCVD
-                // flow with another ISN, or a LAST_ACK flow (the peer is done)
-                st->recycled++;
-                if (f->state != TS_SYN_RCVD)
-                    st->recycled_est++;
-            }
             __u8 ws = 0xFF;
             __u16 peer_mss = 0;
             if (doff > 5)
                 tcp_parse_syn_opts(ctx, l4_off, doff, &ws, &peer_mss);
-            nf.state = TS_SYN_RCVD;
-            nf.wscale_ok = (ws != 0xFF);
-            nf.iss = bpf_get_prandom_u32();
-            nf.snd_nxt = nf.iss + 1;
-            nf.rcv_nxt = seq + 1;
-            nf.last_ns = now;
-            if (bpf_map_update_elem(&tcp_srv_flow_map, &key, &nf, BPF_ANY) < 0) {
-                st->table_full++;
-                return XDP_DROP;
+            __u8 wscale_ok = (ws != 0xFF);
+            __u32 iss = bpf_get_prandom_u32();
+            __u32 rcv_nxt = seq + 1;
+            if (f) {
+                // Fast recycle in place while holding f->busy == 1 (a SYN_RCVD
+                // flow with another ISN, or a LAST_ACK flow): avoids a map
+                // allocation and keeps updates serialized across CPUs.
+                st->recycled++;
+                if (f->state != TS_SYN_RCVD)
+                    st->recycled_est++;
+                f->state = TS_SYN_RCVD;
+                f->wscale_ok = wscale_ok;
+                f->unacked_segs = 0;
+                f->iss = iss;
+                f->snd_nxt = iss + 1;
+                f->rcv_nxt = rcv_nxt;
+                f->bytes_rcvd = 0;
+                f->last_ns = now;
+            } else {
+                struct tcp_srv_flow nf = {0};
+                nf.state = TS_SYN_RCVD;
+                nf.wscale_ok = wscale_ok;
+                nf.iss = iss;
+                nf.snd_nxt = iss + 1;
+                nf.rcv_nxt = rcv_nxt;
+                nf.last_ns = now;
+                long err = bpf_map_update_elem(&tcp_srv_flow_map, &key, &nf, BPF_NOEXIST);
+                if (err < 0) {
+                    if (err == -EEXIST)
+                        st->busy_drops++;
+                    else
+                        st->table_full++;
+                    return XDP_DROP;
+                }
             }
+            r.seq = iss;
+            r.ack = rcv_nxt;
+            r.wscale = wscale_ok ? 7 : 0xFF;
         }
-        r.seq = nf.iss;
-        r.ack = nf.rcv_nxt;
         r.flags = TCPF_SYN | TCPF_ACK;
         r.opt_len = TCP_SYN_OPT_LEN;
         r.mss = cfg->mss;
-        r.wscale = nf.wscale_ok ? 7 : 0xFF;
         st->synack_sent++;
         goto send;
     }
@@ -311,7 +351,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
     }
     if (!(flags & TCPF_ACK)) {
         st->unexpected++;
-        return XDP_DROP;
+        goto drop;
     }
 
     __u8 state = f->state;
@@ -415,8 +455,9 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
 
     if (state == TS_LAST_ACK) {
         if (ack == f->snd_nxt) {
-            bpf_map_delete_elem(&tcp_srv_flow_map, &key);
-            st->closed++;
+            if (bpf_map_delete_elem(&tcp_srv_flow_map, &key) == 0)
+                st->closed++;
+            // Leave f->busy = 1 (delete poisoning) until LRU reuse overwrites the slot.
             return XDP_DROP;
         }
         if (ack == f->snd_nxt - 1 && !need_ack) {
@@ -431,7 +472,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
     }
 
     if (!need_ack)
-        return XDP_DROP;
+        goto drop;
     f->unacked_segs = 0;
     r.seq = f->snd_nxt;
     r.ack = f->rcv_nxt;
@@ -439,11 +480,20 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
     st->acks_sent++;
 
 send:
+    if (f) {
+        tcp_srv_unlock(f);
+        f = NULL;
+    }
     if (tcp_reply_inplace(ctx, l3_off, cfg->ip_version, cfg->vlan_id && !tagged, cfg->vlan_id, cfg->vlan_pcp, &r) < 0) {
         st->build_errors++;
         return XDP_DROP;
     }
     return XDP_TX;
+
+drop:
+    if (f)
+        tcp_srv_unlock(f);
+    return XDP_DROP;
 }
 
 #endif // XDP_TCP_SERVER_H

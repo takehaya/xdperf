@@ -90,10 +90,11 @@ func TestSweepTCPServerFlows(t *testing.T) {
 	}
 	old := now - uint64(time.Minute)
 	entries := map[uint16]coreelf.BpfTcpSrvFlow{
-		1: {State: tcpSrvLastAck, Iss: 1, LastNs: old},     // swept, closed_implicit
-		2: {State: tcpSrvLastAck, Iss: 2, LastNs: now},     // fresh: kept
-		3: {State: tcpSrvSynRcvd, Iss: 3, LastNs: old},     // swept, syn_timeouts
-		4: {State: tcpSrvEstablished, Iss: 4, LastNs: old}, // established: never swept
+		1: {State: tcpSrvLastAck, Iss: 1, LastNs: old},          // swept, closed_implicit
+		2: {State: tcpSrvLastAck, Iss: 2, LastNs: now},          // fresh: kept
+		3: {State: tcpSrvSynRcvd, Iss: 3, LastNs: old},          // swept, syn_timeouts
+		4: {State: tcpSrvEstablished, Iss: 4, LastNs: old},      // established: never swept
+		5: {Busy: 1, State: tcpSrvLastAck, Iss: 5, LastNs: old}, // held by a CPU: skipped
 	}
 	for port, v := range entries {
 		k := coreelf.BpfTcpSrvKey{Port: port}
@@ -115,8 +116,8 @@ func TestSweepTCPServerFlows(t *testing.T) {
 	if err := x.sweepTCPServerFlows(sw, uint64(10*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if exists(1) || !exists(2) || exists(3) || !exists(4) {
-		t.Fatalf("after sweep: 1=%v 2=%v 3=%v 4=%v", exists(1), exists(2), exists(3), exists(4))
+	if exists(1) || !exists(2) || exists(3) || !exists(4) || !exists(5) {
+		t.Fatalf("after sweep: 1=%v 2=%v 3=%v 4=%v 5=%v", exists(1), exists(2), exists(3), exists(4), exists(5))
 	}
 	if sw.closedImplicit.Load() != 1 || sw.synTimeouts.Load() != 1 {
 		t.Fatalf("counts: closed_implicit %d syn_timeouts %d", sw.closedImplicit.Load(), sw.synTimeouts.Load())
@@ -128,11 +129,16 @@ func TestSweepTCPServerFlows(t *testing.T) {
 	if sw.closedImplicit.Load() != 1 {
 		t.Fatalf("double counted: %d", sw.closedImplicit.Load())
 	}
-	// Shutdown sweep: the fresh LAST_ACK goes too, ESTABLISHED stays.
+	// Clear Busy on port 5 and run shutdown sweep: ports 2 and 5 go, ESTABLISHED stays.
+	k5 := coreelf.BpfTcpSrvKey{Port: 5}
+	v5 := coreelf.BpfTcpSrvFlow{Busy: 0, State: tcpSrvLastAck, Iss: 5, LastNs: old}
+	if err := objs.TcpSrvFlowMap.Put(&k5, &v5); err != nil {
+		t.Fatal(err)
+	}
 	if err := x.sweepTCPServerFlows(sw, 0); err != nil {
 		t.Fatal(err)
 	}
-	if exists(2) || !exists(4) || sw.closedImplicit.Load() != 2 {
-		t.Fatalf("shutdown sweep: 2=%v 4=%v closed_implicit %d", exists(2), exists(4), sw.closedImplicit.Load())
+	if exists(2) || !exists(4) || exists(5) || sw.closedImplicit.Load() != 3 {
+		t.Fatalf("shutdown sweep: 2=%v 4=%v 5=%v closed_implicit %d", exists(2), exists(4), exists(5), sw.closedImplicit.Load())
 	}
 }
