@@ -142,7 +142,7 @@ func TestTCPExchangeValidation(t *testing.T) {
 		"rounds 0 unbounded": {
 			mutate: func(f *guest.TCPFlowVariant) { f.Flows[0].Rounds = u32p(0) },
 			cfg:    func(x *Xdperf) { x.cfg.Count, x.cfg.Duration = 0, 0 },
-			want:   "rounds 0 runs until --duration or --count",
+			want:   "rounds 0 runs until --duration, --count, or --infinite",
 		},
 		"rounds 0 with close server": {
 			mutate: func(f *guest.TCPFlowVariant) { f.Flows[0].Rounds = u32p(0); f.Close = "server" },
@@ -182,6 +182,30 @@ func TestTCPExchangeValidation(t *testing.T) {
 	r.VariablePacketTemplate.Variants = r.VariablePacketTemplate.Variants[1:]
 	if err := x.prepareMixed(r); err != nil {
 		t.Fatal(err)
+	}
+	// rounds 0 is valid with --infinite for both TCP-only (count=0) and mixed (count>0).
+	for _, tc := range []struct {
+		name  string
+		tcp   bool
+		count uint64
+	}{
+		{"tcp-only infinite", true, 0},
+		{"mixed infinite", false, 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := &Xdperf{cfg: mixedConfig()}
+			x.cfg.Count, x.cfg.Duration, x.cfg.Infinite = tc.count, 0, true
+			r := exchangeResponse(func(f *guest.TCPFlowVariant) { f.Flows[0].Rounds = u32p(0) })
+			if tc.tcp {
+				r.VariablePacketTemplate.Variants = r.VariablePacketTemplate.Variants[1:]
+			}
+			if err := x.prepareMixed(r); err != nil {
+				t.Fatalf("prepareMixed: %v", err)
+			}
+			if err := x.cfg.validateRunBounds(x.mixed); err != nil {
+				t.Fatalf("validateRunBounds: %v", err)
+			}
+		})
 	}
 }
 

@@ -103,7 +103,7 @@ func parseTCPExchange(f *guest.TCPFlowVariant, timed bool) ([]tcpExchangeFlow, b
 			return nil, false, fmt.Errorf("flow %d: a download (bytes 0) has one response; rounds must be 1", i)
 		}
 		if out[i].rounds == 0 && !timed {
-			return nil, false, fmt.Errorf("flow %d: rounds 0 runs until --duration or --count", i)
+			return nil, false, fmt.Errorf("flow %d: rounds 0 runs until --duration, --count, or --infinite", i)
 		}
 		if out[i].rounds == 0 && f.Close == "server" {
 			return nil, false, fmt.Errorf("flow %d: rounds 0 has no last round, so close server would always count the peer FIN as early", i)
@@ -159,8 +159,8 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 	if len(set.Variants) > 16 || set.Pattern != guest.VariantSelectionModeMixed {
 		return fmt.Errorf("mixed TCP variants require pattern=mixed and at most 16 variants")
 	}
-	if x.cfg.Infinite || x.cfg.RxDevice != "" || x.cfg.SwapResp {
-		return fmt.Errorf("mixed variants do not support --infinite, --rx-device or --swap-resp")
+	if x.cfg.RxDevice != "" || x.cfg.SwapResp {
+		return fmt.Errorf("mixed variants do not support --rx-device or --swap-resp")
 	}
 	plan := &mixedPlan{packets: guest.GeneratorProcessResponse{TemplateType: guest.GeneratorTemplateTypeVariable}}
 	plan.packets.VariablePacketTemplate.Pattern = set.Pattern
@@ -202,15 +202,15 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 			}
 			plan.repeat = true
 			plan.cps = f.CPS
-			untilDuration := *f.Connections == 0
-			if untilDuration && x.cfg.Duration <= 0 {
-				return fmt.Errorf("connections=0 requires --duration")
+			untilEnd := *f.Connections == 0
+			if untilEnd && x.cfg.Duration <= 0 && !x.cfg.Infinite {
+				return fmt.Errorf("connections=0 requires --duration or --infinite")
 			}
 			capacity := 65536 - portBase
 			plan.attempts = uint64(*f.Connections)
 			plan.connections = int(min(uint64(*f.Connections), uint64(capacity)))
-			plan.reuse = untilDuration || uint64(*f.Connections) > uint64(capacity)
-			if untilDuration {
+			plan.reuse = untilEnd || uint64(*f.Connections) > uint64(capacity)
+			if untilEnd {
 				plan.connections = capacity
 			}
 			plan.portReuseDelay = time.Minute
@@ -227,7 +227,7 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 		if err := validateTCPFlowParams(v); err != nil {
 			return fmt.Errorf("TCP variant %d: %w", i, err)
 		}
-		timed := x.cfg.Duration > 0 || x.cfg.Count != 0
+		timed := x.cfg.Duration > 0 || x.cfg.Count != 0 || x.cfg.Infinite
 		xchg, hasXchg, err := parseTCPExchange(f, timed)
 		if err != nil {
 			return fmt.Errorf("TCP variant %d: %w", i, err)
@@ -344,8 +344,8 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 			if b == 0 && plan.repeat {
 				return fmt.Errorf("connections cannot be used with unlimited bytes (0)")
 			}
-			if b == 0 && x.cfg.Duration <= 0 && x.cfg.Count == 0 {
-				return fmt.Errorf("unlimited TCP flow requires --count or --duration")
+			if b == 0 && x.cfg.Duration <= 0 && x.cfg.Count == 0 && !x.cfg.Infinite {
+				return fmt.Errorf("unlimited TCP flow requires --count, --duration, or --infinite")
 			}
 			targets = append(targets, b)
 		}
@@ -360,7 +360,7 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 	if !plan.repeat {
 		plan.connections = plan.flows
 	}
-	if x.cfg.Count > math.MaxInt64 && (!plan.repeat || !x.cfg.CountFromDuration) {
+	if !x.cfg.Infinite && x.cfg.Count > math.MaxInt64 && (!plan.repeat || !x.cfg.CountFromDuration) {
 		return fmt.Errorf("mixed --count must be <= %d", int64(math.MaxInt64))
 	}
 	if plan.repeat && x.cfg.CountFromDuration {
@@ -511,6 +511,16 @@ func (x *Xdperf) readMixedRXStats() (mixedRXTotals, error) {
 
 // validateRunBounds needs the plugin response to distinguish finite TCP-only runs.
 func (c *Config) validateRunBounds(mixed *mixedPlan) error {
+	if c.Infinite {
+		if mixed == nil || mixed.packetWeight != 0 {
+			if c.Count == 0 {
+				return fmt.Errorf("--infinite requires --count to be specified (used as packet pool size)")
+			}
+		} else if c.Count > 0 {
+			return fmt.Errorf("--infinite with TCP-only variants does not accept --count")
+		}
+		return nil
+	}
 	if c.DurationCountError != nil && (mixed == nil || !mixed.repeat) {
 		return c.DurationCountError
 	}

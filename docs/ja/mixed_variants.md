@@ -193,7 +193,8 @@ SYN、データ、FIN、再送、プローブ、RST を含み、idle、build 失
 TCP だけの場合は packet 用のベースパケットと Diff を初期化せず、すべての送信機会を TCP に配分します。
 TCP だけなら `--duration` に `--pps` は不要です。
 packet を含む集合で時間指定する場合は `--count` を省き、`--duration` と `--pps` を指定します。
-packet を含む集合では Diff プールを初期化するため count か duration が必要です。
+packet を含む集合では Diff プールを初期化するため `--count` または `--duration` が必要です (`--infinite` では `--count` で Diff プール長を指定し、`--pps` は無視してシグナルまで送信します)。
+TCP のみの集合で `--infinite` を使う場合は Diff プールが無いため `--count` を省略します。
 混合の `--pps` は TX イテレーション数の上限であり、実際の送信フレーム数ではありません。
 `--count` を指定する場合は worker 数以上である必要があります。
 
@@ -202,7 +203,7 @@ Diff プール長は従来どおり `min(count, 131072 × worker 数)` で、列
 複数バリアントの sequential 選択では、CPU0 のブロックがバリアント 0 の範囲内に収まり、CPU0 がバリアント 0 だけを送ることがあります。
 混合では TCP も同じ予算を消費するため、パケット列の到達範囲は TCP との配分に依存します。
 
-`--infinite`、`--rx-device`、`--swap-resp` は混合モードでは使えません。
+`--rx-device` と `--swap-resp` は混合モードでは使えません。
 宛先、接続数、バイト数、TCP 設定はプラグインから渡します。
 `window_segs`、`mss`、`rto_ms` の 0 は既定値 (32、自動、200 ms)、空の `ip_id` は `flow` を使います。
 `--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp` は responder 専用です。

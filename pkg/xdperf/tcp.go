@@ -587,9 +587,10 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 	defer lrx.Close()
 
 	// Rate limiting: --pps caps the number of TX iterations (segments) per second.
+	// --infinite runs at maximum speed and ignores --pps, matching packet mode.
 	repeat := uint32(tcpTxRepeatBurst)
 	var interval time.Duration
-	if x.cfg.PPS > 0 {
+	if x.cfg.PPS > 0 && !x.cfg.Infinite {
 		// Fractional per-worker rate: with --pps below the worker count each
 		// worker runs less than once per second instead of being rounded
 		// up to 1 pps (which would exceed the total).

@@ -41,13 +41,14 @@ sudo xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin --durati
 
 数値の 0 は既定値を使い、`ip_id` の空文字列は `flow` を使います。
 全フローが有限なら `--count` と `--duration` は省略できます。
-`bytes: "0"` を含む場合は、いずれかの上限が必要です (`response_bytes` を指定したダウンロードを除きます)。
+`bytes: "0"` を含む場合は、`--count`、`--duration`、または `--infinite` が必要です (`response_bytes` を指定したダウンロードを除きます)。
 `--count` は SYN、再送、FIN を含む TX worker の総フレーム数の上限です。
 全 TCP フローが先に完了すれば count 未満で終了します。
 count に達すると、drain は行わず、短時間の linger の後に未完了フローの警告を出して終了します (失敗したフローも、最後の往復の前に相手が閉じたフローもなければ、終了コードは 0 です)。
 `--duration` とシグナルでは drain で接続を閉じ、この終了処理のフレームは count の対象外です。
+`--infinite` は `--pps` を無視して最高速で送信し、SIGINT/SIGTERM で TCP フローを drain して終了します (TCP のみの集合では `--count` を省略します)。
 `--pps` は待機を含む TX イテレーション数の上限で、TCP だけの duration 実行には不要です。
-`--infinite`、`--rx-device`、`--swap-resp` は TCP フローと併用できません。
+`--rx-device` と `--swap-resp` は TCP フローと併用できません。
 `--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp` は responder 専用で、`--tcp-server` がなければ明示指定を拒否します (環境変数も同様)。
 
 ### 出力
@@ -231,7 +232,7 @@ sudo out/bin/xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin 
   --cfg '{"dst_ip":"192.0.2.2","flows":4,"bytes":"1024","connections":1000}'
 ```
 
-`connections: 0` は `--duration` が必須です。
+`connections: 0` は `--duration` または `--infinite` が必須です。
 時間またはシグナルで新規接続を止め、開始済みの接続を既存の drain 処理で閉じます。
 この途中 close は、最終ログの `reason` (`duration elapsed` / `signal`) で、予定数の完了 (`all flows closed`) と区別できます。
 初版では TCP バリアント1つだけを使用でき、packet との混合、複数 TCP バリアント、`bytes: "0"`、`--count` との併用は拒否します。
@@ -319,7 +320,7 @@ sudo xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin \
 | tcpflow.go の設定 | 既定 | 意味 |
 |---|---|---|
 | `response_bytes` | 省略 | リクエスト 1 回あたりの応答バイト数です。0 より大きい十進文字列で指定します。指定すると、`bytes` はリクエスト 1 回あたりのバイト数になります |
-| `rounds` | 1 | 1 接続あたりの往復回数です。0 の場合は `--duration` または `--count` の上限に達するまで繰り返します。`response_bytes` が必要です |
+| `rounds` | 1 | 1 接続あたりの往復回数です。0 の場合は `--duration`、`--count`、または `--infinite` (シグナル停止) まで繰り返します。`response_bytes` が必要です |
 | `close` | `client` | `client` は最後の応答を受信したあとに FIN を送信し、`server` は相手の FIN を待ちます |
 | `response_until_fin` | `false` | リクエストを 1 回送信し、相手の FIN までを応答として扱います (HTTP/1.0 形式) |
 | `response_timeout_ms` | 10000 | 応答待ちの間 (`close: "server"` では相手の FIN を待つ間も)、指定時間にわたってデータも FIN も受信しなかったフローを RST で失敗扱いにします |

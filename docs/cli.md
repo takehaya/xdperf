@@ -247,10 +247,11 @@ Closing frames sent during duration/signal drain or abort are outside this count
 All TCP flows completing first ends the run below count.
 At count, the sender skips drain, lingers for 2×RTO, and warns about unfinished flows; the exit status is 0 unless a flow failed or a peer closed before the last round.
 Finite TCP-only sets need neither count nor duration, and TCP-only duration needs no PPS.
-A zero-byte (unlimited) flow requires count or duration.
-Sets containing packets require count or duration, and PPS with duration.
+A zero-byte (unlimited) flow requires count, duration, or `--infinite`.
+Sets containing packets require count, duration, or `--infinite` (with `--count` as the packet Diff pool size); duration with packets requires PPS.
+`--infinite` runs at maximum speed (ignoring `--pps`) until SIGINT/SIGTERM, draining open TCP flows cleanly; TCP-only sets omit `--count`.
 PPS limits TX iterations, including TCP iterations that send nothing.
-Mixed mode rejects `--infinite`, `--rx-device`, and `--swap-resp`.
+Mixed mode rejects `--rx-device` and `--swap-resp`.
 The packet Diff pool remains `min(count, 131072 × parallelism)` and count must be at least parallelism when specified.
 The plugin supplies destinations, flow counts, byte targets and TCP tuning settings.
 Use `--recv` to count packet replies; TCP replies are always processed.
