@@ -522,6 +522,14 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 					zap.Uint32("grid_ports", g.gridPorts),
 					zap.Uint32("flows", g.flowCount),
 				)
+				if ports2D[i] < wantPorts2D[i] {
+					x.Logger.Warn("TCP 2D ports per source IP reduced to fit global flow cap",
+						zap.Int("group", i),
+						zap.Uint32("requested_ports", wantPorts2D[i]),
+						zap.Uint32("allocated_ports", ports2D[i]),
+						zap.Int("max_flows", maxTCPFlows),
+					)
+				}
 			}
 		} else if g.repeat && len(g.variant.Params) != 0 && x.Logger != nil {
 			if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); (seq && rawCard > uint64(len(g.flowBytes))) || (!seq && len(g.flowBytes) < maxGridIPsPerGroup) {
@@ -542,8 +550,8 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 			plan.repeat = true
 			g.reuse = g.attempts == 0 || g.attempts > uint64(g.flowCount)
 			plan.reuse = plan.reuse || g.reuse
-			if g.reuse && x.cfg.TCPFlowReport != "" {
-				return fmt.Errorf("--tcp-flow-report cannot be used when connections may reuse source ports")
+			if (g.reuse || is2D[i]) && x.cfg.TCPFlowReport != "" {
+				return fmt.Errorf("--tcp-flow-report cannot be used when connections reuse source ports or expand across a 2D source-IP grid")
 			}
 			if g.reuse && len(g.flowBytes) > int(g.flowCount) {
 				g.flowBytes = g.flowBytes[:g.flowCount]

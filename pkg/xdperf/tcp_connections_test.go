@@ -676,6 +676,8 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 		cfg := mixedConfig()
 		cfg.Count = 0
 		cfg.Duration = time.Second
+		cfg.Sender = true
+		flowSz, slotSz, srcSz, rxSz := calculateTCPMapSizes(cfg, resp)
 		x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
 		if err := x.prepareMixed(resp); err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -684,8 +686,11 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 			t.Fatalf("total flows %d exceeds cap %d", x.mixed.connections, maxTCPFlows)
 		}
 		g0, g1 := x.mixed.groups[0], x.mixed.groups[1]
-		if g0.gridIPs != 256 || g0.gridPorts == 0 || g1.gridIPs != 1 || g1.flowCount != 27768 {
+		if g0.gridIPs != 256 || g0.gridPorts != 8083 || g1.gridIPs != 1 || g1.flowCount != 27768 || g1.portFirst != 18083 || g1.flowFirst != 2069248 {
 			t.Fatalf("unexpected groups: g0=%+v g1=%+v", g0, g1)
+		}
+		if flowSz < uint32(x.mixed.connections) || slotSz < uint32(x.mixed.flows) || srcSz < 257 || rxSz < 256 {
+			t.Fatalf("map sizes under-allocated: flow=%d slot=%d src=%d rx=%d", flowSz, slotSz, srcSz, rxSz)
 		}
 	})
 
@@ -699,13 +704,15 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 		cfg := mixedConfig()
 		cfg.Count = 0
 		cfg.Duration = time.Second
+		cfg.Sender = true
+		flowSz, _, _, rxSz := calculateTCPMapSizes(cfg, resp)
 		x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
 		if err := x.prepareMixed(resp); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		g0, g1 := x.mixed.groups[0], x.mixed.groups[1]
-		if g0.gridPorts != 4096 || g1.gridPorts != 4096 || x.mixed.connections != maxTCPFlows {
-			t.Fatalf("unfair 2D water-fill: g0.ports=%d g1.ports=%d total=%d", g0.gridPorts, g1.gridPorts, x.mixed.connections)
+		if g0.gridPorts != 4096 || g1.gridPorts != 4096 || x.mixed.connections != maxTCPFlows || flowSz != maxTCPFlows || rxSz < 512 {
+			t.Fatalf("unfair 2D water-fill: g0.ports=%d g1.ports=%d total=%d flowSz=%d rxSz=%d", g0.gridPorts, g1.gridPorts, x.mixed.connections, flowSz, rxSz)
 		}
 	})
 
@@ -719,6 +726,21 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 		x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
 		if err := x.prepareMixed(resp); err == nil {
 			t.Fatal("accepted >256 sequential source IPs in 2D mode")
+		}
+	})
+
+	t.Run("finite 2D rejects --tcp-flow-report", func(t *testing.T) {
+		resp := mixedResponse()
+		resp.VariablePacketTemplate.TCPPortBase = 10000
+		v := mk2DVariant(0xc0000201, 4)
+		v.TCPFlow.Connections = ptrConnections(60000)
+		resp.VariablePacketTemplate.Variants = []guest.PacketVariant{v}
+		cfg := mixedConfig()
+		cfg.Count = 0
+		cfg.TCPFlowReport = "flows.csv"
+		x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
+		if err := x.prepareMixed(resp); err == nil {
+			t.Fatal("accepted --tcp-flow-report with 2D grid")
 		}
 	})
 

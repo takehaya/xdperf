@@ -93,7 +93,7 @@ func plugin_process(_, _, _, _ uint32) int32 {
 			Close: req.Close, ResponseUntilFin: req.ResponseUntilFin, ResponseTimeoutMillis: req.ResponseTimeoutMillis,
 		},
 	}
-	if req.SrcIP != "" || req.SrcIPCount > 0 {
+	if req.SrcIP != "" || req.SrcIPCount > 0 || req.DstMAC != "" {
 		srcIP := net.ParseIP(req.SrcIP)
 		if srcIP == nil {
 			guest.Log(3, "tcpflow.go: src_ip must be a valid IP literal when src_ip or src_ip_count is set")
