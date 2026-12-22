@@ -110,7 +110,7 @@ func TestTCPConnectionMaps(t *testing.T) {
 }
 
 func TestTCPMultiGroupConnectionsAndCPSBPF(t *testing.T) {
-	pinMixedTestCPU(t)
+	cpu := pinMixedTestCPU(t)
 	// Group 0: non-repeating, 1 flow (slot 0 -> flow 0, port 65530).
 	// Group 1: repeating, 2 slots, connections=6, 3 ports (slots 1..2 -> flows 1..3, ports 65531..65533), reuse=true.
 	// Group 2: repeating, 1 slot, connections=2, 2 ports (slot 3 -> flows 4..5, ports 65534..65535), cps=10.
@@ -146,7 +146,7 @@ func TestTCPMultiGroupConnectionsAndCPSBPF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	x := &Xdperf{bpfSpec: spec, cfg: cfg, Device: &net.Interface{MTU: 1500}, cpus: []int{0}, Logger: zap.NewNop()}
+	x := &Xdperf{bpfSpec: spec, cfg: cfg, Device: &net.Interface{MTU: 1500}, cpus: []int{cpu}, Logger: zap.NewNop()}
 	if err := x.prepareMixed(resp); err != nil {
 		t.Fatal(err)
 	}
@@ -389,10 +389,11 @@ func TestTCPMultiGroupMultiCPUMapsAndStartClock(t *testing.T) {
 	// Verify per-flow BytesTarget, TemplateId, SrcPort, and group-local ConnectionId.
 	wantBytes := []uint64{111, 201, 202, 301, 302, 303, 304, 305, 301, 302, 303, 304, 305, 301}
 	wantTmpl := []uint32{0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}
+	wantConnID := []uint64{0, 0, 1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
 	for i := uint32(0); i < uint32(len(wantBytes)); i++ {
 		f := lookupExtensionFlow(t, x, i)
-		if f.SrcPort != 41000+uint16(i) || f.TemplateId != wantTmpl[i] || f.BytesTarget != wantBytes[i] {
-			t.Fatalf("flow[%d]: got %+v, want port=%d tmpl=%d bytes=%d", i, f, 41000+i, wantTmpl[i], wantBytes[i])
+		if f.SrcPort != 41000+uint16(i) || f.TemplateId != wantTmpl[i] || f.BytesTarget != wantBytes[i] || f.ConnectionId != wantConnID[i] {
+			t.Fatalf("flow[%d]: got %+v, want port=%d tmpl=%d bytes=%d connID=%d", i, f, 41000+i, wantTmpl[i], wantBytes[i], wantConnID[i])
 		}
 	}
 

@@ -244,8 +244,8 @@ packet バリアントとの混合、複数 TCP バリアントとの併用、`-
 FAILED も隔離し、DONE への有効な再送 FIN には ACK を返して隔離期限を延ばします。
 隔離中のポートは同時実行枠を占有しませんが、枠間でポートの貸借は行いません。
 
-ポート容量を `P = 65536 - port_base`、実効枠数を `N` とすると、枠 s は `s, s+N, ... < P` の map 添字を循環します。
-接続番号 `j = s + k*N` は64bitで、送信元ポートは `port_base + s + (k mod Qs)*N` (`Qs = 1 + floor((P-1-s)/N)`) です。
+グループに割り当てられたポート容量を `P` (単一バリアント時は `65536 - port_base`)、先頭添字を `flow_first`、実効枠数を `N` とすると、グループ内枠 s は `flow_first + s, flow_first + s + N, ... < flow_first + P` の map 添字を循環します。
+グループ内接続番号 `j = s + k*N` は64bitで、送信元ポートは `port_base + flow_first + s + (k mod Qs)*N` (`Qs = 1 + floor((P-1-s)/N)`) です。
 状態のメモリ量は総接続数に比例しません。
 枠数がポート容量を超える再利用設定では、実効枠数を容量まで減らします。
 `connections` が容量以下の有限設定では、従来どおり全接続の状態を保持します。
@@ -259,7 +259,7 @@ FAILED も隔離し、DONE への有効な再送 FIN には ACK を返して隔�
 `started` は初回 SYN の構築に成功した接続数で、再送を含む `syn_sent` とは別の値です。
 周期表示の CPS は、開始・確立・正常完了の各カウンタ差分を実測経過秒で割ります。
 最終ログの `started_cps`、`established_cps`、`done_cps` は負荷投入期間だけの値で、`load_seconds` と `drain_linger_seconds` を分けて表示します。
-`--tcp-flow-report` は開始済み接続ごとに1行を出力し、`flow` は接続番号 j です。
+`--tcp-flow-report` は開始済み接続ごとに1行を出力し、`flow` は `src_port - port_base` です (単一バリアント時は接続番号 j と一致します)。
 
 `cps` に目標接続開始数/秒を指定できます。
 省略または0は従来の閉ループで、完了を待って接続を補充します。

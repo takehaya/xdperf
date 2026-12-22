@@ -94,7 +94,7 @@ struct tcp_flow {
     __u64 tx_rtx;        // retransmitted data segments (RTO, dup ACK, go-back-N)
     __u64 rx_replies;    // ACK / RST frames TCP RX bounced back for this flow
     __u64 rx_pkts;       // frames received from the peer for this flow
-    __u64 connection_id; // slot + attempt * slot_count, independent of port index
+    __u64 connection_id; // group-local attempt index (slot_in_group + attempt * slot_count)
     __u64 closed_ns;     // terminal transition or last valid retransmitted FIN
     // Request/response rounds (mixed_has_exchange). Go writes the targets,
     // which stay fixed across connection generations like bytes_target; with
@@ -489,7 +489,7 @@ static __always_inline int mixed_flow_closed(__u8 state)
     return state == TF_DONE || state == TF_FAILED || state == TF_SKIPPED;
 }
 
-// A slot owns indices slot, slot+N, ...; wrapping to slot also works when P%N != 0.
+// A slot owns its group's disjoint port sequence, wrapping to flow_first + (slot - slot_first).
 // Returns the flow index of the slot's current flow, -1 without one, -2 when
 // the next generation is still quarantined. A global function, so the verifier
 // checks it once instead of once per scan iteration (see tcp_tx_step_run).
@@ -643,6 +643,63 @@ static __noinline int tcp_start_flow(struct tcp_cpu_state *cs, __u32 first, __u3
     return -1;
 }
 
+// Global functions taking only scalars keep per-group CPS/start branching out
+// of tcp_tx_run's verifier state space (critical on kernel 6.1/6.6/6.12).
+__noinline int tcp_tx_try_start(__u32 selected_group, __u32 first, __u32 count, __u64 now)
+{
+    __u32 zero = 0;
+    const struct tcp_cfg *global = bpf_map_lookup_elem(&tcp_cfg_map, &zero);
+    struct tcp_cpu_state *cs = bpf_map_lookup_elem(&tcp_cpu_state_map, &zero);
+    struct tcp_stats *st = bpf_map_lookup_elem(&tcp_stats_map, &zero);
+    if (!global || !cs || !st)
+        return -1;
+    const struct mixed_cfg *mcfg = bpf_map_lookup_elem(&mixed_cfg_map, &zero);
+    const struct tcp_cfg *p_cfg = global;
+    struct tcp_cpu_state *p_cs = cs;
+    if (mcfg && mcfg->groups > 1) {
+        if (selected_group == 0xffffffff) {
+            if (global->drain)
+                tcp_flush_group_permits(mcfg->groups, st, now);
+            return -1;
+        }
+        __u32 key = selected_group;
+        const struct tcp_template *gtmpl = bpf_map_lookup_elem(&tcp_template_map, &key);
+        struct tcp_cpu_state *gcs = bpf_map_lookup_elem(&tcp_group_cpu_map, &key);
+        if (!gtmpl || !gcs)
+            return -1;
+        p_cfg = &gtmpl->cfg;
+        p_cs = gcs;
+    }
+    int permit = tcp_start_permit(p_cfg, p_cs, st, now);
+    if (permit && p_cs->service_pending) {
+        st->start_dropped_service++;
+        permit = 0;
+    }
+    // After every new SYN, reserve an iteration for data/retries/FIN even at saturation.
+    p_cs->service_pending = 0;
+    if (!permit)
+        return -1;
+    return tcp_start_flow(p_cs, first, count);
+}
+
+__noinline int tcp_tx_note_start(__u32 selected_group)
+{
+    __u32 zero = 0;
+    struct tcp_stats *st = bpf_map_lookup_elem(&tcp_stats_map, &zero);
+    struct tcp_cpu_state *p_cs = bpf_map_lookup_elem(&tcp_cpu_state_map, &zero);
+    const struct mixed_cfg *mcfg = bpf_map_lookup_elem(&mixed_cfg_map, &zero);
+    if (mcfg && mcfg->groups > 1 && selected_group != 0xffffffff) {
+        __u32 key = selected_group;
+        p_cs = bpf_map_lookup_elem(&tcp_group_cpu_map, &key);
+    }
+    if (!st || !p_cs)
+        return 0;
+    st->start_permits++;
+    p_cs->start_permits++;
+    p_cs->service_pending = 1;
+    return 0;
+}
+
 static __always_inline int tcp_flow_open(__u8 state)
 {
     return state == TF_ESTABLISHED || state == TF_FIN_WAIT_1 || state == TF_FIN_WAIT_2;
@@ -786,7 +843,6 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
     if (!cfg || !cs || !st)
         return XDP_ABORTED;
     struct mixed_state *mixed = bpf_map_lookup_elem(&mixed_state_map, &zero);
-    struct mixed_cfg *mcfg = bpf_map_lookup_elem(&mixed_cfg_map, &zero);
     if (!mixed)
         return XDP_ABORTED;
     if (cs->count == 0) {
@@ -795,12 +851,11 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
     }
 
     const struct tcp_cfg *global = cfg;
-    const struct tcp_cfg *p_cfg = global;
-    struct tcp_cpu_state *p_cs = cs;
+    __u32 selected_group = mixed->selected_group;
     __u32 first = cs->first, count = cs->count;
     __u32 *next = &cs->cursor;
-    if (mixed->selected_group != 0xffffffff) {
-        __u32 key = mixed->selected_group;
+    if (selected_group != 0xffffffff) {
+        __u32 key = selected_group;
         struct mixed_group *group = bpf_map_lookup_elem(&mixed_group_map, &key);
         if (!group)
             return XDP_ABORTED;
@@ -811,45 +866,20 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
             st->idle_iters++;
             return XDP_DROP;
         }
-        if (mcfg && mcfg->groups > 1) {
-            const struct tcp_template *gtmpl = bpf_map_lookup_elem(&tcp_template_map, &key);
-            struct tcp_cpu_state *gcs = bpf_map_lookup_elem(&tcp_group_cpu_map, &key);
-            if (!gtmpl || !gcs)
-                return XDP_ABORTED;
-            p_cfg = &gtmpl->cfg;
-            p_cs = gcs;
-        }
     }
 
     struct tcp_mixed_decision decision = {.now = bpf_ktime_get_ns()};
     int kind = TXA_NONE;
 
-    int permit = 0;
-    if (mcfg && mcfg->groups > 1 && mixed->selected_group == 0xffffffff) {
-        if (global->drain)
-            tcp_flush_group_permits(mcfg->groups, st, decision.now);
-    } else {
-        permit = tcp_start_permit(p_cfg, p_cs, st, decision.now);
-    }
-    if (permit && p_cs->service_pending) {
-        st->start_dropped_service++;
-        permit = 0;
-    }
-    // After every new SYN, reserve an iteration for data/retries/FIN even at saturation.
-    p_cs->service_pending = 0;
-    if (permit) {
-        int start = tcp_start_flow(p_cs, first, count);
-        if (start >= 0) {
-            decision.allow_start = 1;
-            kind = tcp_tx_step_any(start, &decision, extended, exchange);
-            if (kind < 0)
-                return XDP_ABORTED;
-            if (kind != TXA_NONE && kind != TXA_CLOSED) {
-                st->start_permits++;
-                p_cs->start_permits++;
-                p_cs->service_pending = 1;
-                goto build;
-            }
+    int start = tcp_tx_try_start(selected_group, first, count, decision.now);
+    if (start >= 0) {
+        decision.allow_start = 1;
+        kind = tcp_tx_step_any(start, &decision, extended, exchange);
+        if (kind < 0)
+            return XDP_ABORTED;
+        if (kind != TXA_NONE && kind != TXA_CLOSED) {
+            tcp_tx_note_start(selected_group);
+            goto build;
         }
     }
     decision.allow_start = 0;
@@ -919,6 +949,7 @@ build:;
         if (!sel->started) {
             sel->started = 1;
             st->started++;
+            const struct mixed_cfg *mcfg = bpf_map_lookup_elem(&mixed_cfg_map, &zero);
             const struct tcp_cfg *scfg = (mcfg && mcfg->groups > 1 && tmpl->cfg.flow_count) ? &tmpl->cfg : global;
             if (scfg->slot_count && sel->connection_id >= scfg->flow_count)
                 st->port_reuses++;

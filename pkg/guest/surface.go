@@ -254,6 +254,8 @@ type TCPFlowVariant struct {
 	SynOptions  []byte `json:"syn_options,omitempty"`
 	DataOptions []byte `json:"data_options,omitempty"`
 	// Flows are numbered in variant/array order and get globally unique source ports.
+	// A variant with Connections reserves its allocated port count in the shared port space,
+	// shifting subsequent variants' flow indices, source ports, and outer UDP entropy offsets.
 	Flows []TCPFlow `json:"flows"`
 }
 
