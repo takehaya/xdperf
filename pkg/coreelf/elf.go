@@ -54,6 +54,7 @@ func ReadCollection(constants map[string]any, diffMapSize uint32, debug ...bool)
 //   - tcp_slot_map      client TCP repetition slot table (1 in non-repeat modes)
 //   - tcp_src_ip_map    deduplicated per-flow source IP overrides
 //   - tcp_rx_ip_map     2D (dst_ip, group) -> flow_base lookup table
+//   - tcp_flow_rb       ringbuf streaming evicted flow ledgers on port reuse
 func ReadCollectionWithSizes(constants map[string]any, sizes map[string]uint32, debug ...bool) (*BpfObjects, *ebpf.CollectionSpec, error) {
 	return readCollection(constants, sizes, true, debug...)
 }
@@ -276,6 +277,8 @@ type MixedProgramFeatures struct {
 	Exchange bool
 	// Grid2DRX enables 2D (dst_ip, dst_port) RX lookup for multi-source-IP port reuse.
 	Grid2DRX bool
+	// FlowReport enables ringbuf emission of evicted flow ledgers on port reuse.
+	FlowReport bool
 }
 
 // LoadMixedProgramsWithFeatures specializes builders before verification. The
@@ -305,14 +308,15 @@ func LoadMixedProgramsWithFeatures(objs *BpfObjects, spec *ebpf.CollectionSpec, 
 		return 0
 	}
 	for name, value := range map[string]uint32{
-		"mixed_has_timestamps": flag(features.Timestamps),
-		"mixed_has_payload":    flag(features.Payload),
-		"mixed_has_exchange":   flag(features.Exchange),
-		"mixed_has_2d_rx":      flag(features.Grid2DRX),
-		"mixed_max_lengths":    features.Lengths,
-		"mixed_max_outer_ips":  features.OuterIPs,
-		"mixed_max_udps":       features.UDPs,
-		"mixed_has_lco":        lco,
+		"mixed_has_timestamps":  flag(features.Timestamps),
+		"mixed_has_payload":     flag(features.Payload),
+		"mixed_has_exchange":    flag(features.Exchange),
+		"mixed_has_2d_rx":       flag(features.Grid2DRX),
+		"mixed_has_flow_report": flag(features.FlowReport),
+		"mixed_max_lengths":     features.Lengths,
+		"mixed_max_outer_ips":   features.OuterIPs,
+		"mixed_max_udps":        features.UDPs,
+		"mixed_has_lco":         lco,
 	} {
 		v, ok := spec.Variables[name]
 		if !ok {

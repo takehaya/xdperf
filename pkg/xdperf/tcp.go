@@ -727,6 +727,15 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 	}
 
 	x.beginSummary()
+	flowReport, err := x.startTCPFlowReportStreamer()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if flowReport != nil {
+			flowReport.abort()
+		}
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	statsDone := make(chan struct{})
@@ -966,10 +975,17 @@ loop:
 	}
 	// The report is written even when flows failed: that is when the
 	// per-flow view matters most.
-	if err := x.writeTCPFlowReport(); err != nil {
-		x.Logger.Error("tcp flow report failed", zap.Error(err))
+	var reportErr error
+	if flowReport != nil {
+		reportErr = flowReport.finish(x)
+		flowReport = nil
+	} else {
+		reportErr = x.writeTCPFlowReport()
+	}
+	if reportErr != nil {
+		x.Logger.Error("tcp flow report failed", zap.Error(reportErr))
 		if statsErr == nil {
-			statsErr = err
+			statsErr = reportErr
 		}
 	}
 	if firstErr != nil {
@@ -1077,13 +1093,21 @@ func (x *Xdperf) finishTCPRun(s coreelf.BpfTcpStats) error {
 }
 
 // tcpRunError fails a run whose flows did not complete (e.g. every SYN
-// refused) or whose peers closed before the requested rounds were done.
+// refused), whose peers closed before the requested rounds were done, or whose
+// streaming --tcp-flow-report dropped records from tcp_flow_rb.
 func (x *Xdperf) tcpRunError(s coreelf.BpfTcpStats) error {
+	var errs []error
 	if s.Failed > 0 {
-		return fmt.Errorf("%d of %d flows failed (aborted %d, retransmit give-ups %d, FIN_WAIT_2 timeouts %d, response timeouts %d)",
-			s.Failed, x.mixed.connections, s.Aborted, s.RtxGiveups, s.FinWait2Timeouts, s.RespTimeouts)
+		errs = append(errs, fmt.Errorf("%d of %d flows failed (aborted %d, retransmit give-ups %d, FIN_WAIT_2 timeouts %d, response timeouts %d)",
+			s.Failed, x.mixed.connections, s.Aborted, s.RtxGiveups, s.FinWait2Timeouts, s.RespTimeouts))
 	}
-	return tcpRoundsError(s)
+	if err := tcpRoundsError(s); err != nil {
+		errs = append(errs, err)
+	}
+	if s.RingbufDrops > 0 {
+		errs = append(errs, fmt.Errorf("tcp flow report dropped %d records (ringbuf full)", s.RingbufDrops))
+	}
+	return errors.Join(errs...)
 }
 
 // tcpRoundsError fails a run whose peers closed before the requested rounds
@@ -1180,6 +1204,7 @@ func (x *Xdperf) showTCPFinalStats(recs []coreelf.BpfTcpStats) (coreelf.BpfTcpSt
 			ResponseTimeouts:       s.RespTimeouts,
 			ShortResponses:         s.ShortResponses,
 			PeerClosedEarly:        s.PeerClosedEarly,
+			RingbufDrops:           s.RingbufDrops,
 		}
 	}
 	x.Logger.Info("tcp final statistics",
@@ -1229,6 +1254,7 @@ func (x *Xdperf) showTCPFinalStats(recs []coreelf.BpfTcpStats) (coreelf.BpfTcpSt
 		zap.Uint64("response_timeouts", s.RespTimeouts),
 		zap.Uint64("short_responses", s.ShortResponses),
 		zap.Uint64("peer_closed_early", s.PeerClosedEarly),
+		zap.Uint64("ringbuf_drops", s.RingbufDrops),
 	)
 	return s, nil
 }

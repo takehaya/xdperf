@@ -131,7 +131,7 @@ These drop reasons distinguish worker delay, busy owned slots, quarantine waits,
 After each new SYN, at least one iteration services data, retransmissions or FIN; a separate SYN cursor preserves normal round-robin order.
 `port_exhausted` remains false because repetition waits for quarantine expiry.
 CSV remains available for finite attempts within the port capacity, with the connection number in `flow`.
-`--tcp-flow-report` is rejected when reuse is possible (`connections: 0` or a limit above port capacity), since retained states cannot preserve the complete CSV history.
+`--tcp-flow-report` also works with port reuse and 2D grids: evicted terminal states stream through a 16 MiB BPF ringbuf into the CSV during the run, and remaining entries are swept on shutdown (`flow` holds the connection number `j`, or `<group>:<j>` with multiple TCP groups; any `ringbuf_drops` fail the run after writing the CSV and summary JSON).
 Source-IP `variable_params` (and `src_ip`/`src_ip_count`/`dst_mac`) work with `cps` and port reuse: when `connections` is `0` or exceeds the group's allocated ports, up to 256 distinct source IPs per group expand the pool into a 2D `(src_ip, src_port)` grid (up to 2,097,152 total flows). Within allocated ports, 1D mode uses one port per connection and assigns per-slot source IPs.
 Runs with failed connections still write the summary JSON and exit non-zero.
 

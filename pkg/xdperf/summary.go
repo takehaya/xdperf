@@ -160,6 +160,7 @@ type tcpSummary struct {
 	ResponseTimeouts       uint64  `json:"response_timeouts"`
 	ShortResponses         uint64  `json:"short_responses"`
 	PeerClosedEarly        uint64  `json:"peer_closed_early"`
+	RingbufDrops           uint64  `json:"ringbuf_drops"`
 }
 
 type tcpServerSummary struct {

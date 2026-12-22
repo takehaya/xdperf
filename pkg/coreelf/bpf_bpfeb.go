@@ -382,6 +382,7 @@ type BpfTcpStats struct {
 	RespTimeouts           uint64
 	ShortResponses         uint64
 	PeerClosedEarly        uint64
+	RingbufDrops           uint64
 }
 
 type BpfTcpTemplate struct {
@@ -511,6 +512,7 @@ type BpfMapSpecs struct {
 	TcpCfgMap       *ebpf.MapSpec `ebpf:"tcp_cfg_map"`
 	TcpCpuStateMap  *ebpf.MapSpec `ebpf:"tcp_cpu_state_map"`
 	TcpFlowMap      *ebpf.MapSpec `ebpf:"tcp_flow_map"`
+	TcpFlowRb       *ebpf.MapSpec `ebpf:"tcp_flow_rb"`
 	TcpGroupCpuMap  *ebpf.MapSpec `ebpf:"tcp_group_cpu_map"`
 	TcpLoadMap      *ebpf.MapSpec `ebpf:"tcp_load_map"`
 	TcpPayloadMap   *ebpf.MapSpec `ebpf:"tcp_payload_map"`
@@ -538,6 +540,7 @@ type BpfVariableSpecs struct {
 	MinPacketSize      *ebpf.VariableSpec `ebpf:"min_packet_size"`
 	MixedHas2dRx       *ebpf.VariableSpec `ebpf:"mixed_has_2d_rx"`
 	MixedHasExchange   *ebpf.VariableSpec `ebpf:"mixed_has_exchange"`
+	MixedHasFlowReport *ebpf.VariableSpec `ebpf:"mixed_has_flow_report"`
 	MixedHasLco        *ebpf.VariableSpec `ebpf:"mixed_has_lco"`
 	MixedHasPayload    *ebpf.VariableSpec `ebpf:"mixed_has_payload"`
 	MixedHasTimestamps *ebpf.VariableSpec `ebpf:"mixed_has_timestamps"`
@@ -587,6 +590,7 @@ type BpfMaps struct {
 	TcpCfgMap       *ebpf.Map `ebpf:"tcp_cfg_map"`
 	TcpCpuStateMap  *ebpf.Map `ebpf:"tcp_cpu_state_map"`
 	TcpFlowMap      *ebpf.Map `ebpf:"tcp_flow_map"`
+	TcpFlowRb       *ebpf.Map `ebpf:"tcp_flow_rb"`
 	TcpGroupCpuMap  *ebpf.Map `ebpf:"tcp_group_cpu_map"`
 	TcpLoadMap      *ebpf.Map `ebpf:"tcp_load_map"`
 	TcpPayloadMap   *ebpf.Map `ebpf:"tcp_payload_map"`
@@ -625,6 +629,7 @@ func (m *BpfMaps) Close() error {
 		m.TcpCfgMap,
 		m.TcpCpuStateMap,
 		m.TcpFlowMap,
+		m.TcpFlowRb,
 		m.TcpGroupCpuMap,
 		m.TcpLoadMap,
 		m.TcpPayloadMap,
@@ -653,6 +658,7 @@ type BpfVariables struct {
 	MinPacketSize      *ebpf.Variable `ebpf:"min_packet_size"`
 	MixedHas2dRx       *ebpf.Variable `ebpf:"mixed_has_2d_rx"`
 	MixedHasExchange   *ebpf.Variable `ebpf:"mixed_has_exchange"`
+	MixedHasFlowReport *ebpf.Variable `ebpf:"mixed_has_flow_report"`
 	MixedHasLco        *ebpf.Variable `ebpf:"mixed_has_lco"`
 	MixedHasPayload    *ebpf.Variable `ebpf:"mixed_has_payload"`
 	MixedHasTimestamps *ebpf.Variable `ebpf:"mixed_has_timestamps"`

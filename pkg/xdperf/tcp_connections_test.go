@@ -729,7 +729,7 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 		}
 	})
 
-	t.Run("finite 2D rejects --tcp-flow-report", func(t *testing.T) {
+	t.Run("finite 2D allows --tcp-flow-report without ringbuf and reused 2D enables FlowReport", func(t *testing.T) {
 		resp := mixedResponse()
 		resp.VariablePacketTemplate.TCPPortBase = 10000
 		v := mk2DVariant(0xc0000201, 4)
@@ -739,8 +739,21 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 		cfg.Count = 0
 		cfg.TCPFlowReport = "flows.csv"
 		x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
-		if err := x.prepareMixed(resp); err == nil {
-			t.Fatal("accepted --tcp-flow-report with 2D grid")
+		if err := x.prepareMixed(resp); err != nil {
+			t.Fatalf("finite 2D with --tcp-flow-report failed: %v", err)
+		}
+		if x.mixed.features.FlowReport {
+			t.Fatal("finite non-reusing 2D should not enable ringbuf FlowReport")
+		}
+		v.TCPFlow.Connections = ptrConnections(0)
+		resp.VariablePacketTemplate.Variants = []guest.PacketVariant{v}
+		cfg.Duration = time.Second
+		x2 := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
+		if err := x2.prepareMixed(resp); err != nil {
+			t.Fatalf("reused 2D with --tcp-flow-report failed: %v", err)
+		}
+		if !x2.mixed.features.FlowReport {
+			t.Fatal("reused 2D with --tcp-flow-report did not enable FlowReport")
 		}
 	})
 

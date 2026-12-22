@@ -31,9 +31,9 @@ func TestTCPCPSValidation(t *testing.T) {
 		{name: "unrequested quarantine", delay: 1000, wantError: true},
 		{name: "nanosecond limit", cps: 1000000001, connections: ptrConnections(0), wantError: true},
 		{name: "pps", cps: 1, connections: ptrConnections(0), pps: 1, wantError: true},
-		{name: "reused CSV", connections: ptrConnections(0), report: true, wantError: true},
+		{name: "reused CSV", connections: ptrConnections(0), report: true, wantError: false},
 		{name: "finite CSV", connections: ptrConnections(5), report: true},
-		{name: "finite reused CSV", connections: ptrConnections(60000), report: true, wantError: true},
+		{name: "finite reused CSV", connections: ptrConnections(60000), report: true, wantError: false},
 		{name: "reused variable IP", connections: ptrConnections(0), params: true, wantError: false},
 		{name: "cps variable IP", cps: 1, connections: ptrConnections(5), params: true, wantError: false},
 	} {

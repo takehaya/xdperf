@@ -550,9 +550,6 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 			plan.repeat = true
 			g.reuse = g.attempts == 0 || g.attempts > uint64(g.flowCount)
 			plan.reuse = plan.reuse || g.reuse
-			if (g.reuse || is2D[i]) && x.cfg.TCPFlowReport != "" {
-				return fmt.Errorf("--tcp-flow-report cannot be used when connections reuse source ports or expand across a 2D source-IP grid")
-			}
 			if g.reuse && len(g.flowBytes) > int(g.flowCount) {
 				g.flowBytes = g.flowBytes[:g.flowCount]
 				g.exchange = g.exchange[:g.flowCount]
@@ -572,6 +569,7 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 	if slotCursor > maxTCPFlows {
 		return fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (%d)", slotCursor, maxTCPFlows)
 	}
+	plan.features.FlowReport = plan.reuse && x.cfg.TCPFlowReport != ""
 	plan.cps = uint32(min(sumCPS, math.MaxUint32))
 	plan.portReuseDelay = maxReuseDelay
 	if len(plan.groups) == 1 && plan.groups[0].repeat {
