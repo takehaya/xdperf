@@ -116,7 +116,7 @@ Cソースは`src/`に配置:
 - `xdp_tcp_decap.h`：VXLAN、GENEVE、SRv6、GTP-U、GRE、IPIP、MPLSの受信解析。
 - `xdp_tcp_template_ext.h`、`xdp_tcp_timestamp.h`、`xdp_tcp_payload.h`：Timestampsと繰り返しペイロードを扱う拡張経路。
 - `xdp_mixed_rx_stats.h`：混合RXの未照合理由と不正TCPを分類する。ロード時の診断ブロック追加は `pkg/coreelf/mixed_rx.go` が担当する。
-- `xdp_tcp_server.h` — XDP TCP レスポンダ `xdp_rx_tcp_server` (`--tcp-server`)。フロー状態は `tcp_srv_flow_map` (LRU_HASH、相手の IP・ポートと自分の IP がキー、lock 無し)。
+- `xdp_tcp_server.h` — XDP TCP レスポンダ `xdp_rx_tcp_server` (`--tcp-server`)。フロー状態は `tcp_srv_flow_map` (LRU_HASH、相手の IP・ポートと自分の IP がキー、エントリ単位の `busy` atomic trylock で直列化)。
 
 コンパイルはDocker (`Dockerfile.bpf`) 経由でclang → bpf2go → `pkg/coreelf/bpf_bpf{el,eb}.go`を生成。Cソース変更後: `make bpf-gen`。
 

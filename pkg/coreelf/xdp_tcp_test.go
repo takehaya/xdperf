@@ -1278,6 +1278,9 @@ func TestTcpServerClose(t *testing.T) {
 	if _, ok := srvFlow(t, objs, true); ok {
 		t.Fatal("entry not removed after the final ACK")
 	}
+	if st := srvStats(t, objs); st.Closed != 1 {
+		t.Fatalf("closed = %d, want 1", st.Closed)
+	}
 }
 
 func TestTcpServerResets(t *testing.T) {
@@ -1430,6 +1433,9 @@ func TestTcpServerRstSeqCheck(t *testing.T) {
 	if _, ok := srvFlow(t, objs, false); ok {
 		t.Fatal("flow kept after an RST at rcv_nxt")
 	}
+	if st := srvStats(t, objs); st.ResetEst != 1 {
+		t.Fatalf("reset_est = %d, want 1", st.ResetEst)
+	}
 }
 
 func TestTcpServerAckBeyondSndNxt(t *testing.T) {
@@ -1572,22 +1578,35 @@ func TestTcpServerTrylockDropsBusyFlow(t *testing.T) {
 func TestTcpServerInPlaceRecycleResetsFieldsAndUnlocks(t *testing.T) {
 	objs := loadTCPObjs(t)
 	setupServer(t, objs, false, 4, false)
-	iss := handshake(t, objs, false)
-	// Accumulate bytes and unacked_segs before entering LAST_ACK.
+	iss := handshake(t, objs, false) // handshake offers WindowScale, so WscaleOk == 1
+	// Accumulate received bytes before entering LAST_ACK.
 	if ret, _ := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK, 1000)); ret != xdpDrop {
 		t.Fatalf("data: ret %d", ret)
 	}
 	if ret, d := srvRun(t, objs, toServer(false, 1101, iss+1, tcpFIN|tcpACK, 0)); ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK {
 		t.Fatalf("FIN: ret %d", ret)
 	}
-	// Recycle in place with a new SYN.
+	// Seed a non-zero UnackedSegs and old LastNs to verify in-place recycle clears every field.
+	k := srvKey(false)
+	stale, ok := srvFlow(t, objs, false)
+	if !ok {
+		t.Fatal("expected LAST_ACK entry")
+	}
+	stale.UnackedSegs = 3
+	stale.LastNs = 1
+	if err := objs.TcpSrvFlowMap.Put(&k, &stale); err != nil {
+		t.Fatal(err)
+	}
+	// Recycle in place with a new SYN without WindowScale.
 	ret, d := srvRun(t, objs, toServer(false, 9000, 0, tcpSYN, 0))
 	if ret != xdpTx || tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != 9001 {
 		t.Fatalf("recycle SYN: ret %d flags %#x ack %d", ret, tcpFlags(d.tcp), d.tcp.Ack)
 	}
+	newISS := d.tcp.Seq
 	f, ok := srvFlow(t, objs, false)
-	if !ok || f.Busy != 0 || f.State != tsSynRcvd || f.BytesRcvd != 0 || f.UnackedSegs != 0 || f.RcvNxt != 9001 {
-		t.Fatalf("after in-place recycle: ok=%v %+v", ok, f)
+	if !ok || f.Busy != 0 || f.State != tsSynRcvd || f.WscaleOk != 0 || f.UnackedSegs != 0 ||
+		f.Iss != newISS || f.SndNxt != newISS+1 || f.RcvNxt != 9001 || f.BytesRcvd != 0 || f.LastNs <= 1 {
+		t.Fatalf("after in-place recycle: ok=%v %+v (want iss=%d)", ok, f, newISS)
 	}
 	if st := srvStats(t, objs); st.Recycled != 1 || st.RecycledEst != 1 || st.TableFull != 0 || st.BusyDrops != 0 {
 		t.Fatalf("recycle stats: %+v", st)
@@ -1596,21 +1615,28 @@ func TestTcpServerInPlaceRecycleResetsFieldsAndUnlocks(t *testing.T) {
 	if ret, _ := srvRun(t, objs, toServer(false, 9001, 0, 0, 0)); ret != xdpDrop {
 		t.Fatalf("non-ACK: ret %d", ret)
 	}
-	if f, _ := srvFlow(t, objs, false); f.Busy != 0 {
-		t.Fatalf("non-ACK leaked busy=%d", f.Busy)
+	if f, ok := srvFlow(t, objs, false); !ok || f.Busy != 0 {
+		t.Fatalf("non-ACK: ok=%v busy=%d", ok, f.Busy)
 	}
-	if ret, d := srvRun(t, objs, toServer(false, 9001, 12345, tcpACK, 0)); ret != xdpTx || tcpFlags(d.tcp) != tcpRST {
+	if ret, d := srvRun(t, objs, toServer(false, 9001, newISS+99, tcpACK, 0)); ret != xdpTx || tcpFlags(d.tcp) != tcpRST {
 		t.Fatalf("bad ACK: ret %d", ret)
 	}
-	if f, _ := srvFlow(t, objs, false); f.Busy != 0 {
-		t.Fatalf("bad ACK leaked busy=%d", f.Busy)
+	if f, ok := srvFlow(t, objs, false); !ok || f.Busy != 0 {
+		t.Fatalf("bad ACK: ok=%v busy=%d", ok, f.Busy)
 	}
 	// RST off rcv_nxt in SYN_RCVD drops and leaves busy=0.
 	if ret, _ := srvRun(t, objs, toServer(false, 555, 0, tcpRST, 0)); ret != xdpDrop {
 		t.Fatalf("off-rcv_nxt RST in SYN_RCVD: ret %d", ret)
 	}
-	if f, _ := srvFlow(t, objs, false); f.Busy != 0 {
-		t.Fatalf("off-rcv_nxt RST leaked busy=%d", f.Busy)
+	if f, ok := srvFlow(t, objs, false); !ok || f.Busy != 0 {
+		t.Fatalf("off-rcv_nxt RST: ok=%v busy=%d", ok, f.Busy)
+	}
+	// Completing the handshake on the recycled entry moves it to ESTABLISHED.
+	if ret, _ := srvRun(t, objs, toServer(false, 9001, newISS+1, tcpACK, 0)); ret != xdpDrop {
+		t.Fatalf("recycled handshake ACK: ret %d", ret)
+	}
+	if f, ok := srvFlow(t, objs, false); !ok || f.Busy != 0 || f.State != tsEstablished {
+		t.Fatalf("after recycled handshake: ok=%v %+v", ok, f)
 	}
 }
 

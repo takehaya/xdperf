@@ -245,10 +245,12 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
         // with an RST at the right seq) and is ignored in SYN_RCVD.
         if (seq == f->rcv_nxt) {
             __u8 was_est = (f->state != TS_SYN_RCVD);
-            if (bpf_map_delete_elem(&tcp_srv_flow_map, &key) == 0 && was_est)
+            long err = bpf_map_delete_elem(&tcp_srv_flow_map, &key);
+            if (err == 0 && was_est)
                 st->reset_est++;
-            // Leave f->busy = 1 (delete poisoning) so any concurrent CPU
-            // holding an RCU pointer to this slot fails trylock and drops.
+            else if (err < 0 && err != -ENOENT)
+                goto drop; // entry still in map: release lock
+            // Leave f->busy = 1 (delete poisoning) until LRU reuse overwrites the slot.
             return XDP_DROP;
         }
         if (f->state == TS_SYN_RCVD)
@@ -455,8 +457,11 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
 
     if (state == TS_LAST_ACK) {
         if (ack == f->snd_nxt) {
-            if (bpf_map_delete_elem(&tcp_srv_flow_map, &key) == 0)
+            long err = bpf_map_delete_elem(&tcp_srv_flow_map, &key);
+            if (err == 0)
                 st->closed++;
+            else if (err < 0 && err != -ENOENT)
+                goto drop; // entry still in map: release lock
             // Leave f->busy = 1 (delete poisoning) until LRU reuse overwrites the slot.
             return XDP_DROP;
         }

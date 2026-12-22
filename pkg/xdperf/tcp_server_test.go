@@ -129,12 +129,8 @@ func TestSweepTCPServerFlows(t *testing.T) {
 	if sw.closedImplicit.Load() != 1 {
 		t.Fatalf("double counted: %d", sw.closedImplicit.Load())
 	}
-	// Clear Busy on port 5 and run shutdown sweep: ports 2 and 5 go, ESTABLISHED stays.
-	k5 := coreelf.BpfTcpSrvKey{Port: 5}
-	v5 := coreelf.BpfTcpSrvFlow{Busy: 0, State: tcpSrvLastAck, Iss: 5, LastNs: old}
-	if err := objs.TcpSrvFlowMap.Put(&k5, &v5); err != nil {
-		t.Fatal(err)
-	}
+	// Shutdown sweep (stale == 0, after XDP detach): retires fresh LAST_ACK (2)
+	// and even a stuck Busy=1 LAST_ACK (5); ESTABLISHED (4) stays.
 	if err := x.sweepTCPServerFlows(sw, 0); err != nil {
 		t.Fatal(err)
 	}

@@ -352,8 +352,8 @@ struct tcp_srv_stats {  // PERCPU
 すでに別の CPU が処理中 (`busy == 1`) のフローへのパケットはスピンせず即 `XDP_DROP` (`busy_drops++`) とし、
 TCP の再送に委ねる。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` を `busy_drops++` として数え、
 既存エントリの再利用 (fast recycle) はロックを保持したまま in-place で書き換える。
-削除時は `busy = 1` のまま `bpf_map_delete_elem` する (delete poisoning) ことで、並行参照中の CPU による誤操作を防ぎ、
-スイーパも `busy != 0` のエントリをスキップする。
+削除時は `busy = 1` のまま `bpf_map_delete_elem` する (delete poisoning) ことで、LRU 再利用で上書きされるまでの
+並行参照 CPU による誤操作を防ぎ、稼働中スイーパも `busy != 0` のエントリをスキップする。
 
 ### 12.4 受信プログラム `xdp_rx_tcp_server`
 
@@ -367,10 +367,10 @@ TCP の再送に委ねる。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` 
    |---|---|---|---|
    | RST, `seq == rcv_nxt` | あり | 削除、`rst_rcvd++` | なし |
    | RST, `seq != rcv_nxt` | あり | RFC 5961 3.2。SYN_RCVD なら捨てる | challenge ACK (確立済み・LAST_ACK) |
-   | SYN (ACK なし) | なし | 作成: SYN_RCVD、`iss = prandom`、`rcv_nxt = seq+1`、WS の有無を記録。作成失敗は `table_full++` | SYN-ACK (MSS、WS) |
+   | SYN (ACK なし) | なし | 作成 (`BPF_NOEXIST`): SYN_RCVD、`iss = prandom`、`rcv_nxt = seq+1`、WS の有無を記録。`-EEXIST` は `busy_drops++`、その他失敗は `table_full++` | SYN-ACK (MSS、WS) |
    | SYN (ACK なし) | あり、SYN_RCVD、`rcv_nxt == seq+1` | 同じ SYN の再送 (SYN-ACK ロス) | 同じ SYN-ACK を再送 |
    | SYN (ACK なし) | あり、ESTABLISHED | RFC 5961 4.2。遅れて届いた重複 SYN で生きた転送を壊さない。再起動した相手は challenge ACK に `rcv_nxt` の RST を返し、SYN を再送してくる | challenge ACK |
-   | SYN (ACK なし) | あり、それ以外 (別 ISN の SYN_RCVD、LAST_ACK) | dperf の fast recycle。作り直して `recycled++` (LAST_ACK だったら `recycled_est++` も) | SYN-ACK |
+   | SYN (ACK なし) | あり、それ以外 (別 ISN の SYN_RCVD、LAST_ACK) | dperf の fast recycle。ロックを保持したまま in-place で初期化し `recycled++` (LAST_ACK だったら `recycled_est++` も) | SYN-ACK |
    | ACK, `ack == snd_nxt` | SYN_RCVD | ESTABLISHED、`accepted++`。同乗データがあれば続けて処理 (seq が先に進んでいても確立扱いにし、下の「穴」の行で重複 ACK を返す) | (データ次第) |
    | データ, `seq == rcv_nxt` | ESTABLISHED | `rcv_nxt += len`、`bytes_rcvd += len`、`unacked_segs++` | `unacked_segs >= ack_every` か PSH か FIN なら ACK |
    | データ, `seq < rcv_nxt < seq+len` (一部重複) | ESTABLISHED | 再送で区切りが変わった。`rcv_nxt` より先の部分だけを受理 (RFC 9293 3.10.7.4) | ACK |
@@ -442,10 +442,9 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
   100G でのレスポンダのコストが数倍になるため。壊れたセグメントを ACK すると相手は再送しないので、バイト数は
   「届いたと主張された量」になる。NIC の RX チェックサムオフロード結果を XDP から読めるようになれば
   (`bpf_xdp_metadata_rx_*` に checksum が入れば) そこで落とす。
-- 同じフローのパケットが複数の CPU で同時に処理されると、lock が無いので `rcv_nxt` の更新が競合し、受信バイト数を
-  二重に数え得る。実 NIC では RSS が 4-tuple で同じキューに振るので起きない。veth では送信 CPU ごとに受信キューが
-  決まるので、送信側 (`--tcp` の worker) が複数 CPU から同じフローを送ると崩れ得る。veth で厳密に測るときは
-  送信側を 1 worker にする。
+- 同じフローのパケットが複数の CPU で同時に到着した場合は、`busy` の atomic trylock で直列化し、後着の競合パケットは
+  スピンせず `busy_drops` として落として TCP の再送に委ねる。実 NIC では RSS が 4-tuple で同じキューに振るため通常
+  `busy_drops` は 0 になる。RSS が効かない環境や veth で複数キューに散る場合に `busy_drops` が増えれば送信キュー配置を見直す。
 - LRU による追い出し (テーブル満杯) は検出できないので、表示上の active には残る。`table_full` が 0 でなければ
   `--tcp-max-conns` を増やす。
 
@@ -550,7 +549,7 @@ codex (差分を標準入力で渡す形。この環境ではサンドボック�
 | レスポンダで、確立済みフローに遅れて届いた重複 SYN がフローを作り直し、転送を壊す | ESTABLISHED への SYN には challenge ACK (RFC 5961 4.2)。LAST_ACK と別 ISN の SYN_RCVD は従来どおり作り直す |
 | 確立後の RST を seq に関係なく受理する (クライアント、レスポンダとも) | `seq == rcv_nxt` だけ受理し、それ以外は challenge ACK (RFC 5961 3.2)。SYN_RCVD のレスポンダは捨てる。`challenge_acks` で数える |
 | 古い ACK や `snd_max` を超える ACK が送信ウィンドウを上書きする | `snd_una <= ack <= snd_max` の ACK でだけウィンドウを更新する |
-| 同じフローを複数 CPU が同時に処理するとレスポンダの状態更新が競合する | 対応せず制約として明記 (12.8)。実 NIC は RSS で同じフローを同じキューに振る。veth で送信側の worker が複数だと、送信 CPU ごとに受信キューが分かれて崩れ得る |
+| 同じフローを複数 CPU が同時に処理するとレスポンダの状態更新が競合する | 当初は制約として明記 (12.8) していたが、後に各エントリの `busy` atomic trylock と `busy_drops` 計測で直列化済み (12.3) |
 | 全フローが失敗しても終了コードが 0 | `failed > 0` ならエラーを返す (中断・再送断念・FIN_WAIT_2 タイムアウトの内訳つき) |
 | 統計表示の goroutine の終了を待っていない | 終了を待ってから最終統計を出す (クライアント、レスポンダとも) |
 | 最低対応カーネルで TCP データプレーンのテストを回していない | vimto の全カーネルで `-run TestTcp` を実行 |
