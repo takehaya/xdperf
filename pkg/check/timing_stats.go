@@ -1,4 +1,4 @@
-package main
+package check
 
 import (
 	"fmt"
@@ -8,8 +8,9 @@ import (
 	"github.com/takehaya/xdperf/pkg/guest"
 )
 
-// header names the columns of row; docs/ja/tx_schedule_measurement.md defines them.
-const header = "clock,arrived,missing_ts,rate_pps,gap_p1_ns,gap_p50_ns,gap_p99_ns,gap_p999_ns,gap_max_ns,gap_cv,ideal_cv,max_per_10ms,err_p50_ns,err_p99_ns,err_max_ns,clock_ppm"
+// TimingHeader names the columns of the row Timing prints;
+// docs/ja/tx_schedule_measurement.md defines them.
+const TimingHeader = "clock,arrived,missing_ts,rate_pps,gap_p1_ns,gap_p50_ns,gap_p99_ns,gap_p999_ns,gap_max_ns,gap_cv,ideal_cv,max_per_10ms,err_p50_ns,err_p99_ns,err_max_ns,clock_ppm"
 
 func quantile(sorted []float64, q float64) float64 {
 	return sorted[min(int(q*float64(len(sorted))), len(sorted)-1)]
@@ -27,7 +28,7 @@ func cv(v []float64) float64 {
 	return math.Sqrt(sq/float64(len(v))) / mean
 }
 
-// row summarises the arrival times as the columns of header. sent is the number
+// row summarises the arrival times as the columns of TimingHeader. sent is the number
 // of packets sent; the schedule error needs every one of them, because a lost
 // packet shifts the rest. arrived can exceed len(stamps) when records ran out.
 func row(clock string, stamps []uint64, arrived, missing, sent uint64, s *guest.TxSchedule) string {

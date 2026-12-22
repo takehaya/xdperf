@@ -1,4 +1,4 @@
-package main
+package check
 
 import (
 	"math/rand"
@@ -10,7 +10,7 @@ import (
 )
 
 func field(t *testing.T, r, name string) float64 {
-	h, v := strings.Split(header, ","), strings.Split(r, ",")
+	h, v := strings.Split(TimingHeader, ","), strings.Split(r, ",")
 	if len(h) != len(v) {
 		t.Fatalf("%d fields, want %d: %s", len(v), len(h), r)
 	}

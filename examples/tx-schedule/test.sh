@@ -6,7 +6,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/../common/udp_scenario.sh"
 
-GAP_BIN="${GAP_BIN:-${REPO_ROOT}/out/bin/xdperf-gap}"
 PACKETS="${PACKETS:-2000}"
 GAP_LOG="${XDPERF_EXAMPLE_RUNDIR}/gap.log"
 GAP_PID=""
@@ -30,7 +29,7 @@ trap cleanup EXIT
 column() {
     local i line row="" names values
     while IFS= read -r line; do row="${line}"; done < "${GAP_LOG}"
-    IFS=, read -r -a names <<< "$("${GAP_BIN}" -header)"
+    IFS=, read -r -a names <<< "$("${XDPERF_BIN}" check timing --header)"
     IFS=, read -r -a values <<< "${row}"
     for i in "${!names[@]}"; do
         if [ "${names[i]}" = "$1" ]; then
@@ -45,10 +44,10 @@ column() {
 check() {
     local name="$1" schedule="$2" col="$3" min="$4" max="$5" i arrived value
     shift 5
-    # xdperf-gap stops at the end of stdin: this script holds the pipe open
+    # check timing stops at the end of stdin: this script holds the pipe open
     # until cleanup.
-    exec {GAP_IN}> >(exec ip netns exec "${NS_RX}" "${GAP_BIN}" -dev "${VETH_RX}" -port "${DST_PORT}" \
-        -clock sw -count "${PACKETS}" -schedule "${schedule}" > "${GAP_LOG}" 2>&1)
+    exec {GAP_IN}> >(exec ip netns exec "${NS_RX}" "${XDPERF_BIN}" check timing --device "${VETH_RX}" --port "${DST_PORT}" \
+        --clock sw --count "${PACKETS}" --schedule "${schedule}" > "${GAP_LOG}" 2>&1)
     GAP_PID=$!
     for i in $(seq 100); do
         grep -q '^ready' "${GAP_LOG}" && break
@@ -100,10 +99,6 @@ rc=0
 scenario_preflight || rc=$?
 [ "${rc}" -eq 2 ] && exit "${SKIP_EXIT_CODE}"
 [ "${rc}" -eq 0 ] || exit 1
-if [ ! -x "${GAP_BIN}" ]; then
-    print_error "xdperf-gap not found: ${GAP_BIN} (run 'make build' at the repo root)"
-    exit 1
-fi
 
 # 1000 pps is one packet per millisecond, not a group of packets at a time.
 constant='{"pattern":"constant","gap_ns":1000000}'

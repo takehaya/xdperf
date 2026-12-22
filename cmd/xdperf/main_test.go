@@ -253,16 +253,21 @@ func TestInvalidEnvValues(t *testing.T) {
 }
 
 func TestCommandEnvBindings(t *testing.T) {
-	for _, command := range newApp("test").Commands {
-		for _, flag := range command.Flags {
-			name, _, _ := strings.Cut(flag.GetName(), ",")
-			want := "XDPERF_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
-			got := reflect.ValueOf(flag).FieldByName("EnvVar").String()
-			if got != want {
-				t.Errorf("%s --%s EnvVar = %q, want %q", command.Name, name, got, want)
+	var walk func(prefix string, commands []cli.Command)
+	walk = func(prefix string, commands []cli.Command) {
+		for _, command := range commands {
+			for _, flag := range command.Flags {
+				name, _, _ := strings.Cut(flag.GetName(), ",")
+				want := "XDPERF_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
+				got := reflect.ValueOf(flag).FieldByName("EnvVar").String()
+				if got != want {
+					t.Errorf("%s%s --%s EnvVar = %q, want %q", prefix, command.Name, name, got, want)
+				}
 			}
+			walk(prefix+command.Name+" ", command.Subcommands)
 		}
 	}
+	walk("", newApp("test").Commands)
 }
 
 func TestProbeEnv(t *testing.T) {

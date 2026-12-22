@@ -263,6 +263,7 @@ func newApp(version string) *cli.App {
 			},
 			Action: probe.RunProbe,
 		},
+		checkCommand(),
 	}
 
 	return app
