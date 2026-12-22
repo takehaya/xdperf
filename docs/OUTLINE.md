@@ -11,7 +11,7 @@ Part、章、項目は docs/OUTLINE.en.md と同じ順に並べ、同じ位置�
 
 ## Part 1: 使い方
 
-- [CLI リファレンス（英語）](docs/cli.md) | `run` と `probe` のオプション、環境変数、送受信モード
+- [CLI リファレンス（英語）](docs/cli.md) | `run`、`probe`、`check` のオプション、環境変数、送受信モード
 - [TCP ストリームの送信](docs/ja/tcp_stream.md) | `tcpflow.go` で XDP から TCP 接続を確立する手順、XDP レスポンダ、接続の繰り返し、往復通信
 - [パケットと TCP フローの混合送信](docs/ja/mixed_variants.md) | `mixed.go` のサンプル、SDK での応答の記述方法、TCP のひな型、トンネル、終了条件
 - [OTLP によるメトリクスの送信](docs/ja/otlp_metrics.md) | 統計情報を OpenTelemetry Collector に送るための設定、メトリクスの一覧、Prometheus と Grafana への接続

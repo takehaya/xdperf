@@ -11,6 +11,7 @@ xdperf <command> [options]
 |---------|-------|-------------|
 | `run` | `r` | Run the traffic generator (send or receive mode) |
 | `probe` | `p` | Probe XDP capabilities of a network device |
+| `check` | `c` | Compare what arrived with what was meant to be sent |
 
 ### Environment Variables
 
@@ -80,6 +81,86 @@ This fallback requires root privileges and can reconfigure NIC queues, so use it
 Its live-frame check runs an unattached `XDP_DROP` program on loopback: it sends no packets and checks only kernel live-frames API support, not the target device's `ndo_xdp_xmit` capability.
 The fallback omits `xdp_features` and cannot detect hardware offload support unless an offloaded program is already attached.
 Other netlink errors, including missing feature attributes, are returned without attempting an attach.
+
+### Check Command
+
+`xdperf check <kind>` runs on the receiving side and compares what arrived with
+what the sender was meant to send.
+
+| Kind | Compares | Needs |
+|------|----------|-------|
+| `timing` | When each packet arrived, with the intended schedule | A device to attach XDP to (root) |
+| `arrival` | Where each flow arrived and the bytes its frames carry, with an expectation file | Captures of the receiving ports |
+
+#### `check timing`
+
+Records the arrival time of every untagged IPv4/UDP packet without IP options
+to one destination port, then drops it; other traffic passes. It prints
+`ready <clock>` once it is receiving. It stops when `--count` packets have
+arrived, on a line or end of input on stdin, or on SIGINT, SIGTERM, SIGHUP or
+SIGQUIT, and then prints one CSV row.
+
+Started with `&` in a script or under `nohup`, stdin is `/dev/null`, so it stops
+right after starting. Give it a stdin that stays open, such as bash's
+`exec 3> >(xdperf check timing ...)`, and close that descriptor to stop it.
+See the [measurement guide](ja/tx_schedule_measurement.md) (Japanese) for the columns.
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
+| `--device` | `-d` | - | Receiving interface (required) |
+| `--port` | - | `5678` | UDP destination port to record |
+| `--clock` | - | `auto` | Timestamp source: `hw` (NIC receive time), `sw` or `auto`, which prefers `hw` |
+| `--count` | `-c` | - | Packets the sender sends (e.g., `100k`); needed for the `err_*` columns |
+| `--schedule` | - | - | Intended schedule, the same JSON as the plugin's `schedule` setting |
+| `--raw` | - | - | Also write the sorted arrival times to this file (little-endian uint64, ns) |
+| `--drop-only` | - | `false` | Drop matching packets without recording or counting them; cannot be combined with `--count` |
+| `--header` | - | `false` | Print the CSV column names and exit |
+
+#### `check arrival`
+
+Reads captures of the receiving ports and an expectation file, and compares
+them at three levels. Each level is stricter than the one before:
+
+| Level | Passes when |
+|-------|-------------|
+| `total` | The number of frames equals the sum of the expected counts |
+| `flow_counts` | Every flow has its expected number of frames, wherever they arrived |
+| `arrival` | Every frame arrived at a capture its flow allows, and carries the expected bytes |
+
+The command exits non-zero when a level fails. A device that exchanges the
+destinations of two flows passes `total` and `flow_counts` and fails `arrival`.
+
+| Option | Short | Default | Description |
+|--------|-------|---------|-------------|
+| `--expect` | - | - | Expectation file (required) |
+| `--capture` | - | - | `<name>=<pcap file>`, the frames one receiving port saw; repeat for every port (pcap or pcapng, whole frames) |
+| `--json` | `-j` | `false` | Output the report in JSON format |
+
+The expectation file names the flows. `key` says where a frame carries the
+bytes that identify its flow; the device under test must not rewrite them.
+Offsets count from the first captured byte, or back from the end of the frame
+with `"from": "end"`.
+
+```json
+{
+  "key": {"offset": 34, "length": 2},
+  "flows": [
+    {"name": "sport-2000", "key": "07d0", "at": ["x"], "count": 100, "bytes": [
+      {"name": "IPv4 destination", "offset": 30, "hex": "0a 00 09 09"}]},
+    {"name": "sport-2008", "key": "07d8", "at": ["y"], "count": 100}
+  ]
+}
+```
+
+- `at` lists the captures the flow may arrive at.
+- `count` is the number of frames expected. Without it the flow needs at least one frame, and `total` is `skipped`.
+- `bytes` lists the bytes every frame of the flow must carry. A `bytes` list next to `key` applies to every flow.
+
+Frames whose key belongs to no flow are reported as `unknown_frames` and do not
+fail the check; filter the capture to leave them out. Write the expectation
+from the specification and the intended routing, not from the code that
+generates or forwards the traffic: an expectation derived from that code
+repeats its mistakes. See [examples/check-arrival](../examples/check-arrival/).
 
 ### Run Command - Operating Modes
 

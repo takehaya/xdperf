@@ -64,9 +64,9 @@ CLI (cmd/xdperf/main.go) → 設定パース → Xdperf初期化
 
 ### 主要パッケージ
 
-- **cmd/xdperf/** — urfave/cliを使用したCLIエントリポイント。`run` (トラフィック生成/受信) と `probe` (XDP機能検出) の2コマンド。
+- **cmd/xdperf/** — urfave/cliを使用したCLIエントリポイント。`run` (トラフィック生成/受信)、`probe` (XDP機能検出)、`check` (受信側の照合。`check.go`) の3コマンド。
 - **cmd/xdperf-sink/** — TCP/UDP を受信し、コネクション数・バイト数を数える小さなシンク。TCP フローの送信先や Kubernetes 上のバックエンド Pod として使う。`-respond Q:R` を指定すると、Q バイトのリクエストごとに R バイトを返し、往復通信 (`response_bytes`) の相手になる。veth 向けに pass-through XDP を attach する `-xdp-pass-dev` を備える。
-- **cmd/xdperf-gap/** — 到着時刻を記録し、予定した送信時刻と比べる受信ツール。NIC の受信時刻（対応ドライバ）かソフトウェア時刻を使う。BPF は `src/xdp_gap.c`。測定手順は [docs/ja/tx_schedule_measurement.md](docs/ja/tx_schedule_measurement.md)。
+- **pkg/check/** — `xdperf check` の本体。送信側の予定や期待と、受信側で見えたものを比べる。`timing.go` は到着時刻を記録して予定した送信時刻と比べる（NIC の受信時刻かソフトウェア時刻。BPF は `src/xdp_gap.c`。測定手順は [docs/ja/tx_schedule_measurement.md](docs/ja/tx_schedule_measurement.md)）。`arrival.go` は受信口ごとの pcap を期待ファイルと比べ、総数、フロー別の数、到着先とバイト列の3段階で判定する（[docs/cli.md](docs/cli.md#check-command)）。
 - **pkg/xdperf/** — コアロジック: `Xdperf`構造体がライフサイクル全体を管理。設定バリデーション、eBPFアタッチ、Diff生成、PPSレート制限、統計収集。
   - `generator.go` — Diffベースパケット生成のコア。プラグインからの`PacketVariantSet`をBPF用の`DiffEntry`に変換。Sequential/Mixedの2つのバリアント選択モード、重み付き分配をサポート。
   - `bpf.go` — BPFマップ初期化 (`initBasePacketMaps`, `initDiffMap`, `initChecksumMetaMaps`, `initPktStateMap`)。エントリをCPUごとに分配。
@@ -107,7 +107,7 @@ Cソースは`src/`に配置:
 - `xdp_prog.h` — XDPプログラム共通の定義・マップ宣言。
 - `xdp_packet.h` — データ構造定義 (`base_packet`, `diff_entry`, `diff_value`, `checksum_meta`, `pkt_state`)
 - `xdp_pace.h` — 送信時刻のゲート `xdp_tx_paced`。時刻前は `XDP_DROP`、時刻になれば `xdp_tx` へ tail call する。使う実行でだけロードする。
-- `xdp_gap.c` — `xdperf-gap` 用の独立した受信プログラム。`xdp_prog.c` とは別のオブジェクト（`bpf_gap_*`）になる。
+- `xdp_gap.c` — `xdperf check timing` 用の独立した受信プログラム。`xdp_prog.c` とは別のオブジェクト（`bpf_gap_*`）になる。
 - `xdp_checksum.h` — IPv4/IPv6/TCP/UDP/ICMPv6チェックサム計算。`bpf_loop`とsafeコールバックでverifier制約を回避。
 - `xdp_utils.h` — ユーティリティマクロ
 - `xdp_tcp.h` — TCP ストリームモードのデータ構造・マップと `xdp_tx_tcp_mixed` プログラムと共有状態機械。フロー状態は `tcp_flow_map` (ARRAY + `bpf_spin_lock`) に置き、TX/RX 間で共有する。受信フレームをその場で応答に書き換える `tcp_reply_inplace` もここ (レスポンダと共有)。

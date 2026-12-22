@@ -1,7 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/takehaya/xdperf/pkg/check"
 	"github.com/takehaya/xdperf/pkg/xdperf"
@@ -65,6 +68,28 @@ func checkCommand() cli.Command {
 				},
 				Action: checkTiming,
 			},
+			{
+				Name:  "arrival",
+				Usage: "Compare captures with where each flow may arrive and the bytes it must carry",
+				Flags: []cli.Flag{
+					cli.StringFlag{
+						Name:   "expect",
+						EnvVar: "XDPERF_EXPECT",
+						Usage:  "expectation file (JSON)",
+					},
+					cli.StringSliceFlag{
+						Name:   "capture",
+						EnvVar: "XDPERF_CAPTURE",
+						Usage:  "frames one receiving port saw, as <name>=<pcap file>; repeat for every port",
+					},
+					cli.BoolFlag{
+						Name:   "json, j",
+						EnvVar: "XDPERF_JSON",
+						Usage:  "output the report in JSON format",
+					},
+				},
+				Action: checkArrival,
+			},
 		},
 	}
 }
@@ -91,4 +116,48 @@ func checkTiming(ctx *cli.Context) error {
 		DropOnly: ctx.Bool("drop-only"),
 		Out:      ctx.App.Writer,
 	})
+}
+
+func checkArrival(ctx *cli.Context) error {
+	if ctx.String("expect") == "" || len(ctx.StringSlice("capture")) == 0 {
+		return fmt.Errorf("--expect and at least one --capture are required")
+	}
+	data, err := os.ReadFile(ctx.String("expect"))
+	if err != nil {
+		return err
+	}
+	expectation, err := check.ParseExpectation(data)
+	if err != nil {
+		return fmt.Errorf("%s: %w", ctx.String("expect"), err)
+	}
+	var captures []check.Capture
+	for _, arg := range ctx.StringSlice("capture") {
+		name, path, ok := strings.Cut(arg, "=")
+		if !ok || name == "" || path == "" {
+			return fmt.Errorf("--capture %q is not <name>=<pcap file>", arg)
+		}
+		c, err := check.ReadCapture(name, path)
+		if err != nil {
+			return err
+		}
+		captures = append(captures, c)
+	}
+	report, err := check.CheckArrival(expectation, captures)
+	if err != nil {
+		return err
+	}
+	if ctx.Bool("json") {
+		enc := json.NewEncoder(ctx.App.Writer)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return err
+		}
+	} else if _, err := fmt.Fprint(ctx.App.Writer, report.Text()); err != nil {
+		return err
+	}
+	if report.Result != check.ResultOK {
+		// The report says what differs; only the exit status is left to set.
+		return cli.NewExitError("", 1)
+	}
+	return nil
 }
