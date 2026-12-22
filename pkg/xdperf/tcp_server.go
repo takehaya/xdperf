@@ -119,11 +119,11 @@ func ParseTCPListenSpec(s string) (net.IP, [2048]uint32, int, error) {
 			}
 			lo, err := strconv.ParseUint(loStr, 10, 16)
 			if err != nil || lo == 0 {
-				return nil, bitmap, 0, fmt.Errorf("port must be in 1..65535: %q", loStr)
+				return nil, bitmap, 0, fmt.Errorf("port must be in 1..65535 in %q: %q", tok, loStr)
 			}
 			hi, err := strconv.ParseUint(hiStr, 10, 16)
 			if err != nil || hi == 0 {
-				return nil, bitmap, 0, fmt.Errorf("port must be in 1..65535: %q", hiStr)
+				return nil, bitmap, 0, fmt.Errorf("port must be in 1..65535 in %q: %q", tok, hiStr)
 			}
 			if lo > hi {
 				return nil, bitmap, 0, fmt.Errorf("inverted port range %q", tok)

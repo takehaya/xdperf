@@ -36,6 +36,7 @@ struct tcp_srv_key {
     __u16 port;       // peer port, host byte order
     __u16 local_port; // our listen port, host byte order
 };
+_Static_assert(sizeof(struct tcp_srv_key) == 36, "tcp_srv_key size");
 
 struct tcp_srv_flow {
     __u32 busy; // atomic trylock: 0 = idle, 1 = held (kept 1 on delete)
@@ -104,7 +105,7 @@ struct tcp_srv_stats {
     __u64 recycled;
     __u64 table_full;
     __u64 stray;      // segments without a flow entry: answered with RST
-    __u64 unexpected; // bad ACK number in SYN_RCVD or missing negotiated TSopt
+    __u64 unexpected; // non-ACK, bad ACK in SYN_RCVD, ACK beyond snd_nxt, or missing negotiated TSopt
     __u64 build_errors;
     __u64 rst_sent;
     __u64 reset_est;      // RSTs that removed an established (or closing) flow
@@ -575,8 +576,8 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
             // Same SYN again: our SYN-ACK was lost, resend the same one. The
             // entry is alive: refresh its age for the control-plane sweeper.
             f->last_ns = now;
-            if (f->ts_ok && opt_has_ts)
-                f->ts_recent = opt_tsval;
+            f->ts_ok = opt_has_ts;
+            f->ts_recent = opt_has_ts ? opt_tsval : 0;
             r_seq = f->iss;
             r_ack = f->rcv_nxt;
             r_wscale = f->wscale_ok ? 7 : 0xFF;
@@ -708,7 +709,9 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
         goto send;
     }
     f->last_ns = now;
-    if (f->ts_ok && !seq_after(seq, f->rcv_nxt))
+    // RFC 7323 4.3: update TS.Recent when the segment starts at or before
+    // Last.ACK.sent (rcv_nxt when no unacked in-order segments are buffered).
+    if (f->ts_ok && !seq_after(seq, f->rcv_nxt) && f->unacked_segs == 0)
         f->ts_recent = opt_tsval;
 
     __u8 need_ack = 0;

@@ -229,7 +229,7 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 |--------|---------|---------|
 | `--tcp-flow-report` | disabled | CSV path for each TCP flow’s final ledger |
 | `--tcp-server` | `false` | XDP responder; implies receive-only mode |
-| `--tcp-listen` | `:5201` | Responder address `[ip]:port[,port\|lo-hi...]`; omitted IP = any IPv4, `[::]:...` = any IPv6 |
+| `--tcp-listen` | `:5201` | Responder address `[ip]:<port\|lo-hi>[,<port\|lo-hi>...]`; omitted IP = any IPv4, `[::]:...` = any IPv6 |
 | `--tcp-max-conns` | `262144` | Responder LRU flow-table size |
 | `--tcp-sweep-after` | `max(65*rto, 2s)` | Retire idle SYN_RCVD/LAST_ACK entries |
 | `--tcp-ack-every` | `1` | ACK every N in-order data segments (1..255); PSH/FIN/out-of-order get immediate ACKs |

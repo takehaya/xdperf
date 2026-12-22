@@ -122,7 +122,7 @@ sudo xdperf run --tcp-server --device eth0 --tcp-listen :5201 --tcp-ack-every 2
 | フラグ | 既定 | 意味 |
 |---|---|---|
 | `--tcp-server` | | XDP レスポンダを有効にする (`--recv` を含意)。`--swap-resp`、`--rx-device` とは併用不可 |
-| `--tcp-listen [ip]:port[,port\|lo-hi...]` | `:5201` | 待ち受け。カンマ区切りと `lo-hi` 範囲で複数ポート指定可（例: `:80,443,5201-5216`）。IP 無しは IPv4 の全アドレス、`[::]:...` は IPv6 の全アドレス |
+| `--tcp-listen [ip]:<port\|lo-hi>[,<port\|lo-hi>...]` | `:5201` | 待ち受け。カンマ区切りと `lo-hi` 範囲で複数ポート指定可（例: `:80,443,5201-5216`）。IP 無しは IPv4 の全アドレス、`[::]:...` は IPv6 の全アドレス |
 | `--tcp-max-conns` | 262144 | フローテーブル (LRU) の大きさ |
 | `--tcp-ack-every` | 1 | N 個の順序どおりのデータセグメントごとに ACK を返す。PSH / FIN 付き、重複、順序外のセグメントには常に即 ACK |
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |

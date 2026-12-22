@@ -61,7 +61,7 @@ type Config struct {
 	// TCP responder (--tcp-server): the TCP counterpart of --recv --swap-resp.
 	// Answers SYN / data / FIN from XDP on one or more listen ports; no kernel socket.
 	TCPServer   bool
-	TCPListen   string // "[ip]:port[,port|lo-hi...]"; empty host = any IPv4, "[::]:..." = any IPv6
+	TCPListen   string // "[ip]:<port|lo-hi>[,<port|lo-hi>...]"; empty host = any IPv4, "[::]:..." = any IPv6
 	TCPMaxConns int    // flow table size (LRU)
 	TCPAckEvery int    // ACK every N in-order data segments
 	// TCPSweepAfter retires LAST_ACK / SYN_RCVD entries idle for this long;

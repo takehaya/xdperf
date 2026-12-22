@@ -1671,13 +1671,23 @@ func findTSOpt(tcp *layers.TCP) (tsval, tsecr uint32, ok bool) {
 
 func TestTcpServerMultiPortIsolation(t *testing.T) {
 	objs := loadTCPObjs(t)
-	setupServerPorts(t, objs, false, 1, false, 80, 443, 5201)
+	setupServerPorts(t, objs, false, 1, false, 1, 31, 32, 80, 443, 5201, 65535)
 
-	// Unlisted port passes untouched.
-	foreign := toServer(false, 100, 0, tcpSYN, 0)
-	foreign.dport = 81
-	if ret, _ := runProg(t, objs.XdpRxTcpServer, buildSeg(t, foreign)); ret != xdpPass {
-		t.Fatalf("unlisted port 81: ret %d, want XDP_PASS", ret)
+	// Unlisted ports (including bitmap word boundaries 30, 33, 65534) pass untouched.
+	for _, p := range []uint16{30, 33, 81, 65534} {
+		foreign := toServer(false, 100, 0, tcpSYN, 0)
+		foreign.dport = p
+		if ret, _ := runProg(t, objs.XdpRxTcpServer, buildSeg(t, foreign)); ret != xdpPass {
+			t.Fatalf("unlisted port %d: ret %d, want XDP_PASS", p, ret)
+		}
+	}
+	// Listed bitmap boundary ports (1, 31, 32, 65535) all answer SYN-ACK.
+	for _, p := range []uint16{1, 31, 32, 65535} {
+		syn := toServer(false, 100, 0, tcpSYN, 0)
+		syn.dport = p
+		if ret, d := srvRun(t, objs, syn); ret != xdpTx || uint16(d.tcp.SrcPort) != p {
+			t.Fatalf("boundary port %d SYN: ret %d srcport %d", p, ret, d.tcp.SrcPort)
+		}
 	}
 
 	// Open two concurrent connections from the same client (ip, sport) to ports 80 and 443.
@@ -1725,11 +1735,15 @@ func TestTcpServerTimestampsAndPAWS(t *testing.T) {
 		objs := loadTCPObjs(t)
 		setupServer(t, objs, v6, 1, false)
 
-		// SYN with WS + Timestamps -> 40B SYN-ACK echoing TSecr.
+		// SYN with Linux wire layout (MSS, NOP, NOP, TS, NOP, WS) -> 40B SYN-ACK echoing TSecr.
 		syn := toServer(v6, 100, 0, tcpSYN, 0)
 		syn.opts = []layers.TCPOption{
-			{OptionType: layers.TCPOptionKindWindowScale, OptionLength: 3, OptionData: []byte{7}},
+			{OptionType: layers.TCPOptionKindMSS, OptionLength: 4, OptionData: []byte{0x05, 0xb4}},
+			{OptionType: layers.TCPOptionKindNop},
+			{OptionType: layers.TCPOptionKindNop},
 			tsOpt(1000, 0),
+			{OptionType: layers.TCPOptionKindNop},
+			{OptionType: layers.TCPOptionKindWindowScale, OptionLength: 3, OptionData: []byte{7}},
 		}
 		ret, d := srvRun(t, objs, syn)
 		if ret != xdpTx || tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.DataOffset != 10 {
@@ -1759,11 +1773,23 @@ func TestTcpServerTimestampsAndPAWS(t *testing.T) {
 			t.Fatalf("v6=%v data ACK TSecr=%d ok=%v, want 1020", v6, tsecr, ok)
 		}
 
+		// Same-ms segment (TSval == ts_recent == 1020) must be accepted (PAWS is strictly < 0).
+		sameTS := toServer(v6, 501, iss+1, tcpACK|tcpPSH, 100)
+		sameTS.opts = []layers.TCPOption{
+			{OptionType: layers.TCPOptionKindNop},
+			{OptionType: layers.TCPOptionKindNop},
+			tsOpt(1020, synTSVal),
+		}
+		ret, d = srvRun(t, objs, sameTS)
+		if ret != xdpTx || d.tcp.Ack != 601 {
+			t.Fatalf("v6=%v same-ms TS: ret %d ack %d", v6, ret, d.tcp.Ack)
+		}
+
 		// Out-of-order hole with newer TSval=1030 must NOT advance ts_recent (RFC 7323 4.3).
 		ooo := toServer(v6, 900, iss+1, tcpACK, 100)
 		ooo.opts = []layers.TCPOption{tsOpt(1030, synTSVal)}
 		ret, d = srvRun(t, objs, ooo)
-		if ret != xdpTx || d.tcp.Ack != 501 {
+		if ret != xdpTx || d.tcp.Ack != 601 {
 			t.Fatalf("v6=%v OOO: ret %d ack %d", v6, ret, d.tcp.Ack)
 		}
 		if _, tsecr, ok := findTSOpt(d.tcp); !ok || tsecr != 1020 {
@@ -1771,22 +1797,22 @@ func TestTcpServerTimestampsAndPAWS(t *testing.T) {
 		}
 
 		// PAWS reject: stale TSval=1015 < 1020 -> ACK current state, paws_drops++, bytes unchanged.
-		stale := toServer(v6, 501, iss+1, tcpACK|tcpPSH, 200)
+		stale := toServer(v6, 601, iss+1, tcpACK|tcpPSH, 200)
 		stale.opts = []layers.TCPOption{tsOpt(1015, synTSVal)}
 		ret, d = srvRun(t, objs, stale)
-		if ret != xdpTx || d.tcp.Ack != 501 {
+		if ret != xdpTx || d.tcp.Ack != 601 {
 			t.Fatalf("v6=%v PAWS: ret %d ack %d", v6, ret, d.tcp.Ack)
 		}
-		if st := srvStats(t, objs); st.PawsDrops != 1 || st.BytesRcvd != 400 {
+		if st := srvStats(t, objs); st.PawsDrops != 1 || st.BytesRcvd != 500 {
 			t.Fatalf("v6=%v PAWS stats: %+v", v6, st)
 		}
 
 		// Missing TSopt on negotiated flow -> dropped (unexpected++).
-		noTS := toServer(v6, 501, iss+1, tcpACK|tcpPSH, 200)
+		noTS := toServer(v6, 601, iss+1, tcpACK|tcpPSH, 200)
 		if ret, _ := srvRun(t, objs, noTS); ret != xdpDrop {
 			t.Fatalf("v6=%v missing TS: ret %d", v6, ret)
 		}
-		if st := srvStats(t, objs); st.Unexpected != 1 || st.BytesRcvd != 400 {
+		if st := srvStats(t, objs); st.Unexpected != 1 || st.BytesRcvd != 500 {
 			t.Fatalf("v6=%v missing TS stats: %+v", v6, st)
 		}
 
@@ -1797,10 +1823,10 @@ func TestTcpServerTimestampsAndPAWS(t *testing.T) {
 		if err := objs.TcpSrvFlowMap.Put(&k, &f); err != nil {
 			t.Fatal(err)
 		}
-		wrap := toServer(v6, 501, iss+1, tcpACK|tcpPSH, 100)
+		wrap := toServer(v6, 601, iss+1, tcpACK|tcpPSH, 100)
 		wrap.opts = []layers.TCPOption{tsOpt(5, synTSVal)}
 		ret, d = srvRun(t, objs, wrap)
-		if ret != xdpTx || d.tcp.Ack != 601 {
+		if ret != xdpTx || d.tcp.Ack != 701 {
 			t.Fatalf("v6=%v TS wrap: ret %d ack %d", v6, ret, d.tcp.Ack)
 		}
 		if _, tsecr, ok := findTSOpt(d.tcp); !ok || tsecr != 5 {
@@ -1808,7 +1834,7 @@ func TestTcpServerTimestampsAndPAWS(t *testing.T) {
 		}
 
 		// RST without TSopt is exempt from PAWS (RFC 7323 5.2) and removes the flow.
-		if ret, _ := srvRun(t, objs, toServer(v6, 601, 0, tcpRST, 0)); ret != xdpDrop {
+		if ret, _ := srvRun(t, objs, toServer(v6, 701, 0, tcpRST, 0)); ret != xdpDrop {
 			t.Fatalf("v6=%v RST without TS: ret %d", v6, ret)
 		}
 		if _, ok := srvFlow(t, objs, v6); ok {

@@ -298,7 +298,7 @@ DPDK 系のステートフル負荷ツール (TRex ASTF、WARP17、dperf) はい
 | 項目 | 範囲 |
 |---|---|
 | L3 / L2 | クライアントと同じ (IPv4 または IPv6、任意で 802.1Q)。受信側 NIC の rx-vlan-offload / veth hwaccel でタグが剥がれたフレームも受け付け、返信にタグを押し戻す |
-| 待ち受け | `--tcp-listen [ip]:port[,port\|lo-hi...]`（64K ビットのポートビットマップで単一・複数・範囲ポートに対応）。IP を省略 (`:5201`) すると IPv4 の全アドレス、`[::]:5201` で IPv6 の全アドレス。`--tcp-listen 10.0.0.2:80,443,5201-5216` のように指定すれば宛先アドレスも一致条件に入る |
+| 待ち受け | `--tcp-listen [ip]:<port\|lo-hi>[,<port\|lo-hi>...]`（64K ビットのポートビットマップで単一・複数・範囲ポートに対応）。IP を省略 (`:5201`) すると IPv4 の全アドレス、`[::]:5201` で IPv6 の全アドレス。`--tcp-listen 10.0.0.2:80,443,5201-5216` のように指定すれば宛先アドレスも一致条件に入る |
 | 方向 | クライアント→サーバの一方向データ。受けたデータは捨てる。サーバからデータは送らない (固定レスポンス送信は将来) |
 | ACK | 既定は 1 セグメントごとに ACK (`--tcp-ack-every 1`)。N を指定すると N セグメントごと。PSH / FIN 付き、順序外、重複セグメントには即 ACK |
 | ウィンドウ | SYN-ACK / ACK で常に 65535 を広告。クライアントが SYN で Window Scale を提示していれば WS=7 (約 8MB) を返す。データは捨てるので実質無制限 |
@@ -349,7 +349,7 @@ struct tcp_srv_stats {  // PERCPU
 ```
 
 マップ: `tcp_srv_flow_map` (LRU_HASH、`--tcp-max-conns`、既定 262144。`--tcp-server` 以外のモードでは 1 に縮める)、
-`tcp_srv_cfg_map` (ARRAY 1)、`tcp_srv_stats_map` (PERCPU_ARRAY 1)。
+`tcp_srv_cfg_map` (ARRAY 1)、`tcp_srv_stats_map` (PERCPU_ARRAY 1)、`tcp_srv_reply_map` (PERCPU_ARRAY 1、応答パラメータとオプション解析結果のスクラッチ)。
 
 クライアント側 (`tcp_flow_map`) と違い `bpf_spin_lock` は LRU_HASH に置けないため、
 各エントリの `busy` に対する non-blocking な atomic `cmpxchg` trylock で同一フローへの並列更新を防ぐ。
@@ -362,10 +362,10 @@ TCP の再送に委ねる。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` 
 ### 12.4 受信プログラム `xdp_rx_tcp_server`
 
 1. L2/L3/L4 のフィルタはクライアント RX と同じ方針。VLAN、IP バージョン、(any_addr でなければ) 宛先 IP、TCP、
-   `dport == listen_port` のどれかが外れたら XDP_PASS。ここを通ったパケットは絶対に PASS しない。
-2. IP の申告長 (IPv4 `tot_len` / IPv6 `payload_len`) がフレームに収まり、TCP ヘッダ長 (`doff`) が IP の申告長に収まることを
-   確認する。外れたら状態を変えずに DROP (`bad_len++`)。フレーム末尾の Ethernet パディングは許す。
-3. キー = (saddr, sport, daddr) で `tcp_srv_flow_map` を引く。
+   `dport` が `listen_ports` ビットマップに立っているかのどれかが外れたら XDP_PASS。ここを通ったパケットは絶対に PASS しない。
+2. IP の申告長 (IPv4 `tot_len` / IPv6 `payload_len`) がフレームに収まり、TCP ヘッダ長 (`doff`) が IP の申告長に収まること、
+   および TCP オプション長 (WS / TSopt) が正当であることを確認する。外れたら状態を変えずに DROP (`bad_len++`)。フレーム末尾の Ethernet パディングは許す。
+3. キー = (saddr, sport, daddr, dport) で `tcp_srv_flow_map` を引く。
 
    | 受信 | エントリ | 処理 | 応答 |
    |---|---|---|---|
@@ -385,11 +385,13 @@ TCP の再送に委ねる。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` 
    | ACK, `ack == snd_nxt` | LAST_ACK | 削除、`closed++` | なし |
    | SYN 以外 | なし | `stray++` | RST (ACK 付きなら `seq = SEG.ACK`、無ければ `RST|ACK`) |
    | ACK, `ack != snd_nxt` | SYN_RCVD | `unexpected++` | RST (`seq = SEG.ACK`) |
+   | 非 RST, `ts_ok` なのに TSopt 欠落 | あり | RFC 7323 3.2。`unexpected++` | なし |
+   | 非 RST, `ts_ok` で `TSval < ts_recent` (PAWS) | あり | RFC 7323 5.2 (24 日超アイドルは除外)。`paws_drops++`、`acks_sent++` | ACK (現在の `snd_nxt` / `rcv_nxt`、TSopt 付き) |
 
 4. 応答は受信フレームをその場で書き換えて XDP_TX する。`tcp_srv_reply_map` (PERCPU_ARRAY 1) に応答パラメータを書き、
    global `__noinline` 関数 `tcp_srv_reply_inplace` に渡すことで verifier 検証を 1 回に抑える。
    MAC / IP / ポートの入れ替え、長さ、IPv4 ヘッダチェックサム、TCP チェックサムを再計算し、
-   オプション長は定数サイズ 20 / 28 / 32 / 40B (`TCP_SRV_OPT_NONE` / `SYN` / `TS` / `SYN_TS`) で書き込む。
+   オプション込みの TCP ヘッダ長は定数サイズ 20 / 28 / 32 / 40B (`TCP_SRV_OPT_NONE` / `SYN` / `TS` / `SYN_TS`) で書き込む。
    VLAN 設定時にタグ無しで届いたフレームには `bpf_xdp_adjust_head` でタグを最後に押し戻す。
 
 クライアント側との組み合わせで 1 点変更した: `xdp_tx_tcp` はこれまで全データセグメントに PSH を付けていたが、
@@ -401,7 +403,7 @@ RTO を待たずに FIN に進めるため。
 | フラグ | 既定 | 意味 |
 |---|---|---|
 | `--tcp-server` | off | XDP レスポンダ。`--recv` を含意し `--send` を無効にする。`--tcp`、`--swap-resp`、`--rx-device` とは併用不可 |
-| `--tcp-listen [ip]:port` | `:5201` | 待ち受け。IP 無しは IPv4 any、`[::]:port` は IPv6 any |
+| `--tcp-listen [ip]:<port\|lo-hi>[,<port\|lo-hi>...]` | `:5201` | 待ち受け（複数ポート・範囲指定可）。IP 無しは IPv4 any、`[::]:...` は IPv6 any |
 | `--tcp-max-conns` | 262144 | フローテーブルの大きさ (LRU) |
 | `--tcp-ack-every` | 1 | N セグメントごとに ACK |
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |
@@ -572,7 +574,7 @@ TCP グループ別の base_packet、カプセル化、Timestamps、ペイロー
 TCP 送信をプラグイン設定と混合エンジンへ統合し、単独クライアントと混合クライアントの実装重複を解消した。
 `tcpflow.go` は宛先とフロー設定を返し、ホストが経路からテンプレートを生成する。
 `xdp_tx_tcp`、`xdp_rx_tcp` と専用の `tcp_tx_build` は削除した。
-`tcp_tx_run`、`tcp_rx_update`、`tcp_parse_syn_opts`、responder が使う `tcp_reply_inplace` は残す。
+`tcp_tx_run`、`tcp_rx_update`、`tcp_parse_syn_opts` は `xdp_tcp.h` に残し、responder の `tcp_srv_reply_inplace` は `xdp_tcp_server.h` に配置する。
 count の共有予算と lease、完了フローの照合、duration とシグナルの drain は混合経路で維持する。
 `--tcp-flow-report` は引き続きフロー別の CSV を出力する。
 
