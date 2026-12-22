@@ -84,9 +84,16 @@ func plugin_process(inputPtr, inputLen, outputPtr, outputMaxLen uint32) int32 {
 	// IPv4 header before the UDP header (srcPortOffset - IPv4HeaderLen).
 	checksums := guest.IPv4UDPChecksumSpecs(uint16(srcPortOffset) - guest.IPv4HeaderLen)
 
+	schedule, err := req.Schedule.Build()
+	if err != nil {
+		guest.Log(3, "invalid schedule: "+err.Error())
+		return -7
+	}
+
 	// create response
 	res := guest.GeneratorProcessResponse{
 		TemplateType: guest.GeneratorTemplateTypeVariable,
+		Schedule:     schedule,
 		VariablePacketTemplate: guest.PacketVariantSet{
 			Variants: []guest.PacketVariant{
 				{

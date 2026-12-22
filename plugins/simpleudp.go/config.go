@@ -30,6 +30,9 @@ type GeneratorRequest struct {
 	VLANID  uint16 `json:"vlan_id" default:"0"`
 	VLANPCP uint8  `json:"vlan_pcp" default:"0"`
 
+	// Optional departure times. An empty pattern sends at --pps or full speed.
+	Schedule guest.ScheduleConfig `json:"schedule"`
+
 	// required param
 	guest.BaseGeneratorRequest
 }

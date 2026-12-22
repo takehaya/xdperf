@@ -9,6 +9,7 @@ src/
 ├── xdp_prog.h      共通定義（統計構造体、RXマップ、デバッグマクロ）
 ├── xdp_utils.h     ユーティリティ（MAC/IPスワップ、swap_resp制御）
 ├── xdp_packet.h    データ構造とBPFマップ定義（システムの心臓部）
+├── xdp_pace.h      送信時刻のゲート（xdp_tx_paced、間隔表）
 ├── xdp_checksum.h  チェックサム計算エンジン（フル再計算用）
 ├── xdp_tcp.h       TCP ストリームモード（xdp_tx_tcp_mixed、共有状態機械、フロー状態マップ、tcp_reply_inplace）
 ├── xdp_mixed.h     混合配分の設定、CPU別グループ、tail callマップ

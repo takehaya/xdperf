@@ -55,6 +55,10 @@ type GeneratorProcessResponse struct {
 	// Packet variation set for variable templates.
 	// Used when TemplateType is variable.
 	VariablePacketTemplate PacketVariantSet `json:"variable_packet_template"`
+
+	// Schedule sets when packets leave. Nil sends at --pps, or at maximum speed.
+	// It cannot be combined with --pps or TCP flow variants.
+	Schedule *TxSchedule `json:"schedule,omitempty"`
 }
 
 // VariantSelectionMode represents how to select among multiple packet variants.

@@ -1,5 +1,6 @@
 #include "xdp_prog.h"
 #include "xdp_packet.h"
+#include "xdp_pace.h"
 #include "xdp_checksum.h"
 #include "xdp_utils.h"
 #include "xdp_tcp.h"

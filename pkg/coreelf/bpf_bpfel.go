@@ -89,6 +89,24 @@ type BpfMixedState struct {
 	_                   [4]byte
 }
 
+type BpfPaceCfg struct {
+	_       structs.HostLayout
+	StartNs uint64
+	Limited uint32
+	Shift   uint32
+}
+
+type BpfPaceState struct {
+	_         structs.HostLayout
+	NextPs    uint64
+	Remaining uint64
+	Sent      uint64
+	LateSumPs uint64
+	LateMaxPs uint64
+	Idx       uint32
+	Count     uint32
+}
+
 type BpfPktState struct {
 	_           structs.HostLayout
 	Budget      uint64
@@ -439,6 +457,7 @@ type BpfProgramSpecs struct {
 	XdpTxCsumDiff     *ebpf.ProgramSpec `ebpf:"xdp_tx_csum_diff"`
 	XdpTxCsumRecalc   *ebpf.ProgramSpec `ebpf:"xdp_tx_csum_recalc"`
 	XdpTxMixed        *ebpf.ProgramSpec `ebpf:"xdp_tx_mixed"`
+	XdpTxPaced        *ebpf.ProgramSpec `ebpf:"xdp_tx_paced"`
 	XdpTxTcpMixed     *ebpf.ProgramSpec `ebpf:"xdp_tx_tcp_mixed"`
 	XdpTxTcpMixedExt  *ebpf.ProgramSpec `ebpf:"xdp_tx_tcp_mixed_ext"`
 	XdpTxTcpMixedXchg *ebpf.ProgramSpec `ebpf:"xdp_tx_tcp_mixed_xchg"`
@@ -458,6 +477,10 @@ type BpfMapSpecs struct {
 	MixedProgs      *ebpf.MapSpec `ebpf:"mixed_progs"`
 	MixedRxStatsMap *ebpf.MapSpec `ebpf:"mixed_rx_stats_map"`
 	MixedStateMap   *ebpf.MapSpec `ebpf:"mixed_state_map"`
+	PaceCfgMap      *ebpf.MapSpec `ebpf:"pace_cfg_map"`
+	PaceGapMap      *ebpf.MapSpec `ebpf:"pace_gap_map"`
+	PaceProgs       *ebpf.MapSpec `ebpf:"pace_progs"`
+	PaceStateMap    *ebpf.MapSpec `ebpf:"pace_state_map"`
 	PktStateMap     *ebpf.MapSpec `ebpf:"pkt_state_map"`
 	RxStatsMap      *ebpf.MapSpec `ebpf:"rx_stats_map"`
 	TailCallCtxMap  *ebpf.MapSpec `ebpf:"tail_call_ctx_map"`
@@ -525,6 +548,10 @@ type BpfMaps struct {
 	MixedProgs      *ebpf.Map `ebpf:"mixed_progs"`
 	MixedRxStatsMap *ebpf.Map `ebpf:"mixed_rx_stats_map"`
 	MixedStateMap   *ebpf.Map `ebpf:"mixed_state_map"`
+	PaceCfgMap      *ebpf.Map `ebpf:"pace_cfg_map"`
+	PaceGapMap      *ebpf.Map `ebpf:"pace_gap_map"`
+	PaceProgs       *ebpf.Map `ebpf:"pace_progs"`
+	PaceStateMap    *ebpf.Map `ebpf:"pace_state_map"`
 	PktStateMap     *ebpf.Map `ebpf:"pkt_state_map"`
 	RxStatsMap      *ebpf.Map `ebpf:"rx_stats_map"`
 	TailCallCtxMap  *ebpf.Map `ebpf:"tail_call_ctx_map"`
@@ -555,6 +582,10 @@ func (m *BpfMaps) Close() error {
 		m.MixedProgs,
 		m.MixedRxStatsMap,
 		m.MixedStateMap,
+		m.PaceCfgMap,
+		m.PaceGapMap,
+		m.PaceProgs,
+		m.PaceStateMap,
 		m.PktStateMap,
 		m.RxStatsMap,
 		m.TailCallCtxMap,
@@ -609,6 +640,7 @@ type BpfPrograms struct {
 	XdpTxCsumDiff     *ebpf.Program `ebpf:"xdp_tx_csum_diff"`
 	XdpTxCsumRecalc   *ebpf.Program `ebpf:"xdp_tx_csum_recalc"`
 	XdpTxMixed        *ebpf.Program `ebpf:"xdp_tx_mixed"`
+	XdpTxPaced        *ebpf.Program `ebpf:"xdp_tx_paced"`
 	XdpTxTcpMixed     *ebpf.Program `ebpf:"xdp_tx_tcp_mixed"`
 	XdpTxTcpMixedExt  *ebpf.Program `ebpf:"xdp_tx_tcp_mixed_ext"`
 	XdpTxTcpMixedXchg *ebpf.Program `ebpf:"xdp_tx_tcp_mixed_xchg"`
@@ -628,6 +660,7 @@ func (p *BpfPrograms) Close() error {
 		p.XdpTxCsumDiff,
 		p.XdpTxCsumRecalc,
 		p.XdpTxMixed,
+		p.XdpTxPaced,
 		p.XdpTxTcpMixed,
 		p.XdpTxTcpMixedExt,
 		p.XdpTxTcpMixedXchg,

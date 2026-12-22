@@ -254,6 +254,12 @@ sudo xdperf run --device eth0 --count 1000 --duration 10s
 Target packets per second. Supports the same suffixes as `--count` (`k`, `m`).
 If not specified, packets are sent at maximum speed.
 
+Packet-only runs space packets evenly: with several workers, each sends every Nth packet of one common schedule.
+Workers wait inside the XDP program, so each uses a full CPU even at a low rate; only gaps above 200 ms are spent asleep.
+A run starts about 100 ms after setup, which leaves time to enter `bpf_prog_run`.
+For bursts, Poisson arrivals or other patterns, let the plugin return a schedule; see [Departure times](../plugins/README.md#departure-times).
+Runs with TCP flow variants still send in batches: there, `--pps` limits TX iterations.
+
 **Note:** Sets containing packets require `--count` or `--duration` with `--pps`.
 Finite TCP-only sets may use PPS alone to limit TX iterations.
 
@@ -450,6 +456,7 @@ The `tcp.start_dropped_*` counters distinguish late workers, busy owned slots, q
 CPS uses the load-period snapshot divided by `load_seconds`, excluding establishments and completions during drain.
 `mixed` contains the existing dispatch, packet/TCP TX, RX reply, and RX diagnostic counters.
 For `--tcp-server`, `tcp_server` contains its final counters, including `accepted`, `closed`, `closed_implicit`, `active`, `bytes` (received payload), and errors; the top-level packet counters and rates are zero because this mode uses a separate statistics map.
+`pacing` is included for packet-only runs with `--pps` or a plugin schedule. `late_mean_ns` and `late_max_ns` compare each packet's release in XDP with its scheduled time; delays in the driver, the NIC and on the wire are not included.
 `nic` is included when the packet client uses `--show-nic-stats`, with the same interface-wide counters as its final log.
 Sections that do not apply are omitted; zero counters within a section are included.
 
@@ -501,8 +508,8 @@ sudo xdperf run --device eth0 --count 10k --parallelism 8 --infinite --batch-siz
 #### `--batch-size`
 
 Tune the syscall batch size for `bpf_prog_run` (applies to infinite and
-max-speed modes; PPS-limited packet-only runs always use 1, while TCP and mixed
-runs keep this value). Higher values reduce syscall overhead but may increase
+max-speed modes; packet-only runs with `--pps` or a plugin schedule always use 1,
+while TCP and mixed runs keep this value). Higher values reduce syscall overhead but may increase
 latency. The kernel rejects values above 256.
 
 | Value | Description |
@@ -622,5 +629,6 @@ in [TCP and mixed modes](#tcp-and-mixed-modes).
 | `--cpu-mode local`/`node:<N>` fits the node | `--parallelism` must not exceed the CPUs on the target NUMA node |
 | `--cpu-mode <cpu list>` overrides `--parallelism` | Thread count is taken from the listed CPUs |
 | Plugin name format | Must be `<name>.<language>` unless `--plugin-language` is specified |
+| Plugin schedule excludes `--pps` and `--duration` | The schedule sets the rate; bound the run with `--count` or use `--infinite` |
 | `--infinite` requires `--count` | Packet pool size must be specified |
 | `--infinite` cannot use `--duration` | Duration is not applicable in infinite mode |

@@ -70,6 +70,7 @@ CLI (cmd/xdperf/main.go) → 設定パース → Xdperf初期化
   - `tcp.go` — プラグインの TCP フロー送信。XDP だけで TCP クライアントを実装する (SYN/データ/再送/FIN)。テンプレート生成、`tcp_*` マップ初期化、worker 駆動、統計。設計は [docs/ja/design_xdp_tcp.md](docs/ja/design_xdp_tcp.md)、使い方は [docs/ja/tcp_stream.md](docs/ja/tcp_stream.md)。
   - `mixed.go`、`tcp_template.go`、`tcp_encap.go`、`tcp_flow_params.go`：混合バリアントの検証、配分、TCPひな型、外側ヘッダ修正、フロー別送信元IPを管理。`timestamps` と `payload_pattern` を指定した場合は拡張TCP入口を選択する。使い方は [docs/ja/mixed_variants.md](docs/ja/mixed_variants.md)。
   - `tcp_flowreport.go`：`--tcp-flow-report` でTCPのフロー別記録をCSVへ出力する。
+  - `tx_pace.go`：パケット専用送信の送信時刻を管理。`--pps` またはプラグインの `schedule` から worker ごとの間隔表を作り、`xdp_tx_paced` を1回の `BPF_PROG_RUN` で回し続ける。設計は [docs/ja/design_tx_schedule.md](docs/ja/design_tx_schedule.md)。
   - `veth.go`：worker数が送信側vethの使用中RXキュー数を超えると警告する。examplesは `VETH_QUEUES` でキュー数を設定できる。
   - `tcp_server.go` — XDP TCP レスポンダ (`--tcp-server`)。UDP の `--swap-resp` の TCP 版で、待ち受けアドレスの解釈、`tcp_srv_cfg` 初期化、統計、古い LAST_ACK / SYN_RCVD エントリを回収するスイーパ。設計は design_xdp_tcp.md の 12 節。
   - `metrics.go` — OTLPメトリクス送信の計装。`ObservableCounter` のコールバックでBPF統計マップとNIC sysfsカウンタを累積値として読む (stdout表示系とは独立)。
@@ -101,6 +102,7 @@ Cソースは`src/`に配置:
 - `xdp_prog.c` — メインXDPプログラム (`xdp_tx`, `xdp_tx_checksum`)。tail callでBPF verifierの命令数制限を回避。
 - `xdp_prog.h` — XDPプログラム共通の定義・マップ宣言。
 - `xdp_packet.h` — データ構造定義 (`base_packet`, `diff_entry`, `diff_value`, `checksum_meta`, `pkt_state`)
+- `xdp_pace.h` — 送信時刻のゲート `xdp_tx_paced`。時刻前は `XDP_DROP`、時刻になれば `xdp_tx` へ tail call する。使う実行でだけロードする。
 - `xdp_checksum.h` — IPv4/IPv6/TCP/UDP/ICMPv6チェックサム計算。`bpf_loop`とsafeコールバックでverifier制約を回避。
 - `xdp_utils.h` — ユーティリティマクロ
 - `xdp_tcp.h` — TCP ストリームモードのデータ構造・マップと `xdp_tx_tcp_mixed` プログラムと共有状態機械。フロー状態は `tcp_flow_map` (ARRAY + `bpf_spin_lock`) に置き、TX/RX 間で共有する。受信フレームをその場で応答に書き換える `tcp_reply_inplace` もここ (レスポンダと共有)。
