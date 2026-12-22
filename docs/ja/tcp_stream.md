@@ -244,8 +244,8 @@ packet バリアントとの混合、複数 TCP バリアントとの併用、`-
 FAILED も隔離し、DONE への有効な再送 FIN には ACK を返して隔離期限を延ばします。
 隔離中のポートは同時実行枠を占有しませんが、枠間でポートの貸借は行いません。
 
-グループに割り当てられたポート容量を `P` (単一バリアント時は `65536 - port_base`)、先頭添字を `flow_first`、実効枠数を `N` とすると、グループ内枠 s は `flow_first + s, flow_first + s + N, ... < flow_first + P` の map 添字を循環します。
-グループ内接続番号 `j = s + k*N` は64bitで、送信元ポートは `port_base + flow_first + s + (k mod Qs)*N` (`Qs = 1 + floor((P-1-s)/N)`) です。
+1 次元構成でグループに割り当てられたポート容量を `P` (単一バリアント時は `65536 - port_base`)、先頭添字を `flow_first`、実効枠数を `N` とすると、グループ内枠 s は `flow_first + s, flow_first + s + N, ... < flow_first + P` の map 添字を循環します。
+グループ内接続番号 `j = s + k*N` は64bitで、送信元ポートは `port_base + flow_first + s + (k mod Qs)*N` (`Qs = 1 + floor((P-1-s)/N)`) です。複数送信元 IP による 2 次元展開時 (K 個の IP × P 個のポート) は `K×P` 個の map 添字を `P` 個の送信元ポートで共有します。
 状態のメモリ量は総接続数に比例しません。
 枠数がポート容量を超える再利用設定では、実効枠数を容量まで減らします。
 `connections` が容量以下の有限設定では、従来どおり全接続の状態を保持します。
@@ -265,7 +265,7 @@ FAILED も隔離し、DONE への有効な再送 FIN には ACK を返して隔�
 省略または0は従来の閉ループで、完了を待って接続を補充します。
 正数は `connections` が必須で、`--pps` と併用できません。
 送信元 IP の `variable_params` (`tcpflow.go` では `src_ip` / `src_ip_count` / `dst_mac`) は `cps` やポート再利用と併用できます。`connections: 0` またはグループの割当ポート数を超える `connections` のときに、最大 256 個/グループの送信元 IP (K 個) と割当ポート P の 2 次元空間 (`K×P`、全グループ合計で最大 2,097,152 フロー) へ展開し、60 秒隔離のまま 1 IP のポート上限を超える高 CPS を持続できます (割当ポート数以下の有限 `connections` は 1D のままで各枠の送信元 IP を使います)。2D 展開時にグループあたりの連番 IP 数が 256 を超える場合は設定エラーになります。
-再利用が起こりうる設定 (`connections: 0` または総試行数が展開済みポート空間を超える場合) では、履歴が失われるため `--tcp-flow-report` を設定エラーで拒否します。
+`connections: 0`、または `connections` がグループの割当ポート数を超える場合 (ポート再利用や 2 次元展開を含む) では、`--tcp-flow-report` を設定エラーで拒否します。
 
 ```bash
 sudo out/bin/xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin \
