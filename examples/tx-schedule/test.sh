@@ -20,10 +20,18 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# column <name>: value from the CSV row of the last run
+# column <name>: value from the CSV row of the last run. Plain bash: paste -d=
+# prints nothing with the Rust coreutils of recent Ubuntu releases.
 column() {
-    "${GAP_BIN}" -header | tail -1 | tr ',' '\n' | paste -d= - <(tail -1 "${GAP_LOG}" | tr ',' '\n') |
-        sed -n "s/^$1=//p"
+    local i line row="" names values
+    while IFS= read -r line; do row="${line}"; done < "${GAP_LOG}"
+    IFS=, read -r -a names <<< "$("${GAP_BIN}" -header)"
+    IFS=, read -r -a values <<< "${row}"
+    for i in "${!names[@]}"; do
+        if [ "${names[i]}" = "$1" ]; then
+            echo "${values[i]:-}"
+        fi
+    done
 }
 
 # check <name> <schedule JSON> <column> <min ns> <max ns> [xdperf args...]
@@ -64,6 +72,7 @@ check() {
     print_info "${name}: arrived=${arrived} rate=$(column rate_pps) gap_p50=$(column gap_p50_ns)ns gap_p99=$(column gap_p99_ns)ns max_per_10ms=$(column max_per_10ms) err_p50=$(column err_p50_ns)ns"
     if [ "${arrived}" != "${PACKETS}" ]; then
         print_error "FAIL ${name}: received ${arrived:-no} packets, want ${PACKETS}"
+        tail -n 5 "${GAP_LOG}"
         return 1
     fi
     if [ -z "${value}" ] || [ "${value}" -lt "${min}" ] || [ "${value}" -gt "${max}" ]; then
