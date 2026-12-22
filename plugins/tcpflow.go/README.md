@@ -28,7 +28,7 @@ Zero or omitted tuning fields use the defaults below.
 | `rto_ms` | 200 | Positive retransmission timeout in milliseconds |
 | `ip_id` | `flow` | IPv4 ID mode: `flow` or `shared`; empty uses the default |
 | `port_base` | 10000 | First source port for the entire set; repetition cycles through ports up to 65535 |
-| `src_ip` / `src_ip_count` / `dst_mac` | omitted | Optional explicit source IP range (`src_ip` + `dst_mac`, sweeping `src_ip_count` consecutive IPs) to expand `connections` across a 2D `(src_ip, src_port)` pool up to 2,097,152 flows |
+| `src_ip` / `src_ip_count` / `dst_mac` | omitted | Optional explicit source IP range (`src_ip` + `dst_mac`, sweeping up to 256 consecutive IPs per group) to expand `connections` across a 2D `(src_ip, src_port)` pool up to 2,097,152 flows |
 
 Request/response fields are off by default; see [Request/response rounds](#requestresponse-rounds).
 

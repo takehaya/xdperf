@@ -11,8 +11,8 @@ import (
 )
 
 const (
-	maxTCPFlows         = 2097152
-	maxGridIPsPerGroup  = 256
+	maxTCPFlows        = 2097152
+	maxGridIPsPerGroup = 256
 )
 
 func gcdUint64(a, b uint64) uint64 {
@@ -22,34 +22,49 @@ func gcdUint64(a, b uint64) uint64 {
 	return a
 }
 
-// tcpFlowParamCardinality returns how many sequential source IP steps the
-// variant's variable_params can generate before repeating, clamped to maxGridIPsPerGroup.
-func tcpFlowParamCardinality(params []guest.VariableParams, fallback int) int {
+// tcpFlowParamRawCardinality returns the exact sequential step count before
+// repeating (or (0, false) if any parameter uses mixed/random selection).
+func tcpFlowParamRawCardinality(params []guest.VariableParams) (uint64, bool) {
 	if len(params) == 0 {
-		return 0
+		return 0, true
 	}
 	lcm := uint64(1)
 	for _, p := range params {
 		if p.PatternType != guest.ValuePatternTypeSequential {
-			return min(max(fallback, 64), maxGridIPsPerGroup)
+			return 0, false
 		}
 		if p.ByteRange.End < p.ByteRange.Start {
-			return 0
+			return 0, true
 		}
-		span := p.ByteRange.End - p.ByteRange.Start + 1
-		if span == 0 || span >= maxGridIPsPerGroup {
-			return maxGridIPsPerGroup
+		diff := p.ByteRange.End - p.ByteRange.Start
+		if diff == math.MaxUint64 {
+			return math.MaxUint64, true
 		}
+		span := diff + 1
 		g := gcdUint64(lcm, span)
-		if lcm/g >= uint64(maxGridIPsPerGroup)/span+1 {
-			return maxGridIPsPerGroup
+		q := lcm / g
+		if q > math.MaxUint64/span {
+			return math.MaxUint64, true
 		}
-		lcm = (lcm / g) * span
-		if lcm >= maxGridIPsPerGroup {
-			return maxGridIPsPerGroup
-		}
+		lcm = q * span
 	}
-	return int(lcm)
+	return lcm, true
+}
+
+// tcpFlowParamCardinality returns how many source IP steps the variant's
+// variable_params can generate before repeating, clamped to maxGridIPsPerGroup.
+func tcpFlowParamCardinality(params []guest.VariableParams, fallback int) int {
+	if len(params) == 0 {
+		return 0
+	}
+	raw, seq := tcpFlowParamRawCardinality(params)
+	if !seq {
+		return min(max(fallback, 64), maxGridIPsPerGroup)
+	}
+	if raw > maxGridIPsPerGroup {
+		return maxGridIPsPerGroup
+	}
+	return int(raw)
 }
 
 // collectTCPGroupSourceIPs steps a TCP variant's variable_params and returns the

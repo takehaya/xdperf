@@ -408,6 +408,93 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 			}
 		}
 	}
+	// Discover candidate 2D multi-source-IP groups and allocate the global
+	// maxTCPFlows budget fairly: reserve 1D groups' exact port counts first,
+	// then water-fill the remaining flow budget across all 2D groups.
+	gridIPsList := make([][]net.IP, len(plan.groups))
+	wantPorts2D := make([]uint32, len(plan.groups))
+	is2D := make([]bool, len(plan.groups))
+	num2D := 0
+	var non2DFlows uint64
+	for i := range plan.groups {
+		g := &plan.groups[i]
+		if g.repeat && len(g.variant.Params) != 0 && (g.attempts == 0 || g.attempts > uint64(alloc[i])) {
+			if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); seq && rawCard > maxGridIPsPerGroup {
+				return fmt.Errorf("TCP variant %d: 2D source IP range (%d) exceeds maximum %d source IPs per group", i, rawCard, maxGridIPsPerGroup)
+			}
+			distinctIPs, err := collectTCPGroupSourceIPs(g.variant, maxGridIPsPerGroup)
+			if err != nil {
+				return fmt.Errorf("TCP variant %d: %w", i, err)
+			}
+			if len(distinctIPs) > 1 {
+				kIPs := uint32(len(distinctIPs))
+				pWant := uint32(alloc[i])
+				if g.attempts > 0 {
+					needPorts := uint32((g.attempts + uint64(kIPs) - 1) / uint64(kIPs))
+					if needPorts < pWant {
+						pWant = needPorts
+					}
+				}
+				if pWant >= 1 {
+					is2D[i] = true
+					gridIPsList[i] = distinctIPs
+					wantPorts2D[i] = pWant
+					num2D++
+					continue
+				}
+			}
+		}
+		non2DFlows += uint64(alloc[i])
+	}
+	ports2D := make([]uint32, len(plan.groups))
+	if num2D > 0 {
+		if non2DFlows >= maxTCPFlows {
+			return fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
+		}
+		remFlows := uint64(maxTCPFlows) - non2DFlows
+		settled2D := make([]bool, len(plan.groups))
+		unset2D := num2D
+		for unset2D > 0 {
+			progressed := false
+			share := remFlows / uint64(unset2D)
+			for i := range plan.groups {
+				if !is2D[i] || settled2D[i] {
+					continue
+				}
+				want := uint64(len(gridIPsList[i])) * uint64(wantPorts2D[i])
+				if want <= share {
+					ports2D[i] = wantPorts2D[i]
+					remFlows -= want
+					settled2D[i] = true
+					unset2D--
+					progressed = true
+				}
+			}
+			if !progressed {
+				break
+			}
+		}
+		if unset2D > 0 {
+			for i := range plan.groups {
+				if !is2D[i] || settled2D[i] {
+					continue
+				}
+				kIPs := uint64(len(gridIPsList[i]))
+				share := remFlows / uint64(unset2D)
+				p := share / kIPs
+				if p > uint64(wantPorts2D[i]) {
+					p = uint64(wantPorts2D[i])
+				}
+				if p < 1 {
+					return fmt.Errorf("TCP variant %d: insufficient flow budget for %d source IPs", i, kIPs)
+				}
+				ports2D[i] = uint32(p)
+				remFlows -= p * kIPs
+				unset2D--
+			}
+		}
+	}
+
 	var slotCursor, flowCursor uint32
 	portCursor := 0
 	var sumCPS uint64
@@ -420,35 +507,14 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 		g.gridPorts = uint32(alloc[i])
 		g.flowFirst = flowCursor
 		g.flowCount = uint32(alloc[i])
-
-		if g.repeat && len(g.variant.Params) != 0 && (g.attempts == 0 || g.attempts > uint64(alloc[i])) {
-			distinctIPs, err := collectTCPGroupSourceIPs(g.variant, maxGridIPsPerGroup)
-			if err != nil {
-				return fmt.Errorf("TCP variant %d: %w", i, err)
-			}
-			if len(distinctIPs) > 1 {
-				kIPs := uint32(len(distinctIPs))
-				reserveTail := uint32(len(plan.groups) - 1 - i)
-				if flowCursor+reserveTail >= maxTCPFlows {
-					return fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
-				}
-				remFlows := uint32(maxTCPFlows) - flowCursor - reserveTail
-				pPorts := min(uint32(alloc[i]), remFlows/kIPs)
-				if g.attempts > 0 {
-					needPorts := uint32((g.attempts + uint64(kIPs) - 1) / uint64(kIPs))
-					if needPorts < pPorts {
-						pPorts = needPorts
-					}
-				}
-				if pPorts >= 1 {
-					g.gridIPs = kIPs
-					g.gridPorts = pPorts
-					g.portCount = pPorts
-					g.flowCount = kIPs * pPorts
-					g.gridSrcIPs = distinctIPs
-					plan.features.Grid2DRX = true
-				}
-			}
+		if is2D[i] {
+			kIPs := uint32(len(gridIPsList[i]))
+			g.gridIPs = kIPs
+			g.gridPorts = ports2D[i]
+			g.portCount = ports2D[i]
+			g.flowCount = kIPs * ports2D[i]
+			g.gridSrcIPs = gridIPsList[i]
+			plan.features.Grid2DRX = true
 		}
 		if uint64(flowCursor)+uint64(g.flowCount) > maxTCPFlows {
 			return fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
