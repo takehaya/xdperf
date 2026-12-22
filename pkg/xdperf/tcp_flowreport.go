@@ -37,13 +37,17 @@ var tcpFlowReportHeader = []string{
 // every frame the flow put on the wire; tx_data + tx_rtx are its data
 // segments (first transmissions and retransmissions).
 func writeTCPFlowLedger(w io.Writer, flows []coreelf.BpfTcpFlow, onlyStarted bool) error {
+	return writeTCPFlowLedgerFiltered(w, flows, func(coreelf.BpfTcpFlow) bool { return onlyStarted })
+}
+
+func writeTCPFlowLedgerFiltered(w io.Writer, flows []coreelf.BpfTcpFlow, onlyStarted func(coreelf.BpfTcpFlow) bool) error {
 	cw := csv.NewWriter(w)
 	if err := cw.Write(tcpFlowReportHeader); err != nil {
 		return err
 	}
 	u := func(v uint64) string { return strconv.FormatUint(v, 10) }
 	for i, f := range flows {
-		if onlyStarted && f.Started == 0 {
+		if onlyStarted(f) && f.Started == 0 {
 			continue
 		}
 		row := []string{
@@ -83,7 +87,13 @@ func (x *Xdperf) writeTCPFlowReport() error {
 	if err != nil {
 		return fmt.Errorf("failed to create flow report: %w", err)
 	}
-	if err := writeTCPFlowLedger(f, flows, x.mixed.repeat); err != nil {
+	onlyStarted := func(fl coreelf.BpfTcpFlow) bool {
+		if x.mixed != nil && int(fl.TemplateId) < len(x.mixed.groups) {
+			return x.mixed.groups[fl.TemplateId].repeat
+		}
+		return x.mixed.repeat
+	}
+	if err := writeTCPFlowLedgerFiltered(f, flows, onlyStarted); err != nil {
 		_ = f.Close()
 		return fmt.Errorf("failed to write flow report: %w", err)
 	}
@@ -93,7 +103,7 @@ func (x *Xdperf) writeTCPFlowReport() error {
 	var tx, data, rtx, rx, replies uint64
 	rows := 0
 	for _, fl := range flows {
-		if x.mixed.repeat && fl.Started == 0 {
+		if onlyStarted(fl) && fl.Started == 0 {
 			continue
 		}
 		rows++

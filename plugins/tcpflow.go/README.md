@@ -14,7 +14,7 @@ Pass these fields as JSON with `--cfg`:
 | `dst_ip` | `192.168.110.2` | Destination IP literal (IPv4 or IPv6) |
 | `tcp_port` | `5201` | Destination TCP port |
 | `flows` | `4` | Number of flows, or concurrent slots with `connections` |
-| `connections` | omitted | Total connection attempts; `0` requires `--duration` or `--infinite` |
+| `connections` | omitted | Total connection attempts; `0` requires `--duration`, `--count`, or `--infinite` |
 | `cps` | `0` | Target initial connection attempts/second; zero uses closed-loop replenishment |
 | `port_reuse_delay_ms` | `60000` | Quarantine after DONE/FAILED; zero uses the default, explicit values must be at least `1000` |
 | `bytes` | `"65536"` | Bytes per connection as a uint64 decimal string; `"0"` requires `--count`, `--duration`, or `--infinite`, except for a download (`response_bytes` set) |
@@ -90,10 +90,10 @@ sudo out/bin/xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin 
 ```
 
 Omitting `connections` preserves one connection per flow.
-A positive value includes failed attempts; `0` requires `--duration` or `--infinite` and keeps starting connections until duration expires or a signal arrives.
+A positive value includes failed attempts; `0` requires `--duration`, `--count`, or `--infinite` and keeps starting connections until the run ends.
 Each slot repeats its byte target and template after the previous connection finishes or fails.
-Duration and signals stop new starts and drain existing connections.
-Repetition requires a single TCP variant and rejects packet mixtures, multiple TCP variants, unlimited bytes (`"0"`), and `--count`.
+Duration and signals stop new starts and drain existing connections; `--count` skips drain and exits after a 2×RTO linger (warning if unfinished connections remain).
+Repetition rejects unlimited bytes (`"0"`), and can be combined with packet variants, multiple TCP variants, and `--count`.
 
 Repetition uses a fixed pool of `65536 - port_base` port states (55,536 at the default base).
 Each slot owns a disjoint sequence of ports and cycles through it after DONE or FAILED, waiting for quarantine expiry when needed.

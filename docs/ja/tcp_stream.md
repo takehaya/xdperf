@@ -233,8 +233,9 @@ sudo out/bin/xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin 
 ```
 
 `connections: 0` は `--duration`、`--count`、または `--infinite` が必須です。
-時間、パケット上限、またはシグナルで新規接続を止め、開始済みの接続を既存の drain 処理で閉じます。
-この途中 close は、最終ログの `reason` (`duration elapsed` / `count reached` / `signal`) で、予定数の完了 (`all flows closed`) と区別できます。
+時間またはシグナルでは新規接続を止め、開始済みの接続を既存の drain 処理で閉じます。
+`--count` の上限到達時は drain を行わず 2×RTO の linger 後に終了し、未完了の接続や予定回数が残っていれば警告を出します。
+これらの途中終了は、最終ログの `reason` (`duration elapsed` / `count reached` / `signal`) で、予定数の完了 (`all flows closed`) と区別できます。
 packet バリアントとの混合、複数 TCP バリアントとの併用、`--count` との併用も利用でき、各 TCP バリアントで個別に `connections`・`cps`・`port_reuse_delay_ms` を設定できます (`bytes: "0"` との併用は不可)。
 複数 TCP バリアントを併用する場合、送信元ポート空間 `65536 - port_base` は非反復グループのフロー数を先に確保し、残りを反復グループへ均等配分 (有限 `connections` が均等枠以下のグループはその数だけ確保) します。
 

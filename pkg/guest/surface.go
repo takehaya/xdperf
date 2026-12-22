@@ -215,7 +215,7 @@ type GeneratorCleanupResponse struct {
 // Destinations may differ between groups. Byte slices serialize as base64 JSON.
 type TCPFlowVariant struct {
 	// Connections repeats the Flows slots: nil = once, positive = total attempts,
-	// zero = until --duration or --infinite. Ports cycle after a quarantine when needed.
+	// zero = until --duration, --count, or --infinite. Ports cycle after a quarantine when needed.
 	Connections *uint32 `json:"connections,omitempty"`
 	// CPS limits initial connection attempts per second; zero is closed-loop.
 	CPS uint32 `json:"cps,omitempty"`

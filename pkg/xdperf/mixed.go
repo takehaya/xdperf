@@ -438,6 +438,9 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 		targets = append(targets, g.flowBytes...)
 		exchange = append(exchange, g.exchange...)
 	}
+	if slotCursor > 65536 {
+		return fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (65536)", slotCursor)
+	}
 	plan.cps = uint32(min(sumCPS, math.MaxUint32))
 	plan.portReuseDelay = maxReuseDelay
 	if len(plan.groups) == 1 && plan.groups[0].repeat {

@@ -298,8 +298,14 @@ func TestTCPMultiGroupConnectionsAndCPSBPF(t *testing.T) {
 		if err := x.bpfobjs.TcpFlowMap.Put(idx, f); err != nil {
 			t.Fatal(err)
 		}
-		// Consume the service_pending reservation before the next attempt.
-		tx()
+		// Consume the service_pending reservation before the next attempt;
+		// without a fresh permit, the CPS-gated group must not open flow 5.
+		if a := tx(); a != 1 {
+			t.Fatalf("service_pending iteration opened unexpected frame: action=%d", a)
+		}
+		if attempt == 0 && lookupExtensionFlow(t, x, 5).State != tcpFlowClosed {
+			t.Fatal("flow 5 opened without CPS permit")
+		}
 	}
 	// Retire slot 3.
 	tx()
@@ -318,5 +324,165 @@ func TestTCPMultiGroupConnectionsAndCPSBPF(t *testing.T) {
 	// Group 0: 1 started (0 reuses), Group 1: 6 started on 3 ports (3 reuses), Group 2: 2 started on 2 ports (0 reuses).
 	if stats.Started != 9 || stats.PortReuses != 3 || stats.TxPkts != 9 {
 		t.Fatalf("stats: %+v", stats)
+	}
+}
+
+func TestTCPMultiGroupMultiCPUMapsAndStartClock(t *testing.T) {
+	if ebpf.MustPossibleCPU() < 3 {
+		t.Skip("three worker owners require at least three possible CPUs")
+	}
+	// 3 workers, 3 TCP groups with slotFirst values {0, 1, 5} (not multiples of 3):
+	// Group 0: non-repeating, 1 flow (slot 0 -> flow 0, bytes 111)
+	// Group 1: repeating, 4 slots, connections=2 (< slots), cps=20 (slots 1..4 -> flows 1..2, bytes 201..204)
+	// Group 2: repeating, 5 slots, connections=11 (> slots), cps=30 (slots 5..9 -> flows 3..13, bytes 301..305)
+	resp := mixedResponse()
+	resp.VariablePacketTemplate.TCPPortBase = 41000
+	base := tcpTestBase(false, 0)
+	mkGroup := func(bytes []string, conns *uint32, cps uint32) guest.PacketVariant {
+		fl := make([]guest.TCPFlow, len(bytes))
+		for i, b := range bytes {
+			fl[i] = guest.TCPFlow{Bytes: b}
+		}
+		return guest.PacketVariant{
+			Kind:   "tcp_flow",
+			Weight: 1,
+			Base:   base,
+			TCPFlow: &guest.TCPFlowVariant{
+				Flows:       fl,
+				Connections: conns,
+				CPS:         cps,
+			},
+		}
+	}
+	resp.VariablePacketTemplate.Variants = []guest.PacketVariant{
+		mkGroup([]string{"111"}, nil, 0),
+		mkGroup([]string{"201", "202", "203", "204"}, ptrConnections(2), 20),
+		mkGroup([]string{"301", "302", "303", "304", "305"}, ptrConnections(11), 30),
+	}
+	cfg := mixedConfig()
+	cfg.Count = 0
+	cfg.Duration = 2 * time.Second
+	spec, err := coreelf.LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := &Xdperf{bpfSpec: spec, cfg: cfg, Device: &net.Interface{MTU: 1500}, cpus: []int{0, 1, 2}, Logger: zap.NewNop()}
+	if err := x.prepareMixed(resp); err != nil {
+		t.Fatal(err)
+	}
+	x.bpfobjs = loadMixedTestObjects(t, x.mixed.features)
+	target, err := parseTCPBase(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.mss = 1024
+	if err := x.initTCPMaps(target, base.Data); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.initMixedMaps(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := x.initTCPStartClock(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify per-flow BytesTarget, TemplateId, SrcPort, and group-local ConnectionId.
+	wantBytes := []uint64{111, 201, 202, 301, 302, 303, 304, 305, 301, 302, 303, 304, 305, 301}
+	wantTmpl := []uint32{0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2}
+	for i := uint32(0); i < uint32(len(wantBytes)); i++ {
+		f := lookupExtensionFlow(t, x, i)
+		if f.SrcPort != 41000+uint16(i) || f.TemplateId != wantTmpl[i] || f.BytesTarget != wantBytes[i] {
+			t.Fatalf("flow[%d]: got %+v, want port=%d tmpl=%d bytes=%d", i, f, 41000+i, wantTmpl[i], wantBytes[i])
+		}
+	}
+
+	// Verify TcpSlotMap: slots 3,4 (unused slots of group 1) are retired to MaxUint32.
+	wantSlots := []uint32{0, 1, 2, math.MaxUint32, math.MaxUint32, 3, 4, 5, 6, 7}
+	for s, want := range wantSlots {
+		var cur uint32
+		if err := x.bpfobjs.TcpSlotMap.Lookup(uint32(s), &cur); err != nil || cur != want {
+			t.Fatalf("slot[%d]: got %d err=%v, want %d", s, cur, err, want)
+		}
+	}
+	// Retired slots 3 (owner 0) and 4 (owner 1) must be recorded in MixedClosedMap.
+	wantClosed := []uint32{1, 1, 0}
+	for owner, want := range wantClosed {
+		var closed uint32
+		if err := x.bpfobjs.MixedClosedMap.Lookup(uint32(owner), &closed); err != nil || closed != want {
+			t.Fatalf("owner %d closed=%d err=%v, want %d", owner, closed, err, want)
+		}
+	}
+
+	// Verify TcpGroupCpuMap First, Count, and StartLimit sum == group attempts.
+	type wantGroupCPU struct {
+		first      [3]uint32
+		count      [3]uint32
+		startLimit [3]uint64
+	}
+	// Group 0: slotFirst=0, slots=1, cps=0 -> owner 0 gets relFirst=0 count=1; owner 1 relFirst=1 count=0; owner 2 relFirst=2 count=0
+	// Group 1: slotFirst=1, slots=4, attempts=2 (tail=2):
+	//   owner 0: relFirst=(0+3-1)%3=2, count=1, startLimit=0 (tail 2 <= relFirst 2)
+	//   owner 1: relFirst=(1+3-1)%3=0, count=2, startLimit=1 (tail 2 > 0 -> ceil(2/3)=1)
+	//   owner 2: relFirst=(2+3-1)%3=1, count=1, startLimit=1 (tail 2 > 1 -> ceil(1/3)=1)
+	// Group 2: slotFirst=5, slots=5, attempts=11 (full=2, tail=1):
+	//   owner 0: relFirst=(0+3-2)%3=1, count=2, startLimit=2*2+0=4
+	//   owner 1: relFirst=(1+3-2)%3=2, count=1, startLimit=2*1+0=2
+	//   owner 2: relFirst=(2+3-2)%3=0, count=2, startLimit=2*2+1=5
+	wants := []wantGroupCPU{
+		{first: [3]uint32{0, 1, 2}, count: [3]uint32{1, 0, 0}, startLimit: [3]uint64{0, 0, 0}},
+		{first: [3]uint32{2, 0, 1}, count: [3]uint32{1, 2, 1}, startLimit: [3]uint64{0, 1, 1}},
+		{first: [3]uint32{1, 2, 0}, count: [3]uint32{2, 1, 2}, startLimit: [3]uint64{4, 2, 5}},
+	}
+	for gid, w := range wants {
+		gstates := make([]coreelf.BpfTcpCpuState, ebpf.MustPossibleCPU())
+		if err := x.bpfobjs.TcpGroupCpuMap.Lookup(uint32(gid), &gstates); err != nil {
+			t.Fatal(err)
+		}
+		var sumLimit uint64
+		for k, cpu := range x.cpus {
+			got := gstates[cpu]
+			if got.First != w.first[k] || got.Stride != 3 || got.Count != w.count[k] || got.StartLimit != w.startLimit[k] {
+				t.Fatalf("group %d cpu %d: got %+v, want first=%d count=%d limit=%d", gid, k, got, w.first[k], w.count[k], w.startLimit[k])
+			}
+			sumLimit += got.StartLimit
+		}
+		if g := x.mixed.groups[gid]; g.cps != 0 && sumLimit != g.attempts {
+			t.Fatalf("group %d sum(StartLimit)=%d != attempts=%d", gid, sumLimit, g.attempts)
+		}
+	}
+}
+
+func TestTCPCountUnfinished(t *testing.T) {
+	// Group 0: non-repeating (2 flows: 0=DONE, 1=ESTABLISHED) -> 1 unfinished.
+	// Group 1: finite repeating (2 slots, attempts=5 => slot0 target=3, slot1 target=2):
+	//   slot 2 (local 0) -> cur=2 (ConnectionId=2, DONE => doneOnSlot=2 => 1 remaining)
+	//   slot 3 (local 1) -> cur=3 (ConnectionId=1, SYN_SENT => doneOnSlot=0 => 2 remaining)
+	//   total group 1 unfinished = 3.
+	// Group 2: unlimited repeating (2 slots, attempts=0):
+	//   slot 4 -> cur=4 (Started=1, ESTABLISHED => 1 unfinished)
+	//   slot 5 -> cur=5 (Started=1, DONE => 0 unfinished)
+	//   total group 2 unfinished = 1.
+	groups := []mixedGroup{
+		{repeat: false, slotFirst: 0, slots: 2, flowFirst: 0, flowCount: 2},
+		{repeat: true, attempts: 5, slotFirst: 2, slots: 2, flowFirst: 2, flowCount: 2},
+		{repeat: true, attempts: 0, slotFirst: 4, slots: 2, flowFirst: 4, flowCount: 2},
+	}
+	slotCur := []uint32{0, 1, 2, 3, 4, 5}
+	flows := map[uint32]coreelf.BpfTcpFlow{
+		0: {State: tcpFlowDone, Started: 1},
+		1: {State: tcpFlowEstablished, Started: 1},
+		2: {State: tcpFlowDone, Started: 1, ConnectionId: 2},
+		3: {State: tcpFlowSynSent, Started: 1, ConnectionId: 1},
+		4: {State: tcpFlowEstablished, Started: 1},
+		5: {State: tcpFlowDone, Started: 1},
+	}
+	got, err := tcpCountUnfinished(groups, slotCur, func(idx uint32) (coreelf.BpfTcpFlow, error) {
+		return flows[idx], nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 5 {
+		t.Fatalf("unfinished = %d, want 5", got)
 	}
 }

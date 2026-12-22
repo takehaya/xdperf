@@ -414,17 +414,10 @@ func (x *Xdperf) warnEphemeralPortOverlap() {
 	}
 }
 
-// updateTCPCfg applies control updates to the shared and per-template configs.
+// updateTCPCfg applies control updates to the per-template configs first and
+// then the shared global config, so workers observing global drain never flush
+// group permits against a stale template EndNs.
 func (x *Xdperf) updateTCPCfg(fn func(*coreelf.BpfTcpCfg)) error {
-	zero := uint32(0)
-	var cfg coreelf.BpfTcpCfg
-	if err := x.bpfobjs.TcpCfgMap.Lookup(&zero, &cfg); err != nil {
-		return err
-	}
-	fn(&cfg)
-	if err := x.bpfobjs.TcpCfgMap.Put(&zero, &cfg); err != nil {
-		return err
-	}
 	for id := uint32(0); id < uint32(len(x.mixed.groups)); id++ {
 		var v coreelf.BpfTcpTemplate
 		if err := x.bpfobjs.TcpTemplateMap.Lookup(id, &v); err != nil {
@@ -435,7 +428,13 @@ func (x *Xdperf) updateTCPCfg(fn func(*coreelf.BpfTcpCfg)) error {
 			return err
 		}
 	}
-	return nil
+	zero := uint32(0)
+	var cfg coreelf.BpfTcpCfg
+	if err := x.bpfobjs.TcpCfgMap.Lookup(&zero, &cfg); err != nil {
+		return err
+	}
+	fn(&cfg)
+	return x.bpfobjs.TcpCfgMap.Put(&zero, &cfg)
 }
 
 func (x *Xdperf) drainTCP() error {
@@ -914,10 +913,95 @@ loop:
 	if statsErr != nil {
 		return statsErr
 	}
-	if countReached && s.Done+s.Failed+s.Skipped < flows {
-		x.Logger.Warn(fmt.Sprintf("count reached before %d flows completed", flows-s.Done-s.Failed-s.Skipped))
+	if countReached {
+		unfinished, err := x.unfinishedTCPAtCount(s)
+		if err != nil {
+			x.Logger.Warn("failed to count unfinished flows at --count", zap.Error(err))
+		} else if unfinished > 0 {
+			x.Logger.Warn(fmt.Sprintf("count reached before %d flows completed", unfinished))
+		}
 	}
 	return x.finishTCPRun(s)
+}
+
+func tcpFlowTerminal(state uint8) bool {
+	return state == tcpFlowDone || state == tcpFlowFailed || state == tcpFlowSkipped
+}
+
+// tcpCountUnfinished counts connections that had not reached a terminal state
+// when --count halted a repeating run: unfinished attempts on finite groups
+// plus in-flight started connections on unlimited repeating groups.
+func tcpCountUnfinished(groups []mixedGroup, slotCur []uint32, lookupFlow func(uint32) (coreelf.BpfTcpFlow, error)) (uint64, error) {
+	var unfinished uint64
+	for _, g := range groups {
+		if !g.repeat {
+			for k := uint32(0); k < g.flowCount; k++ {
+				f, err := lookupFlow(g.flowFirst + k)
+				if err != nil {
+					return 0, err
+				}
+				if !tcpFlowTerminal(f.State) {
+					unfinished++
+				}
+			}
+			continue
+		}
+		for s := uint32(0); s < g.slots; s++ {
+			cur := slotCur[g.slotFirst+s]
+			if g.attempts > 0 {
+				if uint64(s) >= g.attempts || cur == math.MaxUint32 {
+					continue
+				}
+				slotTarget := (g.attempts - uint64(s) + uint64(g.slots) - 1) / uint64(g.slots)
+				f, err := lookupFlow(cur)
+				if err != nil {
+					return 0, err
+				}
+				doneOnSlot := f.ConnectionId / uint64(g.slots)
+				if tcpFlowTerminal(f.State) {
+					doneOnSlot++
+				}
+				if doneOnSlot < slotTarget {
+					unfinished += slotTarget - doneOnSlot
+				}
+				continue
+			}
+			if cur == math.MaxUint32 {
+				continue
+			}
+			f, err := lookupFlow(cur)
+			if err != nil {
+				return 0, err
+			}
+			if f.Started != 0 && !tcpFlowTerminal(f.State) {
+				unfinished++
+			}
+		}
+	}
+	return unfinished, nil
+}
+
+func (x *Xdperf) unfinishedTCPAtCount(s coreelf.BpfTcpStats) (uint64, error) {
+	if !x.mixed.repeat {
+		flows := uint64(x.mixed.flows)
+		if s.Done+s.Failed+s.Skipped < flows {
+			return flows - (s.Done + s.Failed + s.Skipped), nil
+		}
+		return 0, nil
+	}
+	slotCur := make([]uint32, x.mixed.flows)
+	for i := range slotCur {
+		if err := x.bpfobjs.TcpSlotMap.Lookup(uint32(i), &slotCur[i]); err != nil {
+			return 0, fmt.Errorf("tcp_slot_map[%d]: %w", i, err)
+		}
+	}
+	return tcpCountUnfinished(x.mixed.groups, slotCur, func(idx uint32) (coreelf.BpfTcpFlow, error) {
+		var f coreelf.BpfTcpFlow
+		if err := x.bpfobjs.TcpFlowMap.Lookup(idx, &f); err != nil {
+			return f, fmt.Errorf("tcp_flow_map[%d]: %w", idx, err)
+		}
+		return f, nil
+	})
 }
 
 // finishTCPRun writes the summary and then reports failed flows and early
