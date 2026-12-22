@@ -113,6 +113,8 @@ struct tcp_flow {
 struct tcp_cfg {
     __u32 flow_count;  // retained connection states, including old DONE entries
     __u32 slot_count;  // nonzero only in connection repetition mode
+    __u32 slot_first;  // first slot index owned by this group (0 for global/single-group)
+    __u32 flow_first;  // first tcp_flow_map index owned by this group (0 for global/single-group)
     __u32 window_segs; // max segments in flight per flow
     __u16 mss;         // payload bytes per segment
     __u16 port_base;   // src port = port_base + flow_idx (host order)
@@ -335,6 +337,14 @@ struct {
     __type(value, struct tcp_cpu_state);
 } tcp_cpu_state_map SEC(".maps");
 
+// Per-group CPS/start pacing state when multiple TCP variants coexist.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 16);
+    __type(key, __u32);
+    __type(value, struct tcp_cpu_state);
+} tcp_group_cpu_map SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 1);
@@ -486,11 +496,11 @@ static __always_inline int mixed_flow_closed(__u8 state)
 __noinline int tcp_slot_resolve(__u32 slot, __u64 now)
 {
     __u32 zero = 0;
-    const struct tcp_cfg *cfg = bpf_map_lookup_elem(&tcp_cfg_map, &zero);
-    if (!cfg)
+    const struct tcp_cfg *global = bpf_map_lookup_elem(&tcp_cfg_map, &zero);
+    if (!global)
         return -1;
     __u32 *current = bpf_map_lookup_elem(&tcp_slot_map, &slot);
-    if (!current || *current >= cfg->flow_count)
+    if (!current || *current >= global->flow_count)
         return -1;
     __u32 idx = *current;
     struct tcp_flow *f = bpf_map_lookup_elem(&tcp_flow_map, &idx);
@@ -498,44 +508,50 @@ __noinline int tcp_slot_resolve(__u32 slot, __u64 now)
         return -1;
     if (!mixed_flow_closed(f->state))
         return idx;
-    __u64 id = f->connection_id + cfg->slot_count;
-    if (!cfg->drain && !cfg->abort && (!cfg->end_ns || now < cfg->end_ns) && (!cfg->connections || id < cfg->connections)) {
-        __u32 next = idx + cfg->slot_count;
-        if (next >= cfg->flow_count)
-            next = slot;
-        struct tcp_flow *n = bpf_map_lookup_elem(&tcp_flow_map, &next);
-        if (!n)
-            return -1;
-        __u32 iss = bpf_get_prandom_u32();
-        bpf_spin_lock(&n->lock);
-        if (mixed_flow_closed(n->state)) {
-            if (now < n->closed_ns || now - n->closed_ns < cfg->reuse_delay_ns) {
-                bpf_spin_unlock(&n->lock);
-                return -2;
+    struct mixed_cfg *mix = bpf_map_lookup_elem(&mixed_cfg_map, &zero);
+    __u32 group = f->template_id;
+    const struct tcp_template *tmpl = bpf_map_lookup_elem(&tcp_template_map, &group);
+    const struct tcp_cfg *cfg = (mix && mix->groups > 1 && tmpl && tmpl->cfg.flow_count) ? &tmpl->cfg : global;
+    if (cfg->slot_count) {
+        __u64 id = f->connection_id + cfg->slot_count;
+        if (!global->drain && !global->abort && (!cfg->end_ns || now < cfg->end_ns) &&
+            (!cfg->connections || id < cfg->connections)) {
+            __u32 next = idx + cfg->slot_count;
+            if (next >= cfg->flow_first + cfg->flow_count || next < cfg->flow_first)
+                next = cfg->flow_first + (slot - cfg->slot_first);
+            struct tcp_flow *n = bpf_map_lookup_elem(&tcp_flow_map, &next);
+            if (!n)
+                return -1;
+            __u32 iss = bpf_get_prandom_u32();
+            bpf_spin_lock(&n->lock);
+            if (mixed_flow_closed(n->state)) {
+                if (now < n->closed_ns || now - n->closed_ns < cfg->reuse_delay_ns) {
+                    bpf_spin_unlock(&n->lock);
+                    return -2;
+                }
+                // shortcut: quarantine >= 1s outlasts microsecond frame construction outside
+                // the lock; revisit with reference protection if sub-second reuse is added.
+                n->state = TF_CLOSED;
+                n->syn_retries = n->fin_retries = n->dup_acks = 0;
+                n->rtx_pending = n->peer_fin = n->wscale = n->rtx_retries = 0;
+                n->mss = n->syn_rst = n->ts_enabled = n->started = 0;
+                n->iss = iss;
+                n->snd_una = n->snd_nxt = n->snd_max = n->rcv_nxt = n->snd_wnd = 0;
+                n->ts_recent = 0;
+                // ts_clock is monotonic across generations; bytes_target/template are immutable.
+                // Round state (rx_bytes, rounds_done, ...) is reset by the exchange
+                // decision at SYN, so this function stays the one-way code.
+                n->ts_recent_ns = n->bytes_acked = n->last_send_ns = n->last_ack_ns = 0;
+                n->tx_pkts = n->tx_data = n->tx_rtx = n->rx_replies = n->rx_pkts = 0;
+                n->closed_ns = 0;
             }
-            // shortcut: quarantine >= 1s outlasts microsecond frame construction outside
-            // the lock; revisit with reference protection if sub-second reuse is added.
-            n->state = TF_CLOSED;
-            n->syn_retries = n->fin_retries = n->dup_acks = 0;
-            n->rtx_pending = n->peer_fin = n->wscale = n->rtx_retries = 0;
-            n->mss = n->syn_rst = n->ts_enabled = n->started = 0;
-            n->iss = iss;
-            n->snd_una = n->snd_nxt = n->snd_max = n->rcv_nxt = n->snd_wnd = 0;
-            n->ts_recent = 0;
-            // ts_clock is monotonic across generations; bytes_target/template are immutable.
-            // Round state (rx_bytes, rounds_done, ...) is reset by the exchange
-            // decision at SYN, so this function stays the one-way code.
-            n->ts_recent_ns = n->bytes_acked = n->last_send_ns = n->last_ack_ns = 0;
-            n->tx_pkts = n->tx_data = n->tx_rtx = n->rx_replies = n->rx_pkts = 0;
-            n->closed_ns = 0;
+            n->connection_id = id;
+            bpf_spin_unlock(&n->lock);
+            *current = next;
+            return next;
         }
-        n->connection_id = id;
-        bpf_spin_unlock(&n->lock);
-        *current = next;
-        return next;
     }
     *current = 0xffffffff;
-    struct mixed_cfg *mix = bpf_map_lookup_elem(&mixed_cfg_map, &(__u32){0});
     if (mix && mix->workers) {
         __u32 owner = slot % mix->workers;
         __u32 *closed = bpf_map_lookup_elem(&mixed_closed_map, &owner);
@@ -572,6 +588,19 @@ static __noinline int tcp_start_permit(const struct tcp_cfg *cfg, struct tcp_cpu
     st->start_opportunities += opportunities;
     st->start_dropped_late += opportunities - !ended;
     return !ended;
+}
+
+static __noinline void tcp_flush_group_permits(__u32 groups, struct tcp_stats *st, __u64 now)
+{
+    for (__u32 g = 0; g < 16; g++) {
+        if (g >= groups)
+            break;
+        __u32 key = g;
+        const struct tcp_template *tmpl = bpf_map_lookup_elem(&tcp_template_map, &key);
+        struct tcp_cpu_state *gcs = bpf_map_lookup_elem(&tcp_group_cpu_map, &key);
+        if (tmpl && gcs)
+            (void)tcp_start_permit(&tmpl->cfg, gcs, st, now);
+    }
 }
 
 // Scan only CLOSED candidates here; running the full state machine in both scans
@@ -757,6 +786,7 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
     if (!cfg || !cs || !st)
         return XDP_ABORTED;
     struct mixed_state *mixed = bpf_map_lookup_elem(&mixed_state_map, &zero);
+    struct mixed_cfg *mcfg = bpf_map_lookup_elem(&mixed_cfg_map, &zero);
     if (!mixed)
         return XDP_ABORTED;
     if (cs->count == 0) {
@@ -764,6 +794,9 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
         return XDP_DROP;
     }
 
+    const struct tcp_cfg *global = cfg;
+    const struct tcp_cfg *p_cfg = global;
+    struct tcp_cpu_state *p_cs = cs;
     __u32 first = cs->first, count = cs->count;
     __u32 *next = &cs->cursor;
     if (mixed->selected_group != 0xffffffff) {
@@ -778,21 +811,34 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
             st->idle_iters++;
             return XDP_DROP;
         }
+        if (mcfg && mcfg->groups > 1) {
+            const struct tcp_template *gtmpl = bpf_map_lookup_elem(&tcp_template_map, &key);
+            struct tcp_cpu_state *gcs = bpf_map_lookup_elem(&tcp_group_cpu_map, &key);
+            if (!gtmpl || !gcs)
+                return XDP_ABORTED;
+            p_cfg = &gtmpl->cfg;
+            p_cs = gcs;
+        }
     }
 
-    const struct tcp_cfg *global = cfg;
     struct tcp_mixed_decision decision = {.now = bpf_ktime_get_ns()};
     int kind = TXA_NONE;
 
-    int permit = tcp_start_permit(global, cs, st, decision.now);
-    if (permit && cs->service_pending) {
+    int permit = 0;
+    if (mcfg && mcfg->groups > 1 && mixed->selected_group == 0xffffffff) {
+        if (global->drain)
+            tcp_flush_group_permits(mcfg->groups, st, decision.now);
+    } else {
+        permit = tcp_start_permit(p_cfg, p_cs, st, decision.now);
+    }
+    if (permit && p_cs->service_pending) {
         st->start_dropped_service++;
         permit = 0;
     }
     // After every new SYN, reserve an iteration for data/retries/FIN even at saturation.
-    cs->service_pending = 0;
+    p_cs->service_pending = 0;
     if (permit) {
-        int start = tcp_start_flow(cs, first, count);
+        int start = tcp_start_flow(p_cs, first, count);
         if (start >= 0) {
             decision.allow_start = 1;
             kind = tcp_tx_step_any(start, &decision, extended, exchange);
@@ -800,8 +846,8 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
                 return XDP_ABORTED;
             if (kind != TXA_NONE && kind != TXA_CLOSED) {
                 st->start_permits++;
-                cs->start_permits++;
-                cs->service_pending = 1;
+                p_cs->start_permits++;
+                p_cs->service_pending = 1;
                 goto build;
             }
         }
@@ -873,7 +919,8 @@ build:;
         if (!sel->started) {
             sel->started = 1;
             st->started++;
-            if (global->slot_count && sel->connection_id >= global->flow_count)
+            const struct tcp_cfg *scfg = (mcfg && mcfg->groups > 1 && tmpl->cfg.flow_count) ? &tmpl->cfg : global;
+            if (scfg->slot_count && sel->connection_id >= scfg->flow_count)
                 st->port_reuses++;
         }
         st->syn_sent++;

@@ -133,6 +133,8 @@ type BpfTcpCfg struct {
 	_              structs.HostLayout
 	FlowCount      uint32
 	SlotCount      uint32
+	SlotFirst      uint32
+	FlowFirst      uint32
 	WindowSegs     uint32
 	Mss            uint16
 	PortBase       uint16
@@ -493,6 +495,7 @@ type BpfMapSpecs struct {
 	TcpCfgMap       *ebpf.MapSpec `ebpf:"tcp_cfg_map"`
 	TcpCpuStateMap  *ebpf.MapSpec `ebpf:"tcp_cpu_state_map"`
 	TcpFlowMap      *ebpf.MapSpec `ebpf:"tcp_flow_map"`
+	TcpGroupCpuMap  *ebpf.MapSpec `ebpf:"tcp_group_cpu_map"`
 	TcpLoadMap      *ebpf.MapSpec `ebpf:"tcp_load_map"`
 	TcpPayloadMap   *ebpf.MapSpec `ebpf:"tcp_payload_map"`
 	TcpSlotMap      *ebpf.MapSpec `ebpf:"tcp_slot_map"`
@@ -565,6 +568,7 @@ type BpfMaps struct {
 	TcpCfgMap       *ebpf.Map `ebpf:"tcp_cfg_map"`
 	TcpCpuStateMap  *ebpf.Map `ebpf:"tcp_cpu_state_map"`
 	TcpFlowMap      *ebpf.Map `ebpf:"tcp_flow_map"`
+	TcpGroupCpuMap  *ebpf.Map `ebpf:"tcp_group_cpu_map"`
 	TcpLoadMap      *ebpf.Map `ebpf:"tcp_load_map"`
 	TcpPayloadMap   *ebpf.Map `ebpf:"tcp_payload_map"`
 	TcpSlotMap      *ebpf.Map `ebpf:"tcp_slot_map"`
@@ -600,6 +604,7 @@ func (m *BpfMaps) Close() error {
 		m.TcpCfgMap,
 		m.TcpCpuStateMap,
 		m.TcpFlowMap,
+		m.TcpGroupCpuMap,
 		m.TcpLoadMap,
 		m.TcpPayloadMap,
 		m.TcpSlotMap,

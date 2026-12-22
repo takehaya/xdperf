@@ -42,10 +42,19 @@ func decimalUint64(s string) (uint64, error) {
 
 type mixedGroup struct {
 	weight, first, count uint32
+	slotFirst, slots     uint32
+	flowFirst, flowCount uint32
 	variant              guest.PacketVariant
 	window, mss          int
 	rto                  time.Duration
 	ipIDShared           uint8
+	// per-group connection repetition
+	repeat, reuse  bool
+	attempts       uint64
+	cps            uint32
+	portReuseDelay time.Duration
+	flowBytes      []uint64
+	exchange       []tcpExchangeFlow
 	// request/response rounds (tcp_cfg)
 	closeByServer, untilFin uint8
 	respTimeoutMs           uint32
@@ -171,6 +180,10 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 	if set.TCPPortBase != 0 {
 		portBase = int(set.TCPPortBase)
 	}
+	if portBase < 1 || portBase > 65535 {
+		return fmt.Errorf("TCP flows exceed source port capacity")
+	}
+	totalCap := 65536 - portBase
 	for i, v := range set.Variants {
 		if v.Weight == 0 {
 			return fmt.Errorf("mixed variant %d requires positive weight", i)
@@ -194,32 +207,20 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 		if f.PortReuseDelayMillis != 0 && (f.PortReuseDelayMillis < 1000 || f.Connections == nil) {
 			return fmt.Errorf("port_reuse_delay_ms requires connections and must be >= 1000 (0 = 60000)")
 		}
+		var groupRepeat bool
+		var groupAttempts uint64
+		var groupReuseDelay time.Duration
 		if f.Connections != nil {
-			if len(set.Variants) != 1 || (x.cfg.Count != 0 && !x.cfg.CountFromDuration) {
-				return fmt.Errorf("connections requires a single TCP variant and cannot be used with --count")
-			}
-			plan.repeat = true
-			plan.cps = f.CPS
+			groupRepeat = true
+			groupAttempts = uint64(*f.Connections)
 			untilEnd := *f.Connections == 0
-			if untilEnd && x.cfg.Duration <= 0 && !x.cfg.Infinite {
-				return fmt.Errorf("connections=0 requires --duration or --infinite")
+			hasExplicitCount := x.cfg.Count != 0 && !x.cfg.CountFromDuration
+			if untilEnd && x.cfg.Duration <= 0 && !hasExplicitCount && !x.cfg.Infinite {
+				return fmt.Errorf("connections=0 requires --duration, --count, or --infinite")
 			}
-			capacity := 65536 - portBase
-			plan.attempts = uint64(*f.Connections)
-			plan.connections = int(min(uint64(*f.Connections), uint64(capacity)))
-			plan.reuse = untilEnd || uint64(*f.Connections) > uint64(capacity)
-			if untilEnd {
-				plan.connections = capacity
-			}
-			plan.portReuseDelay = time.Minute
+			groupReuseDelay = time.Minute
 			if f.PortReuseDelayMillis != 0 {
-				plan.portReuseDelay = time.Duration(f.PortReuseDelayMillis) * time.Millisecond
-			}
-			if plan.reuse && x.cfg.TCPFlowReport != "" {
-				return fmt.Errorf("--tcp-flow-report cannot be used when connections may reuse source ports")
-			}
-			if (plan.reuse || f.CPS > 0) && len(v.Params) != 0 {
-				return fmt.Errorf("source IP variable_params cannot be used with cps or port reuse")
+				groupReuseDelay = time.Duration(f.PortReuseDelayMillis) * time.Millisecond
 			}
 		}
 		if err := validateTCPFlowParams(v); err != nil {
@@ -286,11 +287,15 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 		if destination == "" {
 			destination = canonical
 		}
-		if portBase < 1 || portBase > 65535 || len(f.Flows) > 65536 || (!plan.repeat && len(f.Flows) > 65536-portBase-len(targets)) {
+		if len(f.Flows) > 65536 {
 			return fmt.Errorf("TCP flows exceed source port capacity")
 		}
-		group := mixedGroup{weight: v.Weight, first: uint32(len(targets)), count: uint32(len(f.Flows)), variant: v,
-			window: 32, rto: 200 * time.Millisecond}
+		group := mixedGroup{
+			weight: v.Weight, variant: v, window: 32, rto: 200 * time.Millisecond,
+			repeat: groupRepeat, attempts: groupAttempts, cps: f.CPS, portReuseDelay: groupReuseDelay,
+			flowBytes: make([]uint64, 0, len(f.Flows)),
+			exchange:  make([]tcpExchangeFlow, 0, len(f.Flows)),
+		}
 		if f.WindowSegs > 65535 {
 			return fmt.Errorf("TCP variant %d window_segs must be in 1..65535 (0 = default)", i)
 		}
@@ -322,46 +327,141 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 				group.respTimeoutMs = f.ResponseTimeoutMillis
 			}
 		}
-		plan.groups = append(plan.groups, group)
 		for k, flow := range f.Flows {
 			b, err := decimalUint64(flow.Bytes)
 			if err != nil {
 				return fmt.Errorf("TCP variant %d bytes: %w", i, err)
 			}
-			exchange = append(exchange, xchg[k])
+			group.exchange = append(group.exchange, xchg[k])
 			if xchg[k].on {
 				// bytes is the request size: 0 is a download, not unlimited.
-				targets = append(targets, b)
+				group.flowBytes = append(group.flowBytes, b)
 				continue
 			}
-			if b == 0 && plan.repeat {
+			if b == 0 && group.repeat {
 				return fmt.Errorf("connections cannot be used with unlimited bytes (0)")
 			}
 			if b == 0 && x.cfg.Duration <= 0 && x.cfg.Count == 0 && !x.cfg.Infinite {
 				return fmt.Errorf("unlimited TCP flow requires --count, --duration, or --infinite")
 			}
-			targets = append(targets, b)
+			group.flowBytes = append(group.flowBytes, b)
+		}
+		plan.groups = append(plan.groups, group)
+	}
+	// Partition the contiguous source port space [portBase, 65536) across TCP groups.
+	// Non-repeating groups reserve their exact flow count; repeating groups water-fill
+	// the remaining capacity so finite groups below the fair share keep 1:1 ports.
+	fixedPorts := 0
+	repCount := 0
+	for i := range plan.groups {
+		if plan.groups[i].repeat {
+			repCount++
+		} else {
+			fixedPorts += len(plan.groups[i].flowBytes)
 		}
 	}
-	if plan.reuse && len(targets) > plan.connections {
-		targets = targets[:plan.connections]
-		exchange = exchange[:plan.connections]
-		plan.groups[0].count = uint32(len(targets))
+	if fixedPorts > totalCap || (repCount > 0 && totalCap-fixedPorts < repCount) {
+		return fmt.Errorf("TCP flows exceed source port capacity")
+	}
+	alloc := make([]int, len(plan.groups))
+	settled := make([]bool, len(plan.groups))
+	for i := range plan.groups {
+		if !plan.groups[i].repeat {
+			alloc[i] = len(plan.groups[i].flowBytes)
+			settled[i] = true
+		}
+	}
+	if repCount > 0 {
+		remCap := totalCap - fixedPorts
+		unset := repCount
+		for unset > 0 {
+			progressed := false
+			share := remCap / unset
+			for i := range plan.groups {
+				g := &plan.groups[i]
+				if !settled[i] && g.attempts > 0 && g.attempts <= uint64(share) {
+					alloc[i] = int(g.attempts)
+					remCap -= alloc[i]
+					settled[i] = true
+					unset--
+					progressed = true
+				}
+			}
+			if !progressed {
+				break
+			}
+		}
+		if unset > 0 {
+			base, extra := remCap/unset, remCap%unset
+			for i := range plan.groups {
+				if !settled[i] {
+					alloc[i] = base
+					if extra > 0 {
+						alloc[i]++
+						extra--
+					}
+				}
+			}
+		}
+	}
+	var slotCursor, flowCursor uint32
+	var sumCPS uint64
+	var maxReuseDelay time.Duration
+	for i := range plan.groups {
+		g := &plan.groups[i]
+		g.flowFirst = flowCursor
+		g.flowCount = uint32(alloc[i])
+		flowCursor += g.flowCount
+		if g.repeat {
+			plan.repeat = true
+			g.reuse = g.attempts == 0 || g.attempts > uint64(g.flowCount)
+			plan.reuse = plan.reuse || g.reuse
+			if g.reuse && x.cfg.TCPFlowReport != "" {
+				return fmt.Errorf("--tcp-flow-report cannot be used when connections may reuse source ports")
+			}
+			if (g.reuse || g.cps > 0) && len(g.variant.Params) != 0 {
+				return fmt.Errorf("source IP variable_params cannot be used with cps or port reuse")
+			}
+			if g.reuse && len(g.flowBytes) > int(g.flowCount) {
+				g.flowBytes = g.flowBytes[:g.flowCount]
+				g.exchange = g.exchange[:g.flowCount]
+			}
+			sumCPS += uint64(g.cps)
+			if g.portReuseDelay > maxReuseDelay {
+				maxReuseDelay = g.portReuseDelay
+			}
+		}
+		g.slotFirst = slotCursor
+		g.slots = uint32(len(g.flowBytes))
+		g.first, g.count = g.slotFirst, g.slots
+		slotCursor += g.slots
+		targets = append(targets, g.flowBytes...)
+		exchange = append(exchange, g.exchange...)
+	}
+	plan.cps = uint32(min(sumCPS, math.MaxUint32))
+	plan.portReuseDelay = maxReuseDelay
+	if len(plan.groups) == 1 && plan.groups[0].repeat {
+		plan.attempts = plan.groups[0].attempts
 	}
 	plan.totalWeight = uint32(total)
-	plan.destination, plan.flows, plan.portBase = destination, len(targets), portBase
-	if !plan.repeat {
-		plan.connections = plan.flows
-	}
-	if !x.cfg.Infinite && x.cfg.Count > math.MaxInt64 && (!plan.repeat || !x.cfg.CountFromDuration) {
+	plan.destination, plan.flows, plan.portBase = destination, int(slotCursor), portBase
+	plan.connections = int(flowCursor)
+	if !x.cfg.Infinite && x.cfg.Count > math.MaxInt64 && (!plan.repeat || !x.cfg.CountFromDuration || plan.packetWeight != 0) {
 		return fmt.Errorf("mixed --count must be <= %d", int64(math.MaxInt64))
 	}
-	if plan.repeat && x.cfg.CountFromDuration {
+	if plan.repeat && x.cfg.CountFromDuration && plan.packetWeight == 0 {
 		x.cfg.Count = 0
 	}
 	x.tcpVariantBytes, x.tcpExchange, x.mixed = targets, exchange, plan
 	x.warnMixedWorkers()
 	return nil
+}
+
+// mixedCountLimited reports whether the mixed TX budget enforces x.cfg.Count.
+// Repeating TCP runs driven by --duration + --pps retain x.cfg.Count only as
+// the packet Diff pool size when packet variants are present.
+func (x *Xdperf) mixedCountLimited() bool {
+	return x.mixed != nil && x.cfg.Count > 0 && !x.cfg.Infinite && (!x.mixed.repeat || !x.cfg.CountFromDuration)
 }
 
 func (x *Xdperf) initMixedMaps() error {
@@ -376,7 +476,7 @@ func (x *Xdperf) initMixedMaps() error {
 		}
 	}
 	cfg := coreelf.BpfMixedCfg{TotalWeight: x.mixed.totalWeight, PacketWeight: x.mixed.packetWeight, Groups: uint32(len(x.mixed.groups)), Workers: uint32(len(x.cpus))}
-	if x.cfg.Count > 0 && !x.cfg.Infinite {
+	if x.mixedCountLimited() {
 		cfg.CountLimited = 1
 		if err := x.bpfobjs.MixedBudgetMap.Put(uint32(0), int64(x.cfg.Count)); err != nil {
 			return err
@@ -514,7 +614,7 @@ func (c *Config) validateRunBounds(mixed *mixedPlan) error {
 		}
 		return nil
 	}
-	if c.DurationCountError != nil && (mixed == nil || !mixed.repeat) {
+	if c.DurationCountError != nil && (mixed == nil || !mixed.repeat || mixed.packetWeight != 0) {
 		return c.DurationCountError
 	}
 	if (mixed == nil || mixed.packetWeight != 0) && c.Count == 0 && c.Duration == 0 {
@@ -527,7 +627,7 @@ func (c *Config) validateRunBounds(mixed *mixedPlan) error {
 }
 
 func (x *Xdperf) mixedCountReached(remaining int64, states []coreelf.BpfPktState) bool {
-	if x.mixed == nil || x.cfg.Count == 0 || x.cfg.Infinite || remaining > 0 {
+	if !x.mixedCountLimited() || remaining > 0 {
 		return false
 	}
 	for _, cpu := range x.cpus {

@@ -184,6 +184,19 @@ func (x *Xdperf) initTCPTemplates(fallback *tcpTarget, frame []byte, cfg coreelf
 			return nil, nil, fmt.Errorf("TCP SYN exceeds device MTU")
 		}
 		c := cfg
+		c.FlowFirst, c.FlowCount = group.flowFirst, group.flowCount
+		c.SlotFirst = group.slotFirst
+		if group.repeat {
+			c.SlotCount = group.slots
+			c.Connections = group.attempts
+			c.ReuseDelayNs = uint64(group.portReuseDelay)
+			c.TargetCps = group.cps
+		} else {
+			c.SlotCount = 0
+			c.Connections = 0
+			c.ReuseDelayNs = 0
+			c.TargetCps = 0
+		}
 		c.WindowSegs, c.RtoNs, c.IpIdShared = uint32(group.window), uint64(group.rto), group.ipIDShared
 		c.CloseByServer, c.UntilFin, c.RespTimeoutMs = group.closeByServer, group.untilFin, group.respTimeoutMs
 		c.Mss, c.DstPort, c.HdrLen, c.L3Off, c.L4Off, c.IpVersion = tc.mss, tc.dstPort, tc.hdrLen, tc.l3Off, tc.l4Off, tc.ipVersion

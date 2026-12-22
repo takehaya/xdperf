@@ -232,10 +232,11 @@ sudo out/bin/xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin 
   --cfg '{"dst_ip":"192.0.2.2","flows":4,"bytes":"1024","connections":1000}'
 ```
 
-`connections: 0` は `--duration` または `--infinite` が必須です。
-時間またはシグナルで新規接続を止め、開始済みの接続を既存の drain 処理で閉じます。
-この途中 close は、最終ログの `reason` (`duration elapsed` / `signal`) で、予定数の完了 (`all flows closed`) と区別できます。
-初版では TCP バリアント1つだけを使用でき、packet との混合、複数 TCP バリアント、`bytes: "0"`、`--count` との併用は拒否します。
+`connections: 0` は `--duration`、`--count`、または `--infinite` が必須です。
+時間、パケット上限、またはシグナルで新規接続を止め、開始済みの接続を既存の drain 処理で閉じます。
+この途中 close は、最終ログの `reason` (`duration elapsed` / `count reached` / `signal`) で、予定数の完了 (`all flows closed`) と区別できます。
+packet バリアントとの混合、複数 TCP バリアントとの併用、`--count` との併用も利用でき、各 TCP バリアントで個別に `connections`・`cps`・`port_reuse_delay_ms` を設定できます (`bytes: "0"` との併用は不可)。
+複数 TCP バリアントを併用する場合、送信元ポート空間 `65536 - port_base` は非反復グループのフロー数を先に確保し、残りを反復グループへ均等配分 (有限 `connections` が均等枠以下のグループはその数だけ確保) します。
 
 `connections` 指定時は、終了したポートを隔離後に再利用できます。
 `port_reuse_delay_ms` は省略または0で60000ms、明示指定は1000ms以上です。

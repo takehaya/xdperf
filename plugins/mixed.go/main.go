@@ -35,9 +35,12 @@ func plugin_process(_, _, _, _ uint32) int32 {
 		PayloadPattern   []byte                  `json:"payload_pattern"`
 		FlowParams       []guest.VariableParams  `json:"flow_variable_params"`
 		TCPBase          guest.BasePacket        `json:"tcp_base"`
-		SynOptions       []byte                  `json:"syn_options"`
-		DataOptions      []byte                  `json:"data_options"`
-		TCPEncapsulation *guest.TCPEncapsulation `json:"tcp_encapsulation"`
+		SynOptions           []byte                  `json:"syn_options"`
+		DataOptions          []byte                  `json:"data_options"`
+		TCPEncapsulation     *guest.TCPEncapsulation `json:"tcp_encapsulation"`
+		Connections          *uint32                 `json:"connections"`
+		CPS                  uint32                  `json:"cps"`
+		PortReuseDelayMillis uint32                  `json:"port_reuse_delay_ms"`
 	}]()
 	mac, err := net.ParseMAC(req.DstMAC)
 	if err != nil || len(mac) != 6 || len(req.DeviceMacAddr) != 6 {
@@ -58,7 +61,7 @@ func plugin_process(_, _, _, _ uint32) int32 {
 		TemplateType: guest.GeneratorTemplateTypeVariable,
 		VariablePacketTemplate: guest.PacketVariantSet{Pattern: guest.VariantSelectionModeMixed, Variants: []guest.PacketVariant{
 			{Kind: "packet", Weight: req.PacketWeight, Base: guest.BasePacket{Data: packet, Length: uint16(len(packet))}, Checksums: guest.IPv4UDPChecksumSpecs(uint16(off) - guest.IPv4HeaderLen)},
-			{Kind: "tcp_flow", Weight: req.TCPWeight, Base: req.TCPBase, Params: req.FlowParams, TCPFlow: &guest.TCPFlowVariant{WindowSegs: req.WindowSegs, MSS: req.MSS, Timestamps: req.Timestamps, PayloadPattern: req.PayloadPattern, Destination: destination, SynOptions: req.SynOptions, DataOptions: req.DataOptions, Encapsulation: req.TCPEncapsulation, Flows: flows}},
+			{Kind: "tcp_flow", Weight: req.TCPWeight, Base: req.TCPBase, Params: req.FlowParams, TCPFlow: &guest.TCPFlowVariant{WindowSegs: req.WindowSegs, MSS: req.MSS, Timestamps: req.Timestamps, PayloadPattern: req.PayloadPattern, Destination: destination, SynOptions: req.SynOptions, DataOptions: req.DataOptions, Encapsulation: req.TCPEncapsulation, Connections: req.Connections, CPS: req.CPS, PortReuseDelayMillis: req.PortReuseDelayMillis, Flows: flows}},
 		}},
 	})
 	return 1
