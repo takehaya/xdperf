@@ -135,6 +135,10 @@ type BpfTcpCfg struct {
 	SlotCount      uint32
 	SlotFirst      uint32
 	FlowFirst      uint32
+	GridIps        uint32
+	GridPorts      uint32
+	PortFirst      uint16
+	GridPad        uint16
 	WindowSegs     uint32
 	Mss            uint16
 	PortBase       uint16
@@ -156,6 +160,7 @@ type BpfTcpCfg struct {
 	PseudoSum      uint32
 	SrcIp          [4]uint32
 	DstIp          [4]uint32
+	_              [4]byte
 	BytesPerFlow   uint64
 	RtoNs          uint64
 	Connections    uint64
@@ -253,6 +258,17 @@ type BpfTcpPayload struct {
 	Bytes  [512]uint8
 	Period uint16
 	Pad    uint16
+}
+
+type BpfTcpPortGroups struct {
+	_     structs.HostLayout
+	Group [65536]uint8
+}
+
+type BpfTcpRxIpKey struct {
+	_       structs.HostLayout
+	DstAddr [4]uint32
+	Group   uint32
 }
 
 type BpfTcpSrcIp struct {
@@ -498,6 +514,8 @@ type BpfMapSpecs struct {
 	TcpGroupCpuMap  *ebpf.MapSpec `ebpf:"tcp_group_cpu_map"`
 	TcpLoadMap      *ebpf.MapSpec `ebpf:"tcp_load_map"`
 	TcpPayloadMap   *ebpf.MapSpec `ebpf:"tcp_payload_map"`
+	TcpPortGroupMap *ebpf.MapSpec `ebpf:"tcp_port_group_map"`
+	TcpRxIpMap      *ebpf.MapSpec `ebpf:"tcp_rx_ip_map"`
 	TcpSlotMap      *ebpf.MapSpec `ebpf:"tcp_slot_map"`
 	TcpSrcIpMap     *ebpf.MapSpec `ebpf:"tcp_src_ip_map"`
 	TcpSrvCfgMap    *ebpf.MapSpec `ebpf:"tcp_srv_cfg_map"`
@@ -518,6 +536,7 @@ type BpfVariableSpecs struct {
 	MaxDiffsPerPacket  *ebpf.VariableSpec `ebpf:"max_diffs_per_packet"`
 	MaxPacketSize      *ebpf.VariableSpec `ebpf:"max_packet_size"`
 	MinPacketSize      *ebpf.VariableSpec `ebpf:"min_packet_size"`
+	MixedHas2dRx       *ebpf.VariableSpec `ebpf:"mixed_has_2d_rx"`
 	MixedHasExchange   *ebpf.VariableSpec `ebpf:"mixed_has_exchange"`
 	MixedHasLco        *ebpf.VariableSpec `ebpf:"mixed_has_lco"`
 	MixedHasPayload    *ebpf.VariableSpec `ebpf:"mixed_has_payload"`
@@ -571,6 +590,8 @@ type BpfMaps struct {
 	TcpGroupCpuMap  *ebpf.Map `ebpf:"tcp_group_cpu_map"`
 	TcpLoadMap      *ebpf.Map `ebpf:"tcp_load_map"`
 	TcpPayloadMap   *ebpf.Map `ebpf:"tcp_payload_map"`
+	TcpPortGroupMap *ebpf.Map `ebpf:"tcp_port_group_map"`
+	TcpRxIpMap      *ebpf.Map `ebpf:"tcp_rx_ip_map"`
 	TcpSlotMap      *ebpf.Map `ebpf:"tcp_slot_map"`
 	TcpSrcIpMap     *ebpf.Map `ebpf:"tcp_src_ip_map"`
 	TcpSrvCfgMap    *ebpf.Map `ebpf:"tcp_srv_cfg_map"`
@@ -607,6 +628,8 @@ func (m *BpfMaps) Close() error {
 		m.TcpGroupCpuMap,
 		m.TcpLoadMap,
 		m.TcpPayloadMap,
+		m.TcpPortGroupMap,
+		m.TcpRxIpMap,
 		m.TcpSlotMap,
 		m.TcpSrcIpMap,
 		m.TcpSrvCfgMap,
@@ -628,6 +651,7 @@ type BpfVariables struct {
 	MaxDiffsPerPacket  *ebpf.Variable `ebpf:"max_diffs_per_packet"`
 	MaxPacketSize      *ebpf.Variable `ebpf:"max_packet_size"`
 	MinPacketSize      *ebpf.Variable `ebpf:"min_packet_size"`
+	MixedHas2dRx       *ebpf.Variable `ebpf:"mixed_has_2d_rx"`
 	MixedHasExchange   *ebpf.Variable `ebpf:"mixed_has_exchange"`
 	MixedHasLco        *ebpf.Variable `ebpf:"mixed_has_lco"`
 	MixedHasPayload    *ebpf.Variable `ebpf:"mixed_has_payload"`

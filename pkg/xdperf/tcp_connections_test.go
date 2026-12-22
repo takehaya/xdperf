@@ -487,3 +487,159 @@ func TestTCPCountUnfinished(t *testing.T) {
 		t.Fatalf("unfinished = %d, want 5", got)
 	}
 }
+
+func TestTCP2DGridReuseAndRXBPF(t *testing.T) {
+	cpu := pinMixedTestCPU(t)
+	// 3 ports (65533..65535) x 4 source IPs (192.0.2.10..13) = 12 2D tuples.
+	// 2 slots running 20 attempts exercises full 2D IP-major wrap and 8 port reuses.
+	resp := mixedResponse()
+	resp.VariablePacketTemplate.TCPPortBase = 65533
+	base := tcpTestBase(false, 0)
+	v := guest.PacketVariant{
+		Kind:   "tcp_flow",
+		Weight: 1,
+		Base:   base,
+		Params: []guest.VariableParams{{
+			ByteStart:   29,
+			ByteSize:    1,
+			ByteRange:   guest.TemplateRange{Start: 10, End: 13},
+			PatternType: guest.ValuePatternTypeSequential,
+		}},
+		TCPFlow: &guest.TCPFlowVariant{
+			Flows:                []guest.TCPFlow{{Bytes: "1024"}, {Bytes: "2048"}},
+			Connections:          ptrConnections(20),
+			PortReuseDelayMillis: 1000,
+		},
+	}
+	resp.VariablePacketTemplate.Variants = []guest.PacketVariant{v}
+	cfg := mixedConfig()
+	cfg.Count = 0
+	cfg.Sender = true
+
+	// Verify calculateTCPMapSizes covers the 2D grid.
+	flowSz, slotSz, srcSz, rxSz := calculateTCPMapSizes(cfg, resp)
+	spec, err := coreelf.LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := &Xdperf{bpfSpec: spec, cfg: cfg, Device: &net.Interface{MTU: 1500}, cpus: []int{cpu}, Logger: zap.NewNop()}
+	if err := x.prepareMixed(resp); err != nil {
+		t.Fatal(err)
+	}
+	if !x.mixed.features.Grid2DRX || x.mixed.connections != 12 || x.mixed.groups[0].gridIPs != 4 || x.mixed.groups[0].gridPorts != 3 {
+		t.Fatalf("unexpected 2D plan: %+v group=%+v", x.mixed, x.mixed.groups[0])
+	}
+	if flowSz < uint32(x.mixed.connections) || slotSz < uint32(x.mixed.flows) || srcSz < 5 || rxSz < 4 {
+		t.Fatalf("map sizes too small: flow=%d slot=%d src=%d rx=%d", flowSz, slotSz, srcSz, rxSz)
+	}
+	x.bpfobjs = loadMixedTestObjects(t, x.mixed.features)
+	target, err := parseTCPBase(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.mss = 1024
+	if err := x.initTCPMaps(target, base.Data); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.initMixedMaps(); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.updateTCPCfg(func(c *coreelf.BpfTcpCfg) { c.ReuseDelayNs = 1 }); err != nil {
+		t.Fatal(err)
+	}
+
+	tx := func() (uint32, []byte) {
+		t.Helper()
+		a, out, err := x.bpfobjs.XdpTxTcpMixed.Test(bytes.Repeat([]byte{0xa5}, 2049))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, out
+	}
+
+	// Drive both slots through all 20 attempts; track distinct (srcIP_last_byte, srcPort) pairs.
+	seenTuples := make(map[[2]uint16]int)
+	for slot := uint32(0); slot < 2; slot++ {
+		selectMixedTestFlow(t, x.bpfobjs, slot)
+		for id := uint64(slot); id < 20; id += 2 {
+			a, out := tx()
+			if a != 3 {
+				t.Fatalf("slot %d attempt %d: action=%d", slot, id, a)
+			}
+			var idx uint32
+			if err := x.bpfobjs.TcpSlotMap.Lookup(slot, &idx); err != nil {
+				t.Fatal(err)
+			}
+			pos := uint32(id % 12)
+			wantIPOrd := pos % 4
+			wantPOff := pos / 4
+			wantIdx := wantIPOrd*3 + wantPOff
+			wantPort := uint16(65533 + wantPOff)
+			wantOctet := byte(10 + wantIPOrd)
+			if idx != wantIdx {
+				t.Fatalf("slot %d attempt %d: idx=%d want=%d", slot, id, idx, wantIdx)
+			}
+			if out[29] != wantOctet {
+				t.Fatalf("slot %d attempt %d: wire src IP last octet=%d want=%d", slot, id, out[29], wantOctet)
+			}
+			seenTuples[[2]uint16{uint16(out[29]), wantPort}]++
+
+			// Exercise 2D RX on this exact (dstIP=srcIP, dport=srcPort) SYN-ACK!
+			f := lookupExtensionFlow(t, x, idx)
+			if f.State != tcpFlowSynSent || f.SrcPort != wantPort || f.ConnectionId != id {
+				t.Fatalf("slot %d attempt %d flow[%d]: %+v", slot, id, idx, f)
+			}
+			replyV := v
+			replyV.Base.Data = append([]byte(nil), base.Data...)
+			replyV.Base.Data[29] = wantOctet
+			synAck := extensionReply(replyV, wantPort, 5000, f.Iss+1, 0x12, nil)
+			if rxAct, _, err := x.bpfobjs.XdpRxTcpMixed.Test(synAck); err != nil || rxAct != 3 {
+				t.Fatalf("2D RX SYN-ACK for ip=.%d port=%d: action=%d err=%v", wantOctet, wantPort, rxAct, err)
+			}
+			f = lookupExtensionFlow(t, x, idx)
+			if f.State != tcpFlowEstablished {
+				t.Fatalf("2D RX did not establish flow[%d]: state=%d", idx, f.State)
+			}
+			// Mark terminal for next generation.
+			f.State, f.ClosedNs = tcpFlowDone, 1
+			if err := x.bpfobjs.TcpFlowMap.Put(idx, f); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Final call retires the slot.
+		if a, _ := tx(); a != 1 {
+			t.Fatalf("slot %d retire action=%d", slot, a)
+		}
+		var cur uint32
+		if err := x.bpfobjs.TcpSlotMap.Lookup(slot, &cur); err != nil || cur != math.MaxUint32 {
+			t.Fatalf("slot %d cur=%d err=%v, want MaxUint32", slot, cur, err)
+		}
+	}
+	if len(seenTuples) != 12 {
+		t.Fatalf("visited %d distinct (srcIP, srcPort) tuples, want 12", len(seenTuples))
+	}
+	stats, err := x.readTCPStats(make([]coreelf.BpfTcpStats, ebpf.MustPossibleCPU()))
+	if err != nil || stats.Started != 20 || stats.Established != 20 || stats.PortReuses != 8 {
+		t.Fatalf("2D stats: %+v err=%v", stats, err)
+	}
+
+	// Verify unmatched 2D RX diagnostics: outside port -> PORT_OUTSIDE, unknown dst IP on active port -> TUPLE_MISMATCH.
+	outside := extensionReply(v, 65532, 1, 1, 0x10, nil)
+	if rxAct, _, err := x.bpfobjs.XdpRxTcpMixed.Test(outside); err != nil || rxAct != 2 {
+		t.Fatalf("outside port action=%d err=%v", rxAct, err)
+	}
+	badIP := v
+	badIP.Base.Data = append([]byte(nil), base.Data...)
+	badIP.Base.Data[29] = 99 // not in 10..13
+	mismatch := extensionReply(badIP, 65533, 1, 1, 0x10, nil)
+	if rxAct, _, err := x.bpfobjs.XdpRxTcpMixed.Test(mismatch); err != nil || rxAct != 2 {
+		t.Fatalf("unknown IP action=%d err=%v", rxAct, err)
+	}
+	rxStats, err := x.readMixedRXStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rxStats[1] != 1 || rxStats[2] != 1 {
+		t.Fatalf("2D unmatched stats: port_outside=%d tuple_mismatch=%d, want 1/1 (all=%v)", rxStats[1], rxStats[2], rxStats)
+	}
+}

@@ -81,7 +81,7 @@ func resetMixedTestMaps(t *testing.T, objs *coreelf.BpfObjects) {
 					t.Fatalf("reset %s[%d]: %v", m, key, err)
 				}
 			}
-		case ebpf.LRUHash:
+		case ebpf.LRUHash, ebpf.Hash:
 			for {
 				next, err := m.NextKeyBytes(nil)
 				if errors.Is(err, ebpf.ErrKeyNotExist) || (err == nil && next == nil) {

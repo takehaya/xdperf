@@ -264,8 +264,8 @@ FAILED も隔離し、DONE への有効な再送 FIN には ACK を返して隔�
 `cps` に目標接続開始数/秒を指定できます。
 省略または0は従来の閉ループで、完了を待って接続を補充します。
 正数は `connections` が必須で、`--pps` と併用できません。
-CPS 指定時またはポート再利用が起こりうる設定では、送信元 IP の `variable_params` も拒否します。
-再利用が起こりうる設定 (`connections: 0` または総試行数がポート容量を超える場合) では、履歴が失われるため `--tcp-flow-report` を設定エラーで拒否します。
+送信元 IP の `variable_params` (`tcpflow.go` では `src_ip` / `src_ip_count` / `dst_mac`) を併用すると、K 個の送信元 IP とグループ割当ポート P の 2 次元空間 (`K×P`、最大 2,097,152 フロー) に展開し、60 秒隔離のまま 1 IP のポート上限を超える高 CPS を持続できます。
+再利用が起こりうる設定 (`connections: 0` または総試行数が展開済みポート空間を超える場合) では、履歴が失われるため `--tcp-flow-report` を設定エラーで拒否します。
 
 ```bash
 sudo out/bin/xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin \

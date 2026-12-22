@@ -4,10 +4,90 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"net"
 
 	"github.com/takehaya/xdperf/pkg/coreelf"
 	"github.com/takehaya/xdperf/pkg/guest"
 )
+
+const (
+	maxTCPFlows         = 2097152
+	maxGridIPsPerGroup  = 256
+)
+
+func gcdUint64(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+// tcpFlowParamCardinality returns how many sequential source IP steps the
+// variant's variable_params can generate before repeating, clamped to maxGridIPsPerGroup.
+func tcpFlowParamCardinality(params []guest.VariableParams, fallback int) int {
+	if len(params) == 0 {
+		return 0
+	}
+	lcm := uint64(1)
+	for _, p := range params {
+		if p.PatternType != guest.ValuePatternTypeSequential {
+			return min(max(fallback, 64), maxGridIPsPerGroup)
+		}
+		if p.ByteRange.End < p.ByteRange.Start {
+			return 0
+		}
+		span := p.ByteRange.End - p.ByteRange.Start + 1
+		if span == 0 || span >= maxGridIPsPerGroup {
+			return maxGridIPsPerGroup
+		}
+		g := gcdUint64(lcm, span)
+		if lcm/g >= uint64(maxGridIPsPerGroup)/span+1 {
+			return maxGridIPsPerGroup
+		}
+		lcm = (lcm / g) * span
+		if lcm >= maxGridIPsPerGroup {
+			return maxGridIPsPerGroup
+		}
+	}
+	return int(lcm)
+}
+
+// collectTCPGroupSourceIPs steps a TCP variant's variable_params and returns the
+// deduplicated inner source IPs in first-seen order (up to maxCount).
+func collectTCPGroupSourceIPs(v guest.PacketVariant, maxCount int) ([]net.IP, error) {
+	if len(v.Params) == 0 {
+		return nil, nil
+	}
+	steps := tcpFlowParamCardinality(v.Params, len(v.TCPFlow.Flows))
+	if steps < len(v.TCPFlow.Flows) {
+		steps = len(v.TCPFlow.Flows)
+	}
+	if steps > maxCount {
+		steps = maxCount
+	}
+	state := newVariantState(v.Params)
+	seen := make(map[[4]uint32]bool, steps)
+	ips := make([]net.IP, 0, steps)
+	for n := 0; n < steps; n++ {
+		gv, err := nextTCPFlowVariant(v, state)
+		if err != nil {
+			return nil, err
+		}
+		ft, err := parseTCPVariant(gv)
+		if err != nil {
+			return nil, err
+		}
+		w := ipTo4Words(ft.srcIP)
+		if !seen[w] {
+			seen[w] = true
+			ips = append(ips, ft.srcIP)
+			if len(ips) >= maxCount {
+				break
+			}
+		}
+	}
+	return ips, nil
+}
 
 // Flow parameters deliberately allow only bytes of the inner source address.
 // This keeps structural fields, engine fields and outer checksum inputs fixed.

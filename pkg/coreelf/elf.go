@@ -50,6 +50,10 @@ func ReadCollection(constants map[string]any, diffMapSize uint32, debug ...bool)
 // clamped to MaxDiffEntries. Known resizable maps:
 //   - diff_map          per-CPU diff pool of the replay client
 //   - tcp_srv_flow_map  flow table of --tcp-server (LRU hash; 1 in other modes)
+//   - tcp_flow_map      client TCP flow table (1 in non-TCP modes; up to 2,097,152)
+//   - tcp_slot_map      client TCP repetition slot table (1 in non-repeat modes)
+//   - tcp_src_ip_map    deduplicated per-flow source IP overrides
+//   - tcp_rx_ip_map     2D (dst_ip, group) -> flow_base lookup table
 func ReadCollectionWithSizes(constants map[string]any, sizes map[string]uint32, debug ...bool) (*BpfObjects, *ebpf.CollectionSpec, error) {
 	return readCollection(constants, sizes, true, debug...)
 }
@@ -270,6 +274,8 @@ type MixedProgramFeatures struct {
 	Timestamps, Payload     bool
 	// Exchange enables request/response rounds (response_bytes, rounds).
 	Exchange bool
+	// Grid2DRX enables 2D (dst_ip, dst_port) RX lookup for multi-source-IP port reuse.
+	Grid2DRX bool
 }
 
 // LoadMixedProgramsWithFeatures specializes builders before verification. The
@@ -302,6 +308,7 @@ func LoadMixedProgramsWithFeatures(objs *BpfObjects, spec *ebpf.CollectionSpec, 
 		"mixed_has_timestamps": flag(features.Timestamps),
 		"mixed_has_payload":    flag(features.Payload),
 		"mixed_has_exchange":   flag(features.Exchange),
+		"mixed_has_2d_rx":      flag(features.Grid2DRX),
 		"mixed_max_lengths":    features.Lengths,
 		"mixed_max_outer_ips":  features.OuterIPs,
 		"mixed_max_udps":       features.UDPs,

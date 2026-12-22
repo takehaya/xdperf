@@ -44,6 +44,10 @@ type mixedGroup struct {
 	weight, first, count uint32
 	slotFirst, slots     uint32
 	flowFirst, flowCount uint32
+	portFirst            uint16
+	portCount            uint32
+	gridIPs, gridPorts   uint32
+	gridSrcIPs           []net.IP
 	variant              guest.PacketVariant
 	window, mss          int
 	rto                  time.Duration
@@ -405,12 +409,51 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 		}
 	}
 	var slotCursor, flowCursor uint32
+	portCursor := 0
 	var sumCPS uint64
 	var maxReuseDelay time.Duration
 	for i := range plan.groups {
 		g := &plan.groups[i]
+		g.portFirst = uint16(portBase + portCursor)
+		g.portCount = uint32(alloc[i])
+		g.gridIPs = 1
+		g.gridPorts = uint32(alloc[i])
 		g.flowFirst = flowCursor
 		g.flowCount = uint32(alloc[i])
+
+		if g.repeat && len(g.variant.Params) != 0 && (g.attempts == 0 || g.attempts > uint64(alloc[i])) {
+			distinctIPs, err := collectTCPGroupSourceIPs(g.variant, maxGridIPsPerGroup)
+			if err != nil {
+				return fmt.Errorf("TCP variant %d: %w", i, err)
+			}
+			if len(distinctIPs) > 1 {
+				kIPs := uint32(len(distinctIPs))
+				reserveTail := uint32(len(plan.groups) - 1 - i)
+				if flowCursor+reserveTail >= maxTCPFlows {
+					return fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
+				}
+				remFlows := uint32(maxTCPFlows) - flowCursor - reserveTail
+				pPorts := min(uint32(alloc[i]), remFlows/kIPs)
+				if g.attempts > 0 {
+					needPorts := uint32((g.attempts + uint64(kIPs) - 1) / uint64(kIPs))
+					if needPorts < pPorts {
+						pPorts = needPorts
+					}
+				}
+				if pPorts >= 1 {
+					g.gridIPs = kIPs
+					g.gridPorts = pPorts
+					g.portCount = pPorts
+					g.flowCount = kIPs * pPorts
+					g.gridSrcIPs = distinctIPs
+					plan.features.Grid2DRX = true
+				}
+			}
+		}
+		if uint64(flowCursor)+uint64(g.flowCount) > maxTCPFlows {
+			return fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
+		}
+		portCursor += int(g.portCount)
 		flowCursor += g.flowCount
 		if g.repeat {
 			plan.repeat = true
@@ -418,9 +461,6 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 			plan.reuse = plan.reuse || g.reuse
 			if g.reuse && x.cfg.TCPFlowReport != "" {
 				return fmt.Errorf("--tcp-flow-report cannot be used when connections may reuse source ports")
-			}
-			if (g.reuse || g.cps > 0) && len(g.variant.Params) != 0 {
-				return fmt.Errorf("source IP variable_params cannot be used with cps or port reuse")
 			}
 			if g.reuse && len(g.flowBytes) > int(g.flowCount) {
 				g.flowBytes = g.flowBytes[:g.flowCount]
@@ -438,8 +478,8 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 		targets = append(targets, g.flowBytes...)
 		exchange = append(exchange, g.exchange...)
 	}
-	if slotCursor > 65536 {
-		return fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (65536)", slotCursor)
+	if slotCursor > maxTCPFlows {
+		return fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (%d)", slotCursor, maxTCPFlows)
 	}
 	plan.cps = uint32(min(sumCPS, math.MaxUint32))
 	plan.portReuseDelay = maxReuseDelay

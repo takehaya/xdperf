@@ -34,8 +34,8 @@ func TestTCPCPSValidation(t *testing.T) {
 		{name: "reused CSV", connections: ptrConnections(0), report: true, wantError: true},
 		{name: "finite CSV", connections: ptrConnections(5), report: true},
 		{name: "finite reused CSV", connections: ptrConnections(60000), report: true, wantError: true},
-		{name: "reused variable IP", connections: ptrConnections(0), params: true, wantError: true},
-		{name: "cps variable IP", cps: 1, connections: ptrConnections(5), params: true, wantError: true},
+		{name: "reused variable IP", connections: ptrConnections(0), params: true, wantError: false},
+		{name: "cps variable IP", cps: 1, connections: ptrConnections(5), params: true, wantError: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := mixedResponse()
@@ -43,6 +43,7 @@ func TestTCPCPSValidation(t *testing.T) {
 			v := &r.VariablePacketTemplate.Variants[0]
 			v.TCPFlow.Connections, v.TCPFlow.CPS, v.TCPFlow.PortReuseDelayMillis = tc.connections, tc.cps, tc.delay
 			if tc.params {
+				v.Base = tcpTestBase(false, 0)
 				v.Params = []guest.VariableParams{{ByteStart: 29, ByteSize: 1, ByteRange: guest.TemplateRange{Start: 10, End: 13}, PatternType: guest.ValuePatternTypeSequential}}
 			}
 			cfg := mixedConfig()

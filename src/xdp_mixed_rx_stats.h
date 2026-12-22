@@ -128,7 +128,13 @@ static __noinline void mixed_rx_unmatched(struct xdp_md *ctx)
             bpf_xdp_load_bytes(ctx, inner.l4, th, 20) == 0 && (th[12] >> 4) >= 5 && inner.l4 + (th[12] >> 4) * 4 <= inner.ip_end) {
             struct tcp_cfg *cfg = bpf_map_lookup_elem(&tcp_cfg_map, &zero);
             __u16 dport = ((__u16)th[2] << 8) | th[3];
-            if (cfg) {
+            if (mixed_has_2d_rx) {
+                struct tcp_port_groups *pg = bpf_map_lookup_elem(&tcp_port_group_map, &zero);
+                __u32 p = dport;
+                asm volatile("" : "+r"(p));
+                p &= 0xffff;
+                reason = (!pg || !pg->group[p]) ? MIXED_RX_PORT_OUTSIDE : MIXED_RX_TUPLE_MISMATCH;
+            } else if (cfg) {
                 __u32 idx = (__u32)dport - cfg->port_base;
                 reason = dport < cfg->port_base || idx >= cfg->flow_count || idx >= MAX_TCP_FLOWS ? MIXED_RX_PORT_OUTSIDE
                                                                                                   : MIXED_RX_TUPLE_MISMATCH;

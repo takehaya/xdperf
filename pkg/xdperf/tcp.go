@@ -238,6 +238,8 @@ func ipTo4Words(ip net.IP) [4]uint32 {
 func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 	cfg := coreelf.BpfTcpCfg{
 		FlowCount:      uint32(x.mixed.connections),
+		GridIps:        x.mixed.groups[0].gridIPs,
+		GridPorts:      x.mixed.groups[0].gridPorts,
 		WindowSegs:     uint32(x.mixed.groups[0].window),
 		Mss:            t.mss,
 		PortBase:       uint16(x.mixed.portBase),
@@ -269,7 +271,7 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 		return fmt.Errorf("tcp_cfg_map: %w", err)
 	}
 
-	flowSrcIPID, srcIPs, err := x.initTCPTemplates(t, template, cfg)
+	flowSrcIPID, groupGridSrcIPID, srcIPs, err := x.initTCPTemplates(t, template, cfg)
 	if err != nil {
 		return err
 	}
@@ -301,13 +303,34 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 				id = binary.BigEndian.Uint16(g.variant.Base.Data[int(target.l3Off)+4:])
 			}
 		}
+		if g.gridIPs > 1 {
+			for pos := uint32(0); pos < g.flowCount; pos++ {
+				ipOrd := pos % g.gridIPs
+				pOff := pos / g.gridIPs
+				idx := g.flowFirst + ipOrd*g.gridPorts + pOff
+				slotInGroup := pos % g.slots
+				vals[idx] = coreelf.BpfTcpFlow{
+					State:        tcpFlowClosed,
+					ConnectionId: uint64(pos),
+					SrcPort:      g.portFirst + uint16(pOff),
+					Iss:          rand.Uint32(),
+					BytesTarget:  g.flowBytes[slotInGroup],
+					RespTarget:   g.exchange[slotInGroup].resp,
+					RoundsTarget: g.exchange[slotInGroup].rounds,
+					TemplateId:   uint32(j),
+					SrcIpId:      groupGridSrcIPID[j][ipOrd],
+					IpId:         id,
+				}
+			}
+			continue
+		}
 		for k := uint32(0); k < g.flowCount; k++ {
 			idx := g.flowFirst + k
 			slotInGroup := k % g.slots
 			vals[idx] = coreelf.BpfTcpFlow{
 				State:        tcpFlowClosed,
 				ConnectionId: uint64(k),
-				SrcPort:      uint16(x.mixed.portBase + int(idx)),
+				SrcPort:      g.portFirst + uint16(k),
 				Iss:          rand.Uint32(),
 				BytesTarget:  g.flowBytes[slotInGroup],
 				RespTarget:   g.exchange[slotInGroup].resp,
@@ -328,13 +351,47 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 		}
 	}
 
+	if x.mixed.features.Grid2DRX {
+		var pg coreelf.BpfTcpPortGroups
+		var rxEntries uint32
+		for j, g := range x.mixed.groups {
+			for p := uint32(0); p < g.portCount; p++ {
+				pg.Group[uint32(g.portFirst)+p] = uint8(j + 1)
+			}
+			if g.gridIPs > 1 {
+				for ipOrd, ip := range g.gridSrcIPs {
+					rxEntries++
+					if rxEntries > x.bpfobjs.TcpRxIpMap.MaxEntries() {
+						return fmt.Errorf("TCP 2D RX IPs (%d) exceed tcp_rx_ip_map capacity (%d)", rxEntries, x.bpfobjs.TcpRxIpMap.MaxEntries())
+					}
+					key := coreelf.BpfTcpRxIpKey{
+						DstAddr: ipTo4Words(ip),
+						Group:   uint32(j),
+					}
+					base := g.flowFirst + uint32(ipOrd)*g.gridPorts
+					if err := x.bpfobjs.TcpRxIpMap.Put(&key, &base); err != nil {
+						return fmt.Errorf("tcp_rx_ip_map[%d/%d]: %w", j, ipOrd, err)
+					}
+				}
+			}
+		}
+		if err := x.bpfobjs.TcpPortGroupMap.Put(&zero, &pg); err != nil {
+			return fmt.Errorf("tcp_port_group_map: %w", err)
+		}
+	}
+
 	if x.mixed.repeat {
+		if uint32(x.mixed.flows) > x.bpfobjs.TcpSlotMap.MaxEntries() {
+			return fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (%d)", x.mixed.flows, x.bpfobjs.TcpSlotMap.MaxEntries())
+		}
 		for _, g := range x.mixed.groups {
 			for s := uint32(0); s < g.slots; s++ {
 				slot := g.slotFirst + s
 				current := g.flowFirst + s
 				if s >= g.flowCount {
 					current = math.MaxUint32
+				} else if g.gridIPs > 1 {
+					current = g.flowFirst + (s%g.gridIPs)*g.gridPorts + (s / g.gridIPs)
 				}
 				if err := x.bpfobjs.TcpSlotMap.Put(slot, current); err != nil {
 					return err
@@ -406,7 +463,14 @@ func (x *Xdperf) warnEphemeralPortOverlap() {
 	if _, err := fmt.Sscan(string(b), &lo, &hi); err != nil {
 		return
 	}
-	first, last := x.mixed.portBase, x.mixed.portBase+x.mixed.connections-1
+	first, last := x.mixed.portBase, x.mixed.portBase
+	for _, g := range x.mixed.groups {
+		if g.portCount > 0 {
+			if end := int(g.portFirst) + int(g.portCount) - 1; end > last {
+				last = end
+			}
+		}
+	}
 	if first <= hi && last >= lo {
 		x.Logger.Warn("TCP source ports overlap the kernel's ephemeral port range; host connections to the same destination may be captured by xdp_rx_mixed. Change tcp_port_base or reserve the ports with net.ipv4.ip_local_reserved_ports",
 			zap.Int("first_port", first), zap.Int("last_port", last),

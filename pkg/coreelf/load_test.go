@@ -195,8 +195,11 @@ func TestBpfMixedSpecializations(t *testing.T) {
 		"timestamps-payload": {Timestamps: true, Payload: true},
 		"nested-extensions":  {Lengths: 4, OuterIPs: 2, UDPs: 2, LCO: true, Timestamps: true, Payload: true},
 		"exchange":           {Exchange: true},
+		"grid-2d-rx":         {Grid2DRX: true},
 		"exchange-nested-extensions": {Lengths: 4, OuterIPs: 2, UDPs: 2, LCO: true, Timestamps: true, Payload: true,
 			Exchange: true},
+		"exchange-nested-extensions-2d": {Lengths: 4, OuterIPs: 2, UDPs: 2, LCO: true, Timestamps: true, Payload: true,
+			Exchange: true, Grid2DRX: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			objs, spec, err := ReadBaseCollectionWithSizes(defaultConsts(), map[string]uint32{"diff_map": 1})
