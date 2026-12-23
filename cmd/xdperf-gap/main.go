@@ -2,9 +2,19 @@
 // compares the arrival times with the intended schedule. It uses the NIC's
 // receive timestamps where the driver offers them to XDP.
 //
+// It records only untagged IPv4/UDP packets without IP options whose
+// destination port is -port, and drops them; all other traffic passes.
+//
 // It prints "ready <clock>" once it is receiving. It stops when -count packets
-// have arrived, on a line or end of input on stdin, or on SIGINT/SIGTERM, and
-// then prints one CSV row (-header prints the column names).
+// have arrived, on a line or end of input on stdin, or on SIGINT, SIGTERM,
+// SIGHUP or SIGQUIT, and then prints one CSV row (-header prints the column names) after
+// the ready line. Started with & in a script or under nohup, stdin is
+// /dev/null, so it stops right after starting: give it a stdin that stays open,
+// such as bash's `exec 3> >(xdperf-gap ...)`, and close that descriptor to stop
+// it.
+//
+// -drop-only drops the matching packets without recording or counting them, so
+// it stops only on stdin or a signal and cannot be combined with -count.
 package main
 
 import (
@@ -161,10 +171,7 @@ func (r *receiver) stamps(n uint64) ([]uint64, error) {
 }
 
 // wait blocks until the run ends; count 0 disables stopping by packet count.
-func (r *receiver) wait(count uint64) error {
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
-	defer signal.Stop(sig)
+func (r *receiver) wait(count uint64, sig <-chan os.Signal) error {
 	input := make(chan struct{})
 	go func() {
 		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
@@ -202,13 +209,19 @@ func writeRaw(path string, stamps []uint64) error {
 }
 
 func run() error {
+	// The deferred r.close restores the NIC, so no signal may end the process:
+	// stop signals only end the wait, and a closed stdout gives a write error.
+	signal.Ignore(syscall.SIGPIPE)
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
+
 	dev := flag.String("dev", "", "receiving interface")
-	port := flag.Uint("port", 5678, "UDP destination port to record; other traffic passes")
+	port := flag.Uint("port", 5678, "UDP destination port to record; only untagged IPv4/UDP without IP options is recorded, other traffic passes")
 	clock := flag.String("clock", "auto", "timestamp source: hw, sw or auto")
-	count := flag.Uint64("count", 0, "packets the sender sends; needed for the err_* columns")
+	count := flag.Uint64("count", 0, "packets the sender sends: stop once they have arrived; needed for the err_* columns")
 	schedule := flag.String("schedule", "", "intended schedule as guest.ScheduleConfig JSON")
 	raw := flag.String("raw", "", "also write the sorted arrival times to this file (little-endian uint64, ns)")
-	dropOnly := flag.Bool("drop-only", false, "drop matching packets without recording")
+	dropOnly := flag.Bool("drop-only", false, "drop matching packets without recording or counting them; cannot be combined with -count")
 	showHeader := flag.Bool("header", false, "print the CSV column names and exit")
 	showVersion := flag.Bool("v", false, "print the version and exit")
 	flag.Parse()
@@ -225,6 +238,9 @@ func run() error {
 	}
 	if *clock != "hw" && *clock != "sw" && *clock != "auto" {
 		return fmt.Errorf("-clock must be hw, sw or auto, got %q", *clock)
+	}
+	if *dropOnly && *count > 0 {
+		return fmt.Errorf("-drop-only does not count packets, so it cannot be combined with -count")
 	}
 	if *count > coreelf.MaxGapRecords {
 		return fmt.Errorf("-count %d is above the limit of %d records", *count, coreelf.MaxGapRecords)
@@ -246,8 +262,10 @@ func run() error {
 		return err
 	}
 	defer r.close()
-	fmt.Println("ready", r.clock)
-	if err := r.wait(*count); err != nil {
+	if _, err := fmt.Println("ready", r.clock); err != nil {
+		return fmt.Errorf("write to stdout: %w", err)
+	}
+	if err := r.wait(*count, sig); err != nil {
 		return err
 	}
 	if err := r.link.Close(); err != nil {
@@ -260,11 +278,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if missing > 0 && arrived == 0 {
+		fmt.Fprintf(os.Stderr, "xdperf-gap: none of the %d packets had a NIC timestamp; the driver may not give XDP receive timestamps, rerun with -clock sw\n", missing)
+	}
 	stamps, err := r.stamps(arrived)
 	if err != nil {
 		return err
 	}
-	fmt.Println(row(r.clock, stamps, arrived, missing, *count, sched)) // sorts stamps
+	if _, err := fmt.Println(row(r.clock, stamps, arrived, missing, *count, sched)); err != nil { // sorts stamps
+		return fmt.Errorf("write to stdout: %w", err)
+	}
 	if *raw != "" {
 		return writeRaw(*raw, stamps)
 	}
