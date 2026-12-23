@@ -303,6 +303,9 @@ type pacingSummary struct {
 	Packets    uint64  `json:"packets"`
 	LateMeanNS float64 `json:"late_mean_ns"`
 	LateMaxNS  uint64  `json:"late_max_ns"`
+	// LateOverflow is set when a worker's lateness sum reached its limit;
+	// late_mean_ns is then a lower bound.
+	LateOverflow bool `json:"late_overflow,omitempty"`
 }
 
 func (x *Xdperf) readPacingSummary() (*pacingSummary, error) {
@@ -314,8 +317,9 @@ func (x *Xdperf) readPacingSummary() (*pacingSummary, error) {
 	var sum float64
 	for _, st := range states {
 		s.Packets += st.Sent
-		sum += float64(st.LateSumPs) / psPerNS
-		s.LateMaxNS = max(s.LateMaxNS, st.LateMaxPs/psPerNS)
+		sum += float64(st.LateSumNs)
+		s.LateMaxNS = max(s.LateMaxNS, st.LateMaxNs)
+		s.LateOverflow = s.LateOverflow || st.LateSumNs == math.MaxUint64
 	}
 	if s.Packets > 0 {
 		s.LateMeanNS = sum / float64(s.Packets)

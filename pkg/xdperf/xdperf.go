@@ -656,7 +656,8 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 			return err
 		}
 		x.Logger.Info("TX schedule accuracy at release",
-			zap.Uint64("packets", s.Packets), zap.Float64("late_mean_ns", s.LateMeanNS), zap.Uint64("late_max_ns", s.LateMaxNS))
+			zap.Uint64("packets", s.Packets), zap.Float64("late_mean_ns", s.LateMeanNS), zap.Uint64("late_max_ns", s.LateMaxNS),
+			zap.Bool("late_overflow", s.LateOverflow))
 		if x.summary != nil {
 			x.summary.Pacing = s
 		}

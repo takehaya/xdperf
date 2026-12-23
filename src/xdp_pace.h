@@ -27,8 +27,8 @@ struct pace_state {
     __u64 next_ps;     // Next departure
     __u64 remaining;   // Packets left (used when limited)
     __u64 sent;        // Packets released by the gate
-    __u64 late_sum_ps; // Sum of (release time - scheduled time)
-    __u64 late_max_ps;
+    __u64 late_sum_ns; // Sum of (release time - scheduled time), stays at the maximum once reached
+    __u64 late_max_ns;
     __u32 idx;   // Current entry of pace_gap_map
     __u32 count; // Valid entries of pace_gap_map
 };
@@ -86,10 +86,13 @@ int xdp_tx_paced(struct xdp_md *ctx)
     if (!gap)
         return XDP_ABORTED;
 
-    __u64 late = now_ps - st->next_ps;
-    st->late_sum_ps += late;
-    if (late > st->late_max_ps)
-        st->late_max_ps = late;
+    // Nanoseconds: a worker that cannot keep up gets later with every packet,
+    // and a sum in picoseconds would wrap within seconds.
+    __u64 late = (now_ps - st->next_ps) / 1000;
+    __u64 sum = st->late_sum_ns + late;
+    st->late_sum_ns = sum < late ? ~0ULL : sum;
+    if (late > st->late_max_ns)
+        st->late_max_ns = late;
 
     // Advance from the scheduled time, not from now, so lateness does not
     // accumulate and the average rate holds.

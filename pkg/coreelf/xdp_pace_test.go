@@ -102,7 +102,7 @@ func TestBpfTxPacedGate(t *testing.T) {
 	startPaced(t, objs, BpfPaceCfg{StartNs: ktime(t), Limited: 1}, BpfPaceState{Remaining: 9, Count: 2})
 	run(tx, drop)
 	if st := state(); st.NextPs != 10*minute*ps || st.Remaining != 8 || st.Sent != 1 || st.Idx != 1 ||
-		st.LateMaxPs == 0 || st.LateSumPs != st.LateMaxPs {
+		st.LateMaxNs == 0 || st.LateSumNs != st.LateMaxNs {
 		t.Fatalf("state = %+v", st)
 	}
 

@@ -101,8 +101,8 @@ type BpfPaceState struct {
 	NextPs    uint64
 	Remaining uint64
 	Sent      uint64
-	LateSumPs uint64
-	LateMaxPs uint64
+	LateSumNs uint64
+	LateMaxNs uint64
 	Idx       uint32
 	Count     uint32
 }
