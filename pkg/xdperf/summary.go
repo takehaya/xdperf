@@ -28,6 +28,7 @@ type runSummary struct {
 	TCP            *tcpSummary       `json:"tcp,omitempty"`
 	TCPServer      *tcpServerSummary `json:"tcp_server,omitempty"`
 	Mixed          *mixedSummary     `json:"mixed,omitempty"`
+	Pacing         *pacingSummary    `json:"pacing,omitempty"`
 	NIC            *nicSummary       `json:"nic,omitempty"`
 }
 

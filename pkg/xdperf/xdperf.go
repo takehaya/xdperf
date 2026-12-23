@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,6 +45,12 @@ type Xdperf struct {
 	otlpMeter       metric.Meter
 	summary         *runSummary
 	cpus            []int // resolved CPU list for workers
+
+	pacing      *txPacing // nil sends at maximum speed
+	pacingStart uint64    // CLOCK_MONOTONIC ns of schedule zero
+	pacingEpoch time.Time // reference for the times at which workers renew their calls
+	paceKeeper  *paceKeeper
+	paceLive    atomic.Int32 // paced workers inside a BPF_PROG_RUN call
 
 	initialPacketLen uint16 // zero keeps the default live-frame length
 }
@@ -306,6 +313,9 @@ func (x *Xdperf) StartClient(ctx context.Context) error {
 		return err
 	}
 	if x.mixed != nil {
+		if resp.Schedule != nil {
+			return fmt.Errorf("a schedule cannot be combined with TCP flow variants")
+		}
 		if err := coreelf.LoadMixedProgramsWithFeatures(x.bpfobjs, x.bpfSpec, x.mixed.features); err != nil {
 			return err
 		}
@@ -323,6 +333,10 @@ func (x *Xdperf) StartClient(ctx context.Context) error {
 	// Initialize packet generation
 	if err := x.initPacketGeneration(resp); err != nil {
 		x.Logger.Error("failed to init packet generation", zap.Error(err))
+		return err
+	}
+
+	if err := x.preparePacing(resp); err != nil {
 		return err
 	}
 
@@ -544,28 +558,46 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 
 	go x.ShowStats(ctx, ttype)
 	prog := x.bpfobjs.XdpTx
+	if x.pacing != nil {
+		prog = x.bpfobjs.XdpTxPaced
+	}
 
 	mode := "max speed"
 	if x.cfg.Infinite {
 		mode = "infinite"
-	} else if x.cfg.PPS > 0 {
-		mode = "rate limited"
 	}
-	x.Logger.Info("TX packet processing started ("+mode+")",
+	if x.pacing != nil {
+		mode = "scheduled"
+	}
+	fields := []zap.Field{
 		zap.Int("parallelism", x.cfg.Parallelism),
 		zap.Uint64("packet_pool_size", x.cfg.Count),
 		zap.Uint64("target_pps", x.cfg.PPS),
-		zap.Uint32("repeat_per_batch_slot0", logPlan.repeat),
-		zap.Uint32("batch_size", logPlan.batchSize),
-		zap.Uint64("total_batches_slot0", logPlan.totalBatches()),
-		zap.Duration("batch_interval_slot0", logPlan.interval),
 		zap.Bool("infinite_mode", x.cfg.Infinite),
-	)
+	}
+	if x.pacing == nil {
+		fields = append(fields,
+			zap.Uint32("repeat_per_batch_slot0", logPlan.repeat),
+			zap.Uint32("batch_size", logPlan.batchSize),
+			zap.Uint64("total_batches_slot0", logPlan.totalBatches()),
+		)
+	}
+	x.Logger.Info("TX packet processing started ("+mode+")", fields...)
 
 	// Fail Fast: cancel all goroutines on first error
 	var once sync.Once
 	var firstErr error
 
+	waitKeeper := func() {}
+	if x.pacing != nil {
+		if err := x.startPacing(); err != nil {
+			return err
+		}
+		waitKeeper, err = x.startPaceKeeper(ctx, prog, in, xdpmd)
+		if err != nil {
+			return err
+		}
+	}
 	for slot, cpu := range x.cpus {
 		plan := calculatePacketBatchPlan(x.cfg, slot)
 		p, err := prog.Clone()
@@ -613,6 +645,7 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	}
 	cancel()
 	wg.Wait()
+	waitKeeper()
 
 	if x.summary != nil && rxLink != nil {
 		if err := rxLink.Close(); err != nil {
@@ -627,6 +660,18 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	if firstErr != nil {
 		return fmt.Errorf("worker failed: %w", firstErr)
 	}
+	if x.pacing != nil {
+		s, err := x.readPacingSummary()
+		if err != nil {
+			return err
+		}
+		x.Logger.Info("TX schedule accuracy at release",
+			zap.Uint64("packets", s.Packets), zap.Float64("late_mean_ns", s.LateMeanNS), zap.Uint64("late_max_ns", s.LateMaxNS),
+			zap.Bool("late_overflow", s.LateOverflow))
+		if x.summary != nil {
+			x.summary.Pacing = s
+		}
+	}
 	return x.writeSummary()
 }
 
@@ -637,13 +682,10 @@ func (x *Xdperf) run(ctx context.Context, cpu int, xdpProg *ebpf.Program, runOpt
 	if err := unix.SchedSetaffinity(unix.Gettid(), &cpuset); err != nil {
 		return fmt.Errorf("failed to set CPU affinity: %v", err)
 	}
-	var ticks <-chan time.Time
-	if plan.interval > 0 {
-		ticker := time.NewTicker(plan.interval)
-		defer ticker.Stop()
-		ticks = ticker.C
+	if x.pacing != nil {
+		return x.runPaced(ctx, cpu, xdpProg, runOpts.Data, runOpts.Context.(coreelf.XdpMd))
 	}
-	return runPacketBatches(ctx, xdpProg.Run, runOpts, plan, ticks)
+	return runPacketBatches(ctx, xdpProg.Run, runOpts, plan)
 }
 
 func (x *Xdperf) Close() {

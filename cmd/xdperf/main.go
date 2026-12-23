@@ -134,7 +134,7 @@ func newApp(version string) *cli.App {
 		cli.BoolFlag{
 			Name:   "infinite",
 			EnvVar: "XDPERF_INFINITE",
-			Usage:  "enable infinite mode for maximum throughput. Requires --send args",
+			Usage:  "enable infinite mode: send until interrupted, at maximum speed unless the plugin sets a schedule. Requires --send args",
 		},
 		cli.IntFlag{
 			Name:   "batch-size",

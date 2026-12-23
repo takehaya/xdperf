@@ -16,6 +16,14 @@ import (
 // diff_map beyond it would silently waste entries the kernel never reads.
 const MaxDiffEntries uint32 = 131072
 
+// MaxPaceGaps bounds one worker's gap table. Must match MAX_PACE_GAPS in
+// src/xdp_pace.h.
+const MaxPaceGaps uint32 = 131072
+
+// MaxGapRecords bounds the arrivals kept by xdperf-gap. Must match
+// MAX_GAP_RECORDS in src/xdp_gap.c.
+const MaxGapRecords = 1 << 22
+
 // XdpMd is the XDP metadata structure for BPF_PROG_RUN.
 // This structure must match the kernel's xdp_md structure.
 type XdpMd struct {
@@ -29,6 +37,7 @@ type XdpMd struct {
 }
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc $BPF_CLANG -cflags $BPF_CFLAGS Bpf ../../src/xdp_prog.c -- -mcpu=v3 -I ./src -I /usr/include/x86_64-linux-gnu
+//go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc $BPF_CLANG -cflags $BPF_CFLAGS -output-stem bpf_gap Gap ../../src/xdp_gap.c -- -mcpu=v3 -I ./src -I /usr/include/x86_64-linux-gnu
 
 // ReadCollection loads the BPF objects with diff_map sized to diffMapSize.
 // See ReadCollectionWithSizes for the general form.
@@ -157,6 +166,10 @@ func readCollection(constants map[string]any, sizes map[string]uint32, mixed boo
 
 	if mixed {
 		if err := populateMixedPrograms(objs); err != nil {
+			objs.Close()
+			return nil, nil, err
+		}
+		if err := populatePacedProgram(objs); err != nil {
 			objs.Close()
 			return nil, nil, err
 		}
@@ -348,6 +361,48 @@ func LoadMixedProgramsWithFeatures(objs *BpfObjects, spec *ebpf.CollectionSpec, 
 	objs.XdpRxMixed, objs.XdpRxTcpMixed = mixed.XdpRxMixed, mixed.XdpRxTcpMixed
 	objs.XdpTxMixed, objs.XdpTxTcpMixed = mixed.XdpTxMixed, mixed.XdpTxTcpMixed
 	return populateMixedPrograms(objs)
+}
+
+// LoadPacedProgram adds the timed TX gate in front of xdp_tx, with room for
+// gapEntries gaps per CPU. Unpaced runs never load it.
+func LoadPacedProgram(objs *BpfObjects, spec *ebpf.CollectionSpec, gapEntries uint32) error {
+	if gapEntries == 0 || gapEntries > MaxPaceGaps {
+		return fmt.Errorf("gap table has %d entries, want 1..%d", gapEntries, MaxPaceGaps)
+	}
+	if objs.XdpTxPaced != nil {
+		return fmt.Errorf("paced program is already loaded")
+	}
+	spec = spec.Copy()
+	spec.Maps["pace_gap_map"].MaxEntries = gapEntries
+	gaps, err := ebpf.NewMap(spec.Maps["pace_gap_map"])
+	if err != nil {
+		return fmt.Errorf("create gap table: %w", err)
+	}
+	if objs.PaceGapMap != nil {
+		objs.PaceGapMap.Close()
+	}
+	objs.PaceGapMap = gaps
+
+	var paced struct {
+		XdpTxPaced *ebpf.Program `ebpf:"xdp_tx_paced"`
+	}
+	if err := spec.LoadAndAssign(&paced, &ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{
+		"pace_cfg_map":   objs.PaceCfgMap,
+		"pace_state_map": objs.PaceStateMap,
+		"pace_gap_map":   objs.PaceGapMap,
+		"pace_progs":     objs.PaceProgs,
+	}}); err != nil {
+		return fmt.Errorf("load paced program: %w", err)
+	}
+	objs.XdpTxPaced = paced.XdpTxPaced
+	return populatePacedProgram(objs)
+}
+
+func populatePacedProgram(objs *BpfObjects) error {
+	if err := objs.PaceProgs.Put(uint32(0), uint32(objs.XdpTx.FD())); err != nil {
+		return fmt.Errorf("fail to populate pace_progs[0] (xdp_tx): %w", err)
+	}
+	return nil
 }
 
 func populateMixedPrograms(objs *BpfObjects) error {

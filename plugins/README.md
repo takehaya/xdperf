@@ -62,6 +62,38 @@ Go VXLAN layout definitions and codecs are generated from the
 Use `make packetdefs-gen` to regenerate and `make packetdefs-check` to detect
 drift with LLVM 22. Normal plugin builds use the committed generated files.
 
+## Departure times
+
+By default packets leave at `--pps` or at maximum speed. A plugin that returns
+only packets can also set when they leave, through the top-level `schedule`:
+
+```json
+{"template_type": "variable", "variable_packet_template": {}, "schedule": {"gaps_ns": [1000, 1000, 500000]}}
+```
+
+`gaps_ns[i]` is the time from packet `i` to packet `i+1`, across all workers. The
+list repeats and holds 1 to 131072 entries of at most one hour each. A new
+pattern is a new list; the XDP program does not change. The Go SDK builds common
+ones: `guest.ConstantSchedule`, `guest.BurstSchedule` and `guest.PoissonSchedule`.
+
+- **Falling behind:** `late_policy: "catch_up"` (default) keeps the original times, so overdue packets leave back to back and the average rate holds. `"shift"` moves the rest of the schedule later instead of bursting. Each worker shifts only its own share: after a stall that delays all workers, they restart at about the same time and can release their packets together. `shift` therefore keeps the intended spacing only with one worker (`--parallelism 1`).
+- **Pairing gaps with packets:** the list and the packet pool cycle independently. For a trace replay, use one worker and make both the same length.
+- **Limits:** a schedule cannot be combined with `--pps`, `--duration` or TCP flow variants.
+
+`guest.ScheduleConfig` is a ready-made setting for these patterns. `simpleudp.go` accepts it as `schedule`:
+
+```shell
+# 32 packets 1 us apart, then 500 us idle
+sudo xdperf run --device eth0 --plugin simpleudp.go --count 1m \
+    --cfg '{"schedule": {"pattern": "burst", "burst_size": 32, "gap_ns": 1000, "idle_ns": 500000}}'
+
+# Poisson arrivals, 100 kpps on average
+sudo xdperf run --device eth0 --plugin simpleudp.go --count 1m \
+    --cfg '{"schedule": {"pattern": "poisson", "pps": 100000, "seed": 1}}'
+```
+
+`pattern` is `constant` (`gap_ns`), `burst`, `poisson` (`pps`, `seed`, `length`) or `gaps` (`gaps_ns`).
+
 ## Host Imports
 Several utility functions are exported from the host and can be used as an SDK.
 Functions defined in `pkg/guest/api.go` can be called from plugins.
