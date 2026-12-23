@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -47,6 +48,9 @@ type Xdperf struct {
 
 	pacing      *txPacing // nil sends at maximum speed
 	pacingStart uint64    // CLOCK_MONOTONIC ns of schedule zero
+	pacingEpoch time.Time // reference for the times at which workers renew their calls
+	paceKeeper  *paceKeeper
+	paceLive    atomic.Int32 // paced workers inside a BPF_PROG_RUN call
 
 	initialPacketLen uint16 // zero keeps the default live-frame length
 }
@@ -584,8 +588,13 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	var once sync.Once
 	var firstErr error
 
+	waitKeeper := func() {}
 	if x.pacing != nil {
 		if err := x.startPacing(); err != nil {
+			return err
+		}
+		waitKeeper, err = x.startPaceKeeper(ctx, prog, in, xdpmd)
+		if err != nil {
 			return err
 		}
 	}
@@ -636,6 +645,7 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	}
 	cancel()
 	wg.Wait()
+	waitKeeper()
 
 	if x.summary != nil && rxLink != nil {
 		if err := rxLink.Close(); err != nil {

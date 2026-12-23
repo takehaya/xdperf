@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"runtime"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -22,9 +25,9 @@ const (
 	// maxScheduleGap keeps every worker's gap sum within uint64 picoseconds.
 	maxScheduleGap = time.Hour
 
-	// Entering and leaving BPF_PROG_RUN each wait for an RCU grace period
-	// (bpf_prog_change_xdp), which takes milliseconds. Workers therefore stay in
-	// one call, and schedule zero leaves time to enter it.
+	// The first BPF_PROG_RUN of the gate adds it to the kernel's XDP dispatcher
+	// (bpf_prog_change_xdp), which waits for an RCU grace period: milliseconds.
+	// Schedule zero leaves time for all workers to enter their calls.
 	startDelay = 100 * time.Millisecond
 
 	// Only waits longer than paceSleepAbove leave the call and sleep, returning
@@ -34,6 +37,29 @@ const (
 
 	// How often a running call is checked for completion or a long wait.
 	pacePollInterval = 10 * time.Millisecond
+
+	// A call holds the kernel's RCU read lock while it runs. The test-run loop
+	// drops it only when it sees need_resched(), and a preemptible kernel (lazy
+	// or full preemption) preempts the task before the loop looks. Every RCU
+	// grace period on the host would then wait for the run to end, so a call
+	// ends after paceCallMax and the worker enters a new one.
+	paceCallMax = time.Second
+	// A call is ended right after a departure when at least paceRenewGap is
+	// left until the next one, so that the gap covers the time outside the
+	// call (about 0.25 ms). Seeing the departure takes up to about 0.1 ms, so
+	// the gap has to be about 0.4 ms. A Go timer can fire a millisecond late, so the watcher
+	// sleeps only until paceWatchBefore ahead of the departure and then polls
+	// the gate for it, pausing pacePollPause between two polls: polling back
+	// to back would take the CPU from a worker where no CPU is idle.
+	paceRenewGap    = 300 * time.Microsecond
+	paceWatchBefore = 2 * time.Millisecond
+	pacePollPause   = 20 * time.Microsecond
+	// A worker that is alone waits up to paceCoverWait for the keeper's thread
+	// to wake up, gives it paceCoverLead to enter its call, and then leaves its
+	// own. The keeper stays for paceCoverHold.
+	paceCoverWait = 50 * time.Millisecond
+	paceCoverLead = 2 * time.Millisecond
+	paceCoverHold = 40 * time.Millisecond
 )
 
 // txPacing is the gap table of every worker, in picoseconds.
@@ -135,6 +161,13 @@ func (x *Xdperf) initPacingMaps() error {
 	if err != nil {
 		return fmt.Errorf("failed to get possible CPU: %w", err)
 	}
+	seen := make(map[int]bool, len(x.cpus))
+	for _, cpu := range x.cpus {
+		if seen[cpu] {
+			return fmt.Errorf("CPU %d is listed twice; a scheduled run needs one worker per CPU", cpu)
+		}
+		seen[cpu] = true
+	}
 	entries := len(x.pacing.gapsPS[0]) // equal for all workers
 	if err := coreelf.LoadPacedProgram(x.bpfobjs, x.bpfSpec, uint32(entries)); err != nil {
 		return err
@@ -149,6 +182,10 @@ func (x *Xdperf) initPacingMaps() error {
 		}
 	}
 	states := make([]coreelf.BpfPaceState, numCPUs)
+	for cpu := range states {
+		// CPUs without a worker never release a packet (see paceKeeper).
+		states[cpu].NextPs = math.MaxUint64
+	}
 	for slot, cpu := range x.cpus {
 		states[cpu] = coreelf.BpfPaceState{
 			NextPs:    x.pacing.firstPS[slot],
@@ -177,6 +214,7 @@ func (x *Xdperf) startPacing() error {
 		cfg.Shift = 1
 	}
 	x.pacingStart = cfg.StartNs
+	x.pacingEpoch = time.Now()
 	if err := x.bpfobjs.PaceCfgMap.Put(uint32(0), cfg); err != nil {
 		return fmt.Errorf("start TX schedule: %w", err)
 	}
@@ -198,7 +236,17 @@ func (x *Xdperf) runPaced(ctx context.Context, cpu int, prog *ebpf.Program, data
 	states := make([]coreelf.BpfPaceState, ebpf.MustPossibleCPU())
 	pid, tid := unix.Getpid(), unix.Gettid()
 	w := pacedWorker{
-		limited: !x.cfg.Infinite,
+		limited:    !x.cfg.Infinite,
+		renewEvery: paceCallMax,
+		epoch:      x.pacingEpoch,
+		live:       &x.paceLive,
+		pause: func() {
+			ts := unix.NsecToTimespec(int64(pacePollPause))
+			_ = unix.Nanosleep(&ts, nil)
+		},
+		// Workers leave at different times, so that another one normally keeps
+		// the program in the dispatcher (see paceKeeper).
+		phase: paceCallMax * time.Duration(slices.Index(x.cpus, cpu)) / time.Duration(len(x.cpus)),
 		run: func() error {
 			// Flush every iteration: a larger batch would hold a released packet
 			// until the batch ends.
@@ -219,6 +267,9 @@ func (x *Xdperf) runPaced(ctx context.Context, cpu int, prog *ebpf.Program, data
 			return time.Duration(int64(next - now)), states[cpu].Remaining, nil
 		},
 	}
+	if x.paceKeeper != nil {
+		w.cover = x.paceKeeper.cover
+	}
 	return w.loop(ctx)
 }
 
@@ -230,6 +281,76 @@ type pacedWorker struct {
 	// progress returns the time until the next departure (negative when
 	// overdue) and the packets left. It is never called concurrently.
 	progress func() (time.Duration, uint64, error)
+
+	// A call ends at epoch + phase + n*renewEvery; zero renewEvery never ends
+	// it. live, when set, counts the workers inside a call. cover, when set,
+	// is called before a worker that is alone ends its call and keeps another
+	// call of the program running meanwhile.
+	renewEvery time.Duration
+	epoch      time.Time
+	phase      time.Duration
+	live       *atomic.Int32
+	cover      func()
+	// pause runs between two polls for a departure.
+	pause func()
+}
+
+// renewAt returns when a call entered at `entered` has to end; the zero time
+// means never. A call younger than half a period waits for the next one.
+func (w *pacedWorker) renewAt(entered time.Time) time.Time {
+	if w.renewEvery <= 0 {
+		return time.Time{}
+	}
+	first := w.epoch.Add(w.phase)
+	n := entered.Add(w.renewEvery/2).Sub(first)/w.renewEvery + 1
+	return first.Add(max(n, 1) * w.renewEvery)
+}
+
+// renew gets ready to end the call and returns when it should end.
+func (w *pacedWorker) renew(ctx context.Context, returned <-chan struct{}) error {
+	// Another worker's call keeps the program in the dispatcher. A worker whose
+	// peers are asleep or done is alone, like the worker of a one-worker run.
+	if w.cover != nil && (w.live == nil || w.live.Load() <= 1) {
+		w.cover()
+	}
+	wait, _, err := w.progress()
+	if err != nil {
+		return err
+	}
+	// A distant departure leaves enough time as it is.
+	if wait > pacePollInterval {
+		return nil
+	}
+	if wait > paceWatchBefore {
+		select {
+		case <-time.After(wait - paceWatchBefore):
+		case <-returned:
+			return nil
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	// Leave right after a departure, when the wait has jumped to the next gap
+	// and that gap covers the time outside the call. In a burst this waits for
+	// the pause after it. A dense schedule has no such gap: after one poll
+	// interval the call ends anyway, and the packets due meanwhile leave late.
+	giveUp := time.Now().Add(pacePollInterval)
+	for prev := wait; time.Now().Before(giveUp); {
+		select {
+		case <-returned:
+			return nil
+		case <-ctx.Done():
+			return nil
+		default:
+		}
+		wait, _, err := w.progress()
+		if err != nil || (wait > prev && wait >= paceRenewGap) {
+			return err
+		}
+		prev = wait
+		w.pause()
+	}
+	return nil
 }
 
 func (w *pacedWorker) loop(ctx context.Context) error {
@@ -262,18 +383,29 @@ func (w *pacedWorker) runWatched(ctx context.Context) error {
 	go func() {
 		err := w.watch(ctx, returned)
 		// A signal sent before the thread enters the call is lost, so repeat.
+		// Waiting on returned, not sleeping, lets the worker enter its next
+		// call at once.
 		for {
 			select {
 			case <-returned:
 				watched <- err
 				return
 			default:
-				w.interrupt()
-				time.Sleep(time.Millisecond)
+			}
+			w.interrupt()
+			select {
+			case <-returned:
+			case <-time.After(time.Millisecond):
 			}
 		}
 	}()
+	if w.live != nil {
+		w.live.Add(1)
+	}
 	err := w.run()
+	if w.live != nil {
+		w.live.Add(-1)
+	}
 	close(returned)
 	return errors.Join(err, <-watched)
 }
@@ -282,6 +414,7 @@ func (w *pacedWorker) runWatched(ctx context.Context) error {
 func (w *pacedWorker) watch(ctx context.Context, returned <-chan struct{}) error {
 	tick := time.NewTicker(pacePollInterval)
 	defer tick.Stop()
+	renewAt := w.renewAt(time.Now())
 	for {
 		select {
 		case <-returned:
@@ -293,8 +426,152 @@ func (w *pacedWorker) watch(ctx context.Context, returned <-chan struct{}) error
 			if err != nil || (w.limited && remaining == 0) || wait > paceSleepAbove {
 				return err
 			}
+			if !renewAt.IsZero() && !time.Now().Before(renewAt) {
+				return w.renew(ctx, returned)
+			}
 		}
 	}
+}
+
+// paceKeeper keeps a second call of the gate running while a worker that is
+// alone renews its own. The kernel's XDP dispatcher drops a program when its
+// last live run ends and adds it again for the next one, and each change waits
+// for an RCU grace period: 10 to 30 ms in which nothing is sent. With two or
+// more workers another worker's call normally keeps the program in the
+// dispatcher, because they renew at different times; the keeper is needed for
+// a one-worker run and while the other workers sleep through a long gap. It
+// runs on a CPU without a worker, where the gate never releases a packet.
+type paceKeeper struct {
+	requests chan struct{}
+	entering chan struct{} // the keeper is about to enter a call
+	done     chan struct{} // closed when the keeper is gone
+}
+
+func newPaceKeeper() *paceKeeper {
+	return &paceKeeper{requests: make(chan struct{}, 1), entering: make(chan struct{}, 1), done: make(chan struct{})}
+}
+
+// cover asks the keeper for a call, waits until its thread is about to enter
+// one and gives it paceCoverLead to get inside. A keeper that is still in an
+// earlier call ends that one first. The kernel does not tell when a call is
+// live, so a thread that stalls right before the system call is not noticed.
+func (k *paceKeeper) cover() {
+	select {
+	case <-k.entering: // left over from an earlier call
+	default:
+	}
+	select {
+	case k.requests <- struct{}{}:
+	default: // already asked
+	}
+	select {
+	case <-k.entering:
+		time.Sleep(paceCoverLead)
+	case <-k.done:
+	case <-time.After(paceCoverWait):
+	}
+}
+
+// loop serves cover requests until ctx ends. run blocks until interrupt.
+func (k *paceKeeper) loop(ctx context.Context, run func() error, interrupt func()) error {
+	defer close(k.done)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-k.requests:
+		}
+		returned := make(chan struct{})
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			select {
+			case <-time.After(paceCoverHold):
+			case <-ctx.Done():
+			case <-returned:
+			}
+			// A signal sent before the thread enters the call is lost, so repeat.
+			for {
+				select {
+				case <-returned:
+					return
+				default:
+				}
+				interrupt()
+				select {
+				case <-returned:
+				case <-time.After(time.Millisecond):
+				}
+			}
+		}()
+		select {
+		case k.entering <- struct{}{}:
+		default:
+		}
+		err := run()
+		close(returned)
+		<-stopped
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// spareCPU returns a CPU this process may use that has no worker, or -1.
+func spareCPU(workers []int) int {
+	var allowed unix.CPUSet
+	// The main thread keeps the affinity the process was started with. A
+	// failure (a host with more CPUs than the set holds) means no spare CPU.
+	if err := unix.SchedGetaffinity(unix.Getpid(), &allowed); err != nil {
+		return -1
+	}
+	for cpu := len(allowed)*64 - 1; cpu >= 0; cpu-- {
+		if allowed.IsSet(cpu) && !slices.Contains(workers, cpu) {
+			return cpu
+		}
+	}
+	return -1
+}
+
+// startPaceKeeper starts the keeper. The returned function waits for it after
+// ctx ends. Without a spare CPU there is no keeper, and every renewal of a
+// worker that is alone pauses the schedule for two grace periods.
+func (x *Xdperf) startPaceKeeper(ctx context.Context, prog *ebpf.Program, data []byte, md coreelf.XdpMd) (wait func(), err error) {
+	cpu := spareCPU(x.cpus)
+	if cpu < 0 {
+		if len(x.cpus) == 1 {
+			x.Logger.Warn("no CPU is free beside the worker; the schedule pauses for 10 to 30 ms about once a second, and the packets due meanwhile leave late")
+		}
+		return func() {}, nil
+	}
+	p, err := prog.Clone()
+	if err != nil {
+		return nil, fmt.Errorf("failed to clone XDP program: %w", err)
+	}
+	k := newPaceKeeper()
+	x.paceKeeper = k
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer p.Close()
+		runtime.LockOSThread() // never unlocked: the pinned thread ends with the goroutine
+		var cpuset unix.CPUSet
+		cpuset.Set(cpu)
+		if err := unix.SchedSetaffinity(unix.Gettid(), &cpuset); err != nil {
+			x.Logger.Warn("TX schedule keeper could not pin its CPU", zap.Int("cpu", cpu), zap.Error(err))
+			close(k.done)
+			return
+		}
+		pid, tid := unix.Getpid(), unix.Gettid()
+		err := k.loop(ctx, func() error {
+			_, err := coreelf.RunLiveUntilSignal(p, data, md, math.MaxUint32, 1)
+			return err
+		}, func() { _ = unix.Tgkill(pid, tid, unix.SIGURG) })
+		if err != nil {
+			x.Logger.Warn("TX schedule keeper stopped", zap.Error(err))
+		}
+	}()
+	return func() { <-done }, nil
 }
 
 // pacingSummary reports how closely the gate followed the schedule. It covers

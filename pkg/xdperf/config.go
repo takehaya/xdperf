@@ -29,7 +29,7 @@ type Config struct {
 	Count       uint64        // TX worker frame limit (0 = unspecified)
 	PPS         uint64        // 0 = unlimited (max speed)
 	Duration    time.Duration // 0 = not specified
-	Infinite    bool          // enable infinite mode for maximum throughput
+	Infinite    bool          // send until interrupted (maximum speed unless the plugin sets a schedule)
 	BatchSize   uint32        // syscall batch size tuning (default: 256)
 
 	DurationCountError error // packet-budget error deferred until the plugin traffic mode is known
@@ -167,7 +167,7 @@ func (c *Config) Validate() error {
 		if c.Duration > 0 {
 			return fmt.Errorf("--infinite cannot be used with --duration")
 		}
-		// Note: --pps is ignored in infinite mode (always max speed)
+		// Note: --pps is ignored in infinite mode (maximum speed unless the plugin sets a schedule)
 	} else {
 		// Cannot specify both count and duration
 		if c.Count > 0 && c.Duration > 0 {

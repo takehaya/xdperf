@@ -140,6 +140,7 @@ func (g *fakeGate) run() error {
 
 func (g *fakeGate) worker() *pacedWorker {
 	return &pacedWorker{limited: true, run: g.run, interrupt: func() { g.stop.Store(true) },
+		pause: func() { time.Sleep(fakeIteration) }, // the fake clock stands still otherwise
 		progress: func() (time.Duration, uint64, error) {
 			g.mu.Lock()
 			defer g.mu.Unlock()
@@ -223,6 +224,204 @@ func TestPacedWorkerErrors(t *testing.T) {
 		}
 		if err := w.loop(t.Context()); !errors.Is(err, failure) {
 			t.Fatalf("progress error = %v", err)
+		}
+	})
+}
+
+func TestPacedWorkerRenewAt(t *testing.T) {
+	epoch := time.Unix(1000, 0)
+	w := pacedWorker{renewEvery: time.Second, epoch: epoch, phase: 300 * time.Millisecond}
+	for _, tt := range []struct{ entered, want time.Duration }{
+		{0, 1300 * time.Millisecond},
+		{700 * time.Millisecond, 1300 * time.Millisecond},
+		// Less than half a period before the boundary: wait for the next one.
+		{900 * time.Millisecond, 2300 * time.Millisecond},
+		{1300 * time.Millisecond, 2300 * time.Millisecond},
+		{-5 * time.Second, 1300 * time.Millisecond},
+	} {
+		if got := w.renewAt(epoch.Add(tt.entered)).Sub(epoch); got != tt.want {
+			t.Errorf("call entered at %v ends at %v, want %v", tt.entered, got, tt.want)
+		}
+	}
+	if got := (&pacedWorker{}).renewAt(epoch); !got.IsZero() {
+		t.Errorf("renewAt without a period = %v, want never", got)
+	}
+}
+
+// A call must not outlive paceCallMax by much, or RCU grace periods wait for it.
+func TestPacedWorkerRenewsCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const gap = 5 * time.Millisecond
+		g := &fakeGate{start: time.Now().Add(startDelay), gap: gap, remaining: 1000} // 5 s of sending
+		w := g.worker()
+		w.renewEvery, w.epoch, w.phase = time.Second, time.Now(), 300*time.Millisecond
+		var covers int
+		var renewing bool
+		var afterDeparture []time.Duration
+		w.cover = func() {
+			covers++
+			renewing = true
+			time.Sleep(paceCoverLead)
+		}
+		interrupt := w.interrupt
+		w.interrupt = func() {
+			g.mu.Lock()
+			if renewing && len(g.sent) > 0 {
+				afterDeparture = append(afterDeparture, time.Since(g.start)-g.sent[len(g.sent)-1])
+				renewing = false
+			}
+			g.mu.Unlock()
+			interrupt()
+		}
+		if err := w.loop(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if len(g.sent) != 1000 {
+			t.Fatalf("sent %d packets, want 1000", len(g.sent))
+		}
+		// Calls end at 1.3, 2.3, 3.3 and 4.3 s; the fifth ends with the last packet.
+		if g.calls != 5 || covers != 4 {
+			t.Fatalf("%d calls and %d covers, want 5 and 4", g.calls, covers)
+		}
+		// Each renewal starts right after a departure, leaving the gap for it.
+		for i, d := range afterDeparture {
+			if d < 0 || d > 3*fakeIteration {
+				t.Fatalf("renewal %d started %v after a departure", i, d)
+			}
+		}
+		if len(afterDeparture) != 4 {
+			t.Fatalf("saw %d renewals, want 4", len(afterDeparture))
+		}
+	})
+}
+
+// A worker asks for the keeper only when no other worker is inside a call.
+func TestPacedWorkerCoversWhenAlone(t *testing.T) {
+	for _, others := range []int32{0, 1} {
+		synctest.Test(t, func(t *testing.T) {
+			g := &fakeGate{start: time.Now().Add(startDelay), gap: 5 * time.Millisecond, remaining: 1000}
+			w := g.worker()
+			var live atomic.Int32
+			live.Store(others)
+			var covers int
+			w.renewEvery, w.epoch, w.phase, w.live = time.Second, time.Now(), 300*time.Millisecond, &live
+			w.cover = func() { covers++ }
+			if err := w.loop(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			// Renewals do not depend on the other workers; only the cover does.
+			if g.calls != 5 {
+				t.Fatalf("%d other workers inside: %d calls, want 5", others, g.calls)
+			}
+			if want := 4 * int(1-others); covers != want {
+				t.Fatalf("%d other workers inside: %d covers, want %d", others, covers, want)
+			}
+			if live.Load() != others {
+				t.Fatalf("live = %d after the run, want %d", live.Load(), others)
+			}
+		})
+	}
+}
+
+// The program must stay in the dispatcher while a lone worker renews its call:
+// the keeper has to be inside from before the worker leaves until after it is
+// back, or each renewal costs two RCU grace periods.
+func TestPaceKeeperCoversRenewals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		var inside, emptied atomic.Int32 // live calls of the program; times the last one ended
+		enter := func() { inside.Add(1) }
+		leave := func() {
+			if inside.Add(-1) == 0 {
+				emptied.Add(1)
+			}
+		}
+		k := newPaceKeeper()
+		var stop atomic.Bool
+		keeperDone := make(chan error, 1)
+		go func() {
+			keeperDone <- k.loop(ctx, func() error {
+				time.Sleep(time.Millisecond) // waking up and entering the call
+				enter()
+				defer leave()
+				for stop.Store(false); !stop.Load(); {
+					time.Sleep(fakeIteration)
+				}
+				return nil
+			}, func() { stop.Store(true) })
+		}()
+
+		g := &fakeGate{start: time.Now().Add(startDelay), gap: 5 * time.Millisecond, remaining: 1000}
+		w := g.worker()
+		var live atomic.Int32
+		w.renewEvery, w.epoch, w.phase, w.live, w.cover = time.Second, time.Now(), 300*time.Millisecond, &live, k.cover
+		run := w.run
+		w.run = func() error {
+			enter()
+			defer leave()
+			return run()
+		}
+		if err := w.loop(ctx); err != nil {
+			t.Fatal(err)
+		}
+		cancel()
+		if err := <-keeperDone; err != nil {
+			t.Fatal(err)
+		}
+		// Four renewals; only the end of the run may leave no call behind.
+		if g.calls != 5 || emptied.Load() != 1 {
+			t.Fatalf("%d calls, the dispatcher was emptied %d times, want 5 and 1", g.calls, emptied.Load())
+		}
+	})
+}
+
+func TestPaceKeeper(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		k := newPaceKeeper()
+		var stop atomic.Bool
+		var inside atomic.Bool
+		var calls, spent atomic.Int64
+		run := func() error {
+			calls.Add(1)
+			entered := time.Now()
+			stop.Store(false)
+			inside.Store(true)
+			for !stop.Load() {
+				time.Sleep(fakeIteration)
+			}
+			inside.Store(false)
+			spent.Add(int64(time.Since(entered)))
+			return nil
+		}
+		done := make(chan error, 1)
+		go func() { done <- k.loop(ctx, run, func() { stop.Store(true) }) }()
+
+		for range 3 {
+			k.cover()
+			if !inside.Load() {
+				t.Fatal("keeper is not inside its call after cover")
+			}
+			// A second request during the same call does not start another.
+			k.cover()
+			time.Sleep(time.Second)
+			if inside.Load() {
+				t.Fatal("keeper is still inside its call a second later")
+			}
+		}
+		// A pair of requests is one call, or two when the second request arrives
+		// after the keeper has taken the first; none lasts long.
+		n, inCalls := calls.Load(), time.Duration(spent.Load())
+		if n < 3 || n > 6 || inCalls > time.Duration(n)*(paceCoverHold+2*time.Millisecond) {
+			t.Fatalf("%d calls, %v inside", n, inCalls)
+		}
+		k.cover()
+		cancel()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+		if inside.Load() {
+			t.Fatal("keeper did not leave its call when the run ended")
 		}
 	})
 }
