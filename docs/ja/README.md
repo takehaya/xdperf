@@ -39,8 +39,10 @@ WebAssembly プラグインで、UDP パケットの送信やトンネル経由�
 curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/install_xdperf.sh | sudo bash
 
 # バージョンを指定する
-curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/install_xdperf.sh | sudo bash -s -- --version v0.5.3
+curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/install_xdperf.sh | sudo bash -s -- --version vX.Y.Z
 ```
+
+`vX.Y.Z` は、[リリースの一覧](https://github.com/takehaya/xdperf/releases) から選んだバージョンに置き換えます。
 
 ソースからビルドする手順は、リポジトリの README の [For Developers](../../README.md#for-developers) にあります。
 

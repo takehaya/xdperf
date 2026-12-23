@@ -18,9 +18,8 @@ import re
 import sys
 from pathlib import Path
 
-from outline import Outline, check_files, check_shape, has_outline, parse_outline
+from outline import Outline, check_files, check_shape, fence_step, parse_outline
 
-FENCE_RE = re.compile(r'^\s*(`{3,}|~{3,})')
 HEADING_RE = re.compile(r'^(#{1,6})\s')
 JAPANESE_RE = re.compile(r'[\u3000-\u30ff\u3400-\u9fff\uff00-\uffef]')
 # Where the comment or note of a code-block line starts.
@@ -36,10 +35,10 @@ def scan(text: str) -> tuple[dict[int, int], list[str]]:
     fence: str | None = None
     current: list[str] = []
     for line in text.splitlines(keepends=True):
-        m_fence = FENCE_RE.match(line)
+        opened, _ = fence_step(fence, line)
         if fence is None:
-            if m_fence:
-                fence = m_fence.group(1)
+            if opened is not None:
+                fence = opened
                 current = [line]
                 continue
             m_head = HEADING_RE.match(line)
@@ -48,8 +47,7 @@ def scan(text: str) -> tuple[dict[int, int], list[str]]:
                 headings[level] = headings.get(level, 0) + 1
             continue
         current.append(line)
-        if m_fence and m_fence.group(1)[0] == fence[0] and len(m_fence.group(1)) >= len(fence) \
-                and not line.strip()[len(m_fence.group(1)):]:
+        if opened is None:
             blocks.append("".join(current))
             fence = None
     if fence is not None:
@@ -128,8 +126,6 @@ def compare(src_root: Path, ja: Outline, en: Outline) -> list[str]:
 def run(src_root: Path) -> None:
     """Check the outlines of src_root and print the report. Raises on a shape
     mismatch or an entry without a file in either language."""
-    if not has_outline(src_root, "en"):
-        return
     ja = parse_outline(src_root, "ja")
     en = parse_outline(src_root, "en")
     check_shape(ja, en)

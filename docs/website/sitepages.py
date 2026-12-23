@@ -1,5 +1,6 @@
 """Pages outside the books: the map of corresponding pages, used by the
-language switch, and the root page of the site."""
+language switch, and the root page of the site, which opens the Japanese
+book."""
 from __future__ import annotations
 
 import json
@@ -27,10 +28,8 @@ def page_map(outlines: dict[str, Outline]) -> list[dict[str, str]]:
 def switch_targets(rows: list[dict[str, str]], lang: str) -> dict[str, str]:
     """For the language switch of one book: its page paths mapped to the
     paths of the same pages in the other language's book."""
-    others = [other for other in rows[0] if other != lang]
-    if not others:
-        return {}
-    return {row[lang]: row[others[0]] for row in rows}
+    other = next(other for other in rows[0] if other != lang)
+    return {row[lang]: row[other] for row in rows}
 
 
 def write_root_page(site_dir: Path, languages: list[str]) -> None:
@@ -50,7 +49,7 @@ def root_page(languages: list[str]) -> str:
         f'<link rel="alternate" hreflang="{lang}" href="{lang}/">\n' for lang in languages
     )
     return f"""<!DOCTYPE html>
-<html lang="{languages[0]}">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

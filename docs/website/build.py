@@ -4,17 +4,19 @@
 The site has a Japanese book built from docs/OUTLINE.md in ja/ and an English
 book built from docs/OUTLINE.en.md in en/. Entries of the two outlines
 correspond by position; an entry whose file exists in only one language gets
-a stub page that links to the other language. The site root holds a page that
-picks a language.
+a stub page that links to the other language. The site root redirects to the
+Japanese book.
 
 The build prints the language parity of the outlines (parity.py) as a report;
 a missing translation never fails the build. Outlines that differ in shape, an
-entry with a file in neither language and an mdBook error always fail it. A
-broken relative link, anchor or image is printed as a warning; with --strict,
-it fails the build.
+entry with a file in neither language and a fatal mdBook error always fail it.
+A broken relative link, anchor or image, Markdown left unrendered in a page
+and an error that mdBook only logs fail it too, unless --warn-only turns them
+into warnings for a local preview.
 
-Images that a page embeds are copied into the book next to the page. Links to
-other files of the repository go to GitHub. The site is written to out/site/.
+Images that a page embeds are copied into the book. Links to other files of
+the repository go to GitHub. The site is written to out/site/. The builder
+derives from bpf-ninja's docs/website/; see README.md next to this file.
 """
 from __future__ import annotations
 
@@ -34,16 +36,21 @@ from urllib.parse import quote, unquote
 
 import parity
 import sitepages
-from outline import LANGS, Outline, PageEntry, check_files, has_outline, parse_outline
+from outline import LANGS, Outline, PageEntry, check_files, fence_step, parse_outline
 
 ROOT = Path(__file__).resolve().parents[2]
 REPO_URL = "https://github.com/takehaya/xdperf"
 WEBSITE_DIR = ROOT / "docs" / "website"
 SITE_DIR = ROOT / "out" / "site"
 WORK_DIR = ROOT / "out" / "mdbook-work"
+# Also pinned, with its checksum, in Dockerfile and .github/workflows/pages.yaml.
+MDBOOK_VERSION = "0.4.43"
 THEME_FILES = ("custom.css", "home.css", "sidebar-fold.js", "figures.js")
 VERSIONED_ASSETS = (*THEME_FILES, "toc.js", "lang-switch.js", "favicon.png")
 IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".svg", ".gif")
+# Images from outside docs/<lang>/ of a book keep their repository path below
+# this directory of the book, so that two images never share a path.
+REPO_IMAGES_DIR = "repo-images"
 STRINGS = {
     "ja": {
         "figure": "図",
@@ -65,16 +72,21 @@ STRINGS = {
     },
 }
 
-# A paragraph that is a single image becomes a figure with a caption.
-IMAGE_LINE_RE = re.compile(r'^!\[((?:[^\]`]|`+[^`]*?`+)*)\]\(([^)\s]+(?:\s+"[^"]*")?)\)\s*$')
-MD_LINK_RE = re.compile(r'^(!?)\[((?:[^\]`]|`+[^`]*?`+)*)\]\(([^)\s]+(?:\s+"[^"]*")?)\)$')
+LABEL = r'(?:[^\]`]|`+[^`]*?`+)*'
+TARGET = r'[^)\s]+(?:\s+"[^"]*")?'
+# A line that is a single image becomes a figure with a caption; the figure
+# ends the paragraph the line is in.
+IMAGE_LINE_RE = re.compile(rf'^!\[({LABEL})\]\(({TARGET})\)\s*$')
+MD_LINK_RE = re.compile(rf'^(!?)\[({LABEL})\]\(({TARGET})\)$')
+# An image inside a link, such as a badge: [![alt](image)](target).
+LINKED_IMAGE_RE = re.compile(rf'^\[(!\[{LABEL}\]\({TARGET}\))\]\(({TARGET})\)$')
 INLINE_TOKEN_RE = re.compile(
     r'(`+[^`]*?`+)'
-    r'|(!?\[(?:[^\]`]|`+[^`]*?`+)*\]\([^)\s]+(?:\s+"[^"]*")?\))'
+    rf'|(\[!\[{LABEL}\]\({TARGET}\)\]\({TARGET}\))'
+    rf'|(!?\[{LABEL}\]\({TARGET}\))'
     r'|(<img\b[^>]*>)'
 )
-IMG_SRC_RE = re.compile(r'(\bsrc=")([^"]*)(")')
-FENCE_RE = re.compile(r'^\s*(`{3,}|~{3,})')
+IMG_SRC_RE = re.compile(r'((?<![\w-])src=)(["\'])(.*?)\2')
 EXTERNAL_PREFIXES = ("http://", "https://", "mailto:", "data:", "//")
 
 
@@ -85,16 +97,17 @@ class Source:
     ref: str = "main"
 
 
-@dataclass(frozen=True)
+@dataclass
 class Links:
     """Where the pages of both languages are staged, for rewriting links, and
-    what rewriting the pages of one book collects.
+    what rewriting the pages of one book collects. One Links serves one book.
 
-    A link to a page of this book's outline stays in the book. A link to a
-    page of the other language's outline goes to that page in the other
-    language's book, which is the sibling directory other_lang/. images maps
-    the path inside the book of each image the pages embed to its path in the
-    repository. problems lists the links and images that do not resolve.
+    own and other hold only pages whose file exists. A link to a page of this
+    book's outline stays in the book. A link to a page of the other
+    language's outline goes to that page in the other language's book, which
+    is the sibling directory other_lang/. images maps the path inside the
+    book of each image the pages embed to its path in the repository; staging
+    fills it in. problems lists the links and images that do not resolve.
     """
     lang: str
     own: dict[str, str]
@@ -113,6 +126,12 @@ class Links:
         return None
 
 
+def url_path(path: str) -> str:
+    """Percent-encode a path for a Markdown or HTML target. Targets are
+    decoded to find their files, so they must be encoded again when written."""
+    return quote(path, safe="/")
+
+
 def html_path(staged_path: str) -> str:
     return staged_path[:-len(".md")] + ".html"
 
@@ -123,7 +142,8 @@ def posix_relpath(target_staged: str, current_staged: str) -> str:
 
 
 def cross_book_relpath(target_lang: str, target: str, current_lang: str, current: str) -> str:
-    """Relative path from a page of one book to a page of the sibling book."""
+    """Relative path from a page of one book to a page of the sibling book.
+    v/ stands for the directory that holds both books."""
     cur_dir = posixpath.dirname(f"v/{current_lang}/{current}")
     return posixpath.relpath(f"v/{target_lang}/{target}", cur_dir)
 
@@ -150,16 +170,15 @@ def repo_path_of(target: str, orig_repo_path: str, src: Source) -> tuple[Path, s
         return None
 
 
-def staged_image_path(rel_repo: str) -> str:
-    """Path of an image inside a book. An image under docs/<lang>/ keeps its
-    place relative to the pages there, which are staged without that prefix;
-    other images of docs/ drop the docs/ prefix."""
-    parts = rel_repo.split("/")
-    if len(parts) > 2 and parts[0] == "docs" and parts[1] in LANGS:
-        return "/".join(parts[2:])
-    if len(parts) > 1 and parts[0] == "docs":
-        return "/".join(parts[1:])
-    return rel_repo
+def staged_image_path(rel_repo: str, lang: str) -> str:
+    """Path of an image inside the book of lang. An image under docs/<lang>/
+    keeps its place relative to the pages there, which are staged without
+    that prefix. Any other image goes below REPO_IMAGES_DIR with its whole
+    repository path."""
+    prefix = f"docs/{lang}/"
+    if rel_repo.startswith(prefix):
+        return rel_repo[len(prefix):]
+    return f"{REPO_IMAGES_DIR}/{rel_repo}"
 
 
 def stage_image(
@@ -173,22 +192,24 @@ def stage_image(
     path_part = re.split(r"[?#]", target, maxsplit=1)[0]
     found = repo_path_of(path_part, orig_repo_path, src)
     if found is None:
+        # An empty target: the problem is reported here and not again by
+        # the check of the built site.
         links.problems.append(f"{orig_repo_path}: image outside the repository: {raw_target!r}")
-        return raw_target
+        return ""
     resolved, rel_repo = found
     if not resolved.is_file():
         links.problems.append(f"{orig_repo_path}: missing image {raw_target!r} (resolved to {rel_repo})")
-        return f"{REPO_URL}/blob/{src.ref}/{rel_repo}{title_suffix}"
+        return ""
     if resolved.suffix.lower() not in IMAGE_EXTS:
         links.problems.append(f"{orig_repo_path}: embedded file is not an image: {raw_target!r}")
-        return f"{REPO_URL}/blob/{src.ref}/{rel_repo}{title_suffix}"
-    staged = staged_image_path(rel_repo)
+        return ""
+    staged = staged_image_path(rel_repo, links.lang)
     previous = links.images.setdefault(staged, rel_repo)
     if previous != rel_repo:
         links.problems.append(
             f"{orig_repo_path}: image {rel_repo} and {previous} share the book path {staged}"
         )
-    return posix_relpath(staged, current_staged) + title_suffix
+    return url_path(posix_relpath(staged, current_staged)) + title_suffix
 
 
 def rewrite_link_target(
@@ -214,46 +235,38 @@ def rewrite_link_target(
 
     found = repo_path_of(path_part, orig_repo_path, src)
     if found is None:
+        # An inert target: the problem is reported here and not again by
+        # the check of the built site.
         links.problems.append(f"{orig_repo_path}: link escapes repository root: {raw_target!r}")
-        return raw_target
+        return f"#{title_suffix}"
     resolved, rel_repo = found
 
     rel_staged = links.resolve(rel_repo, current_staged)
     if rel_staged is not None:
-        return f"{rel_staged}{frag_suffix}{title_suffix}"
+        return f"{url_path(rel_staged)}{frag_suffix}{title_suffix}"
 
     if resolved.is_dir():
         readme_rel = f"{rel_repo}/README.md" if rel_repo != "." else "README.md"
         if rel_repo.startswith("docs/"):
             rel_staged = links.resolve(readme_rel, current_staged)
             if rel_staged is not None:
-                return f"{rel_staged}{frag_suffix}{title_suffix}"
+                return f"{url_path(rel_staged)}{frag_suffix}{title_suffix}"
         if rel_repo == ".":
             return f"{REPO_URL}{title_suffix}"
-        return f"{REPO_URL}/tree/{src.ref}/{rel_repo}{frag_suffix}{title_suffix}"
+        return f"{REPO_URL}/tree/{src.ref}/{url_path(rel_repo)}{frag_suffix}{title_suffix}"
 
     if not resolved.is_file():
         links.problems.append(
             f"{orig_repo_path}: broken relative link target {raw_target!r} (resolved to {rel_repo})"
         )
-    return f"{REPO_URL}/blob/{src.ref}/{rel_repo}{frag_suffix}{title_suffix}"
+    return f"{REPO_URL}/blob/{src.ref}/{url_path(rel_repo)}{frag_suffix}{title_suffix}"
 
 
 def transform_inline_line(
     line: str, orig_repo_path: str, current_staged: str, links: Links, src: Source
 ) -> str:
-    def repl_token(match: re.Match[str]) -> str:
-        code_span, md_link, img_tag = match.group(1), match.group(2), match.group(3)
-        if code_span is not None:
-            return code_span
-        if img_tag is not None:
-            return IMG_SRC_RE.sub(
-                lambda m: m.group(1) + html.escape(stage_image(
-                    html.unescape(m.group(2)), orig_repo_path, current_staged, links, src
-                ), quote=True) + m.group(3),
-                img_tag,
-            )
-        m_link = MD_LINK_RE.match(md_link)
+    def md_token(token: str) -> str:
+        m_link = MD_LINK_RE.match(token)
         assert m_link is not None
         bang, label, target = m_link.group(1), m_link.group(2), m_link.group(3)
         if bang == "!":
@@ -261,6 +274,30 @@ def transform_inline_line(
         else:
             new_target = rewrite_link_target(target, orig_repo_path, current_staged, links, src)
         return f"{bang}[{label}]({new_target})"
+
+    def img_tag(tag: str) -> str:
+        def repl_src(m: re.Match[str]) -> str:
+            staged = stage_image(html.unescape(m.group(3)), orig_repo_path, current_staged, links, src)
+            return f"{m.group(1)}{m.group(2)}{html.escape(staged, quote=True)}{m.group(2)}"
+
+        new_tag, count = IMG_SRC_RE.subn(repl_src, tag)
+        if count == 0:
+            links.problems.append(f"{orig_repo_path}: <img> without a quoted src: {tag!r}")
+        return new_tag
+
+    def repl_token(match: re.Match[str]) -> str:
+        code_span, linked_image, md_link, tag = match.groups()
+        if code_span is not None:
+            return code_span
+        if tag is not None:
+            return img_tag(tag)
+        if linked_image is not None:
+            m_linked = LINKED_IMAGE_RE.match(linked_image)
+            assert m_linked is not None
+            image = md_token(m_linked.group(1))
+            target = rewrite_link_target(m_linked.group(2), orig_repo_path, current_staged, links, src)
+            return f"[{image}]({target})"
+        return md_token(md_link)
 
     return INLINE_TOKEN_RE.sub(repl_token, line)
 
@@ -297,17 +334,9 @@ def transform_markdown(
     figures = 0
 
     for line in md_text.splitlines():
-        m_fence = FENCE_RE.match(line)
-        if m_fence:
-            marker = m_fence.group(1)
-            if fence is None:
-                fence = marker
-            elif marker[0] == fence[0] and len(marker) >= len(fence):
-                fence = None
-            out_lines.append(line)
-            continue
-
-        if fence is not None:
+        opened, is_fence = fence_step(fence, line)
+        if is_fence or fence is not None:
+            fence = opened
             out_lines.append(line)
             continue
 
@@ -344,7 +373,7 @@ def version_asset_urls(book_dir: Path, images: set[str]) -> None:
 
         def version(match: re.Match[str]) -> str:
             # print.html can contain paths like benchmarks/../imgs/example.png.
-            path = posixpath.normpath(posixpath.join(parent, match.group(1)))
+            path = posixpath.normpath(posixpath.join(parent, unquote(match.group(1))))
             if path not in versions:
                 return match.group(0)
             return f'{match.group(0)[:-1]}?v={versions[path]}"'
@@ -353,12 +382,14 @@ def version_asset_urls(book_dir: Path, images: set[str]) -> None:
         page.write_text(attr.sub(version, content), encoding="utf-8")
 
 
-def verify_built_site(site_dir: Path, languages: list[str]) -> list[str]:
+def normalize_and_verify_built_site(site_dir: Path, languages: list[str]) -> list[str]:
     """Check the books together, so that links between the languages are
     checked too, and return the problems found. Every relative href and src
-    must name a file of the site and every fragment an id of its page. A
-    fragment that matches an id once runs of hyphens are collapsed is
-    rewritten to that id, since GitHub and mdBook derive some ids differently.
+    must name a file of the site and every fragment an id of its page. The
+    text of a page must not show Markdown link syntax that was left
+    unrendered, and no image may load from a GitHub page. A fragment that
+    matches an id once runs of hyphens are collapsed is rewritten in place to
+    that id, since GitHub and mdBook derive some ids differently.
     """
     html_files = sorted(f for lang in languages for f in (site_dir / lang).rglob("*.html"))
     assert html_files, f"No HTML files generated in {site_dir}"
@@ -382,17 +413,19 @@ def verify_built_site(site_dir: Path, languages: list[str]) -> list[str]:
             cmap.setdefault(re.sub(r'-+', '-', pid), pid)
         collapsed_id_map[rel_html] = cmap
 
-    ref_re = re.compile(r'\b(href|src)="([^"]+)"')
+    ref_re = re.compile(r'(?<![\w-])(href|src)=(["\'])(.*?)\2')
     for html_file in html_files:
         rel_html = html_file.relative_to(site_dir).as_posix()
-        if in_book(rel_html) in ("print.html", "404.html"):
+        # index.html is mdBook's copy of the front page, intro.html.
+        if in_book(rel_html) in ("print.html", "404.html", "index.html"):
             continue
         content = html_file.read_text(encoding="utf-8")
         changed = False
+        errors += leftover_markdown(rel_html, content)
 
         def check_and_fix(match: re.Match[str]) -> str:
             nonlocal changed
-            attr, ref = match.group(1), match.group(2)
+            attr, quote_char, ref = match.group(1), match.group(2), html.unescape(match.group(3))
             if ref.startswith((*EXTERNAL_PREFIXES, "javascript:")):
                 return match.group(0)
 
@@ -428,7 +461,7 @@ def verify_built_site(site_dir: Path, languages: list[str]) -> list[str]:
                 changed = True
                 encoded = quote(mapped, safe="-_.:")
                 new_ref = f"{page_part}#{encoded}" if page_part else f"#{encoded}"
-                return f'href="{new_ref}"'
+                return f'href={quote_char}{html.escape(new_ref, quote=True)}{quote_char}'
 
             errors.append(f"{rel_html}: broken anchor {ref!r} (target={target_rel}, fragment={frag!r})")
             return match.group(0)
@@ -438,6 +471,23 @@ def verify_built_site(site_dir: Path, languages: list[str]) -> list[str]:
             html_file.write_text(new_content, encoding="utf-8")
 
     return errors
+
+
+def leftover_markdown(rel_html: str, content: str) -> list[str]:
+    """Problems in the page text that the rewriting of links and images did
+    not catch: Markdown link or image syntax that mdBook printed as text, and
+    images that load from a GitHub page, which is HTML and never an image."""
+    problems = [
+        f"{rel_html}: image from a GitHub page: {m.group(0)!r}"
+        for m in re.finditer(r'<img\b[^>]*?src=["\']https://github\.com/[^"\']*/blob/[^"\']*["\']', content)
+    ]
+    m_main = re.search(r'<main>(.*)</main>', content, re.S)
+    if m_main:
+        body = re.sub(r'<(pre|code|script|style)\b.*?</\1>', '', m_main.group(1), flags=re.S)
+        text = html.unescape(re.sub(r'<[^>]+>', '', body))
+        for m in re.finditer(r'!?\[[^\]\n]*\]\([^)\n]*\)?', text):
+            problems.append(f"{rel_html}: Markdown left in the page text: {m.group(0)!r}")
+    return problems
 
 
 def stub_markdown(
@@ -462,35 +512,31 @@ def stub_markdown(
 def build_book(
     src: Source,
     outline: Outline,
-    other: Outline | None,
+    other: Outline,
     book_dir: Path,
     work_dir: Path,
     site_url: str,
-    switcher_config: dict,
+    lang_switch_config: dict,
 ) -> Links:
     """Build the book of one language from src into book_dir.
 
-    other is the outline of the other language, if any: its pages receive
-    links that leave this book, and its existing pages are where this book's
-    stubs point. Returns the links of the book, with the images it copied and
-    the problems found while staging its pages.
+    other is the outline of the other language: its pages receive links that
+    leave this book, and its existing pages are where this book's stubs
+    point. Returns the links of the book, with the images it copied and the
+    problems found while staging its pages and building the book.
     """
     lang = outline.lang
     strings = STRINGS[lang]
     all_pages = outline.pages()
-    own = {page.repo_path: page.staged_path for page in all_pages}
-    links = Links(lang, own)
-    counterparts: dict[str, PageEntry] = {}
-    if other is not None:
-        links = Links(
-            lang,
-            own,
-            other.lang,
-            {page.repo_path: page.staged_path for page in other.pages() if page.exists},
-        )
-        counterparts = {
-            page.repo_path: theirs for page, theirs in zip(all_pages, other.pages())
-        }
+    # A link to an entry whose file does not exist is broken on GitHub, even
+    # though the book has a stub for it, so neither map holds such entries.
+    links = Links(
+        lang,
+        {page.repo_path: page.staged_path for page in all_pages if page.exists},
+        other.lang,
+        {page.repo_path: page.staged_path for page in other.pages() if page.exists},
+    )
+    counterparts = {page.repo_path: theirs for page, theirs in zip(all_pages, other.pages())}
 
     src_dir = work_dir / "src"
     if work_dir.exists():
@@ -547,7 +593,7 @@ def build_book(
     (work_dir / "theme").mkdir()
     shutil.copy2(WEBSITE_DIR / "favicon.png", work_dir / "theme" / "favicon.png")
     (work_dir / "lang-switch.js").write_text(
-        f"const docsBook = {json.dumps(switcher_config, ensure_ascii=False)};\n"
+        f"const docsBook = {json.dumps(lang_switch_config, ensure_ascii=False)};\n"
         + (WEBSITE_DIR / "lang-switch.js").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
@@ -602,7 +648,16 @@ limit-results = 30
 '''
     (work_dir / "book.toml").write_text(book_toml, encoding="utf-8")
 
-    subprocess.run(["mdbook", "build", str(work_dir)], check=True)
+    result = subprocess.run(
+        ["mdbook", "build", str(work_dir)], stderr=subprocess.PIPE, text=True, check=False
+    )
+    sys.stderr.write(result.stderr)
+    if result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, result.args)
+    # mdBook only logs some errors, such as a failed {{#include}}.
+    links.problems += [
+        f"{lang}: mdBook: {line.strip()}" for line in result.stderr.splitlines() if "[ERROR]" in line
+    ]
 
     stubs = sum(not page.exists for page in all_pages)
     print(
@@ -616,9 +671,7 @@ def build_site(src: Source, site_dir: Path, work_dir: Path, site_url: str) -> li
     """Build every language into site_dir/<lang>/, with the root page.
     site_url is the URL path of site_dir. Returns the broken links, anchors
     and images found; a problem that leaves no site to deploy raises."""
-    outlines = {lang: parse_outline(src.root, lang) for lang in LANGS if has_outline(src.root, lang)}
-    if "ja" not in outlines:
-        raise FileNotFoundError("docs/OUTLINE.md is missing")
+    outlines = {lang: parse_outline(src.root, lang) for lang in LANGS}
     parity.run(src.root)
     check_files(outlines)
 
@@ -628,7 +681,7 @@ def build_site(src: Source, site_dir: Path, work_dir: Path, site_url: str) -> li
     images: dict[str, set[str]] = {}
     problems: list[str] = []
     for lang, outline in outlines.items():
-        other = next((o for o in outlines.values() if o is not outline), None)
+        other = next(o for o in outlines.values() if o is not outline)
         config = {
             "lang": lang,
             "languages": list(outlines),
@@ -639,7 +692,7 @@ def build_site(src: Source, site_dir: Path, work_dir: Path, site_url: str) -> li
         )
         images[lang] = set(links.images)
         problems += links.problems
-    problems += verify_built_site(site_dir, list(outlines))
+    problems += normalize_and_verify_built_site(site_dir, list(outlines))
     for lang, staged in images.items():
         version_asset_urls(site_dir / lang, staged)
     sitepages.write_root_page(site_dir, list(outlines))
@@ -651,25 +704,39 @@ def build_site(src: Source, site_dir: Path, work_dir: Path, site_url: str) -> li
 
 
 def report_problems(problems: list[str], strict: bool) -> None:
-    """Print the broken links of a finished build; with strict, fail."""
+    """Print the problems of a finished build; with strict, fail."""
     if not problems:
         return
     kind = "error" if strict else "warning"
     for problem in problems:
         print(f"::{kind}::{problem}", flush=True)
     if strict:
-        sys.exit(f"{len(problems)} broken links, anchors or images (--strict)")
+        sys.exit(f"{len(problems)} problems with links, images or mdBook (use --warn-only to preview anyway)")
+
+
+def check_mdbook_version() -> None:
+    """Fail unless the mdbook on PATH is MDBOOK_VERSION: the theme and the
+    checks of the built site depend on the files mdBook writes."""
+    try:
+        found = subprocess.run(
+            ["mdbook", "--version"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"mdbook {MDBOOK_VERSION} is required: {exc}")
+    if found.split()[-1].lstrip("v") != MDBOOK_VERSION:
+        sys.exit(f"mdbook {MDBOOK_VERSION} is required, found {found!r}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
-        "--strict",
+        "--warn-only",
         action="store_true",
-        help="fail on a broken relative link, anchor or image instead of printing a warning",
+        help="print broken links, anchors and images as warnings instead of failing",
     )
     args = parser.parse_args()
 
+    check_mdbook_version()
     site_url = os.environ.get("MDBOOK_SITE_URL", "/")
     if not site_url.endswith("/"):
         site_url += "/"
@@ -677,7 +744,7 @@ def main() -> None:
         problems = build_site(Source(ROOT), SITE_DIR, WORK_DIR, site_url)
     except (ValueError, FileNotFoundError, subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))
-    report_problems(problems, args.strict)
+    report_problems(problems, strict=not args.warn_only)
     print(f"Site: {os.path.relpath(SITE_DIR, ROOT)}/ (site URL {site_url})")
 
 

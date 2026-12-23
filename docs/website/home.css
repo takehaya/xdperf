@@ -2,6 +2,8 @@
 :root {
     --navy: #2a3943;
     --teal: #0a8f88;
+    /* The link teal: #0a8f88 is too light for text on white (3.96:1). */
+    --teal-text: #0a6f6a;
     --slate: #4b5d79;
     --amber: #a1621a;
     --paper: #fbfcfc;
@@ -68,7 +70,7 @@ html:has(main > .docs-home):not(:has(main > h1)) {
 
 .docs-hero h1 span {
     display: block;
-    color: color-mix(in srgb, var(--teal) var(--accent-weight), var(--heading));
+    color: color-mix(in srgb, var(--teal-text) var(--accent-weight), var(--heading));
     font-size: 1.5rem;
     letter-spacing: 0.08em;
     margin-top: 0.6em;
@@ -150,7 +152,10 @@ html:has(main > .docs-home):not(:has(main > h1)) {
     font-size: 1.5rem;
 }
 
-.guide-grid li:has(.fa-random) { --accent: var(--teal); }
+.guide-grid li:has(.fa-random) {
+    --accent: var(--teal);
+    --tone: color-mix(in srgb, var(--teal-text) var(--accent-weight), var(--heading));
+}
 .guide-grid li:has(.fa-line-chart) { --accent: var(--slate); }
 .guide-grid li:has(.fa-tachometer) { --accent: var(--amber); }
 

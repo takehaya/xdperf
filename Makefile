@@ -142,7 +142,8 @@ examples: build ## Run veth-based end-to-end example scenarios (requires sudo)
 ## Docs site:
 .PHONY: site-image site site-local
 SITE_IMAGE ?= xdperf-site:bookworm
-# Extra flags for docs/website/build.py, e.g. SITE_BUILD_FLAGS=--strict.
+# Extra flags for docs/website/build.py. The build fails on a broken link;
+# SITE_BUILD_FLAGS=--warn-only previews the site anyway.
 SITE_BUILD_FLAGS ?=
 
 site-image: ## Build the Docker image for the mdBook documentation site

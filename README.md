@@ -6,13 +6,12 @@
 
 XDPerf is a high-performance network traffic generation tool that leverages XDP (eXpress Data Path). It can operate in both client and server modes, enabling measurement of network throughput and packet rate.
 
-Guides and design notes, mostly in Japanese, are published at [profile.takemio.net/xdperf](https://profile.takemio.net/xdperf/).
-
 In addition, XDPerf provides a flexible mechanism for transmitting arbitrary packets. This functionality is implemented through a plugin system based on WASM, which eliminates the dependency issues often encountered with Python-based tools like Trex. Another major advantage is that it does not rely on DPDK.
 
 Furthermore, since XDPerf is implemented in Go, it runs as a single binary, making deployment simple and convenient.
 
 You can find the project explanation slides at [./docs/xdperf.pdf](https://github.com/takehaya/xdperf/tree/main/docs/xdperf.pdf).
+Guides and design notes, mostly in Japanese, are published at [profile.takemio.net/xdperf](https://profile.takemio.net/xdperf/).
 
 ## Install
 
@@ -21,8 +20,8 @@ Note: You need to install `jq` beforehand.
 # latest install
 curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/install_xdperf.sh | sudo bash
 
-# extra: select version mode
-curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/install_xdperf.sh | sudo bash -s -- --version v0.5.3
+# extra: select version mode (pick a tag from https://github.com/takehaya/xdperf/releases)
+curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/install_xdperf.sh | sudo bash -s -- --version vX.Y.Z
 ```
 
 ## Usage

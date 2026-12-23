@@ -3,8 +3,10 @@
 <!--
 This outline has the same parts, chapters and entries, in the same order, as
 docs/OUTLINE.md: the n-th entry here is the English page of the n-th entry
-there. An entry may name a file that does not exist yet; the site then shows
-a page that links to the Japanese page.
+there. Both entries must give the same path once docs/ja/ or docs/en/ is
+removed, such as docs/ja/tips.md and docs/en/tips.md; the build checks this.
+An entry may name a file that does not exist yet; the site then shows a page
+that links to the Japanese page.
 -->
 
 [Introduction](docs/en/README.md)

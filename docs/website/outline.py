@@ -2,8 +2,9 @@
 
 The Japanese outline and the English outline have the same shape. Entries
 correspond by position: the n-th page of one outline is the n-th page of the
-other. An entry may name a file that does not exist yet when the entry at the
-same position of the other outline exists; the build then writes a stub page.
+other, and both must derive the same path inside their books. An entry may
+name a file that does not exist yet when the entry at the same position of the
+other outline exists; the build then writes a stub page.
 """
 from __future__ import annotations
 
@@ -24,6 +25,23 @@ ITEM_RE = re.compile(r'^-\s+\[([^\]]+)\]\(([^)]+)\)(?:\s*\|\s*(.*))?$')
 # Keep a chapter's published URL when it moves to another part or position.
 CHAPTER_RE = re.compile(r'^###\s+(.+?)(?:\s+<!-- page: (part[0-9]+-ch[0-9]+) -->)?$')
 SEE_RE = re.compile(r'^(.*?)\s*\|\s*see:\s*(\S+)$')
+FENCE_RE = re.compile(r'^\s*(`{3,}|~{3,})')
+
+
+def fence_step(fence: str | None, line: str) -> tuple[str | None, bool]:
+    """Follow fenced code blocks line by line. fence is the marker of the
+    open block, or None outside one. Returns the marker open after line and
+    whether line opens or closes a block. As in CommonMark, a block closes
+    only on a line of the same character, at least as long as the opening
+    marker and with nothing after it."""
+    m_fence = FENCE_RE.match(line)
+    if fence is None:
+        return (m_fence.group(1), True) if m_fence else (None, False)
+    if m_fence:
+        marker = m_fence.group(1)
+        if marker[0] == fence[0] and len(marker) >= len(fence) and not line.strip()[len(marker):]:
+            return None, True
+    return fence, False
 
 
 @dataclass
@@ -31,7 +49,6 @@ class PageEntry:
     title: str
     repo_path: str
     summary: str
-    part_num: int
     staged_path: str
     exists: bool = True
     see: str = ""
@@ -99,10 +116,6 @@ def derive_staged_path(repo_path: str) -> str:
     return clean
 
 
-def has_outline(src_root: Path, lang: str) -> bool:
-    return (src_root / OUTLINE_FILES[lang]).is_file()
-
-
 def parse_outline(src_root: Path, lang: str) -> Outline:
     """Parse one outline. Missing files are recorded, not rejected: see
     check_files for the rules that apply to them."""
@@ -136,7 +149,6 @@ def parse_text(text: str, lang: str, exists: Callable[[str], bool]) -> Outline:
             title=title.strip(),
             repo_path=repo_path.strip(),
             summary=summary,
-            part_num=part_num,
             # The front page is intro.html in every book.
             staged_path="intro.md" if part_num == 0 else derive_staged_path(repo_path.strip()),
             exists=exists(repo_path.strip()),
@@ -210,18 +222,30 @@ def parse_text(text: str, lang: str, exists: Callable[[str], bool]) -> Outline:
 
 def check_shape(ja: Outline, en: Outline) -> None:
     """Fail unless both outlines have the same parts, chapters and number of
-    entries in the same order."""
+    entries in the same order, and entries at the same position derive the
+    same path inside their books. The second rule catches two entries listed
+    in a different order in one outline."""
     if ja.shape() != en.shape():
         lines = ["docs/OUTLINE.md and docs/OUTLINE.en.md differ in shape:"]
         for lang, outline in (("ja", ja), ("en", en)):
             for number, pages, chapters in outline.shape():
                 lines.append(f"  {lang}: Part {number}: {pages} pages, chapters {chapters}")
         raise ValueError("\n".join(lines))
+    pairs = [*zip(ja.pages(), en.pages()), *zip(ja.chapters(), en.chapters())]
+    mismatched = [
+        f"  {a.staged_path} ({getattr(a, 'repo_path', a.title)}) <-> "
+        f"{b.staged_path} ({getattr(b, 'repo_path', b.title)})"
+        for a, b in pairs if a.staged_path != b.staged_path
+    ]
+    if mismatched:
+        raise ValueError(
+            "docs/OUTLINE.md and docs/OUTLINE.en.md pair entries with different book paths:\n"
+            + "\n".join(mismatched)
+        )
 
 
 def check_files(outlines: dict[str, Outline]) -> None:
-    """A missing file is allowed only when the other language has the page.
-    With a single outline every file must exist."""
+    """A missing file is allowed only when the other language has the page."""
     columns = list(zip(*(o.pages() for o in outlines.values())))
     for row in columns:
         if not any(page.exists for page in row):

@@ -41,8 +41,10 @@ Install `jq` first. The script installs the latest release, or the version given
 curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/install_xdperf.sh | sudo bash
 
 # a specific version
-curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/install_xdperf.sh | sudo bash -s -- --version v0.5.3
+curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/install_xdperf.sh | sudo bash -s -- --version vX.Y.Z
 ```
+
+Replace `vX.Y.Z` with a version from the [releases page](https://github.com/takehaya/xdperf/releases).
 
 To build from source, see [For Developers](../../README.md#for-developers) in the repository README.
 
