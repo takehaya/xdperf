@@ -129,7 +129,7 @@ in [TCP and mixed modes](#tcp-and-mixed-modes).
 | `--plugin-config` | `--cfg` | No | - | Plugin configuration in JSON format |
 | `--plugin-config-path` | `--cfgpath` | No | - | Path to JSON configuration file |
 | `--debugmode` | `-D` | No | `0` | Debug level (0: off, 1: on, 2: verbose) |
-| `--infinite` | - | No | `false` | Enable infinite mode for maximum throughput |
+| `--infinite` | - | No | `false` | Send until interrupted, at maximum speed unless the plugin sets a schedule |
 | `--batch-size` | - | No | `256` | Syscall batch size tuning |
 | `--otlp-endpoint` | - | No | - | OTLP gRPC endpoint (`host:port`) to export metrics. Empty to disable |
 | `--otlp-interval` | - | No | `10s` | OTLP metrics export interval |
@@ -211,7 +211,7 @@ Finite TCP-only sets can omit both; sets containing packets require one.
 
 **Note**: When `--infinite` is set, `--count` specifies the number of packet pools (packet templates) instead of total packets to send.
 
-For finite packet mode, the total is preserved across workers and PPS batches, including any remainder in the final batch.
+For finite packet mode, the total is preserved across workers and, in TCP and mixed runs with `--pps`, across PPS batches, including any remainder in the final batch.
 This count guarantee applies when no signals are delivered during transmission.
 If a signal interrupts a BPF run, the underlying library may retry the batch after sending some packets, exceeding the requested count; cancellation can also stop transmission before the budget is exhausted.
 Mixed TCP enforces the frame budget in BPF, including batch retries. Duration/signal drain and abort can send closing frames outside the budget (see above).
@@ -256,6 +256,10 @@ If not specified, packets are sent at maximum speed.
 
 Packet-only runs space packets evenly: with several workers, each sends every Nth packet of one common schedule.
 Workers wait inside the XDP program, so each uses a full CPU even at a low rate; only gaps above 200 ms are spent asleep.
+Each worker ends its `bpf_prog_run` call about once a second and enters a new one, so that the kernel's RCU grace periods can complete; the workers do this at different times.
+A call ends right after a packet that is followed by a gap of about 0.4 ms or more (0.3 ms must be left when the departure is seen), which covers the renewal (about 0.25 ms). When the schedule has no such gap, the packets due during the renewal leave late (one after another, or with `late_policy: "shift"` the schedule moves).
+A worker that is alone in its call (a run with one worker, or the other workers asleep in a long gap) uses a helper thread on a spare CPU for the renewal; without a spare CPU each renewal pauses sending for 10 to 30 ms.
+On a kernel with lazy or full preemption, anything else on the host that changes the XDP dispatcher during the run can pause the workers for about a second each time (longer when several changes follow each other): an XDP attach or detach, another xdperf run starting or ending, or one that enters `bpf_prog_run` repeatedly (`--infinite`, TCP or mixed). Do not run those beside a scheduled run on such a kernel.
 A run starts about 100 ms after setup, which leaves time to enter `bpf_prog_run`.
 For bursts, Poisson arrivals or other patterns, let the plugin return a schedule; see [Departure times](../plugins/README.md#departure-times).
 To check the actual spacing, see the [measurement guide](ja/tx_schedule_measurement.md) (Japanese).
@@ -458,6 +462,7 @@ CPS uses the load-period snapshot divided by `load_seconds`, excluding establish
 `mixed` contains the existing dispatch, packet/TCP TX, RX reply, and RX diagnostic counters.
 For `--tcp-server`, `tcp_server` contains its final counters, including `accepted`, `closed`, `closed_implicit`, `active`, `bytes` (received payload), and errors; the top-level packet counters and rates are zero because this mode uses a separate statistics map.
 `pacing` is included for packet-only runs with `--pps` or a plugin schedule. `late_mean_ns` and `late_max_ns` compare each packet's release in XDP with its scheduled time; delays in the driver, the NIC and on the wire are not included.
+`pacing.late_overflow` is present and true only when the sum of the delays reached its limit (a run far above the rate it can reach); `late_mean_ns` is then a lower bound.
 `nic` is included when the packet client uses `--show-nic-stats`, with the same interface-wide counters as its final log.
 Sections that do not apply are omitted; zero counters within a section are included.
 
@@ -490,13 +495,13 @@ sudo xdperf run --device eth0 --count 100 --debugmode 1
 
 #### `--infinite`
 
-Enable infinite mode for maximum throughput. In this mode, packets are sent continuously at maximum speed until interrupted with Ctrl-C.
+Enable infinite mode. In this mode, packets are sent continuously until interrupted with Ctrl-C: at maximum speed, or at the times of the plugin's schedule when it returns one.
 
 **Constraints:**
 - Requires `--send` mode (enabled by default)
 - Requires `--count` to specify the packet pool size
 - Cannot be used with `--duration`
-- `--pps` is ignored (always runs at max speed)
+- `--pps` is ignored when the plugin sets no schedule; a plugin schedule still applies and paces the run (and rejects `--pps`)
 
 ```shell
 # Infinite mode with 10k packet pool and 4 parallel threads
