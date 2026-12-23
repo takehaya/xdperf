@@ -316,7 +316,7 @@ struct tcp_srv_key {            // (内側 4-tuple + テナント識別子)。IP
     __u32 encap_id;             // VNI / TEID / MPLS ラベル / VLAN 対
     __u16 port;
     __u16 local_port;           // 複数ポート待ち受け時にポート単位で分離
-    __u32 encap_kind;           // enum tcp_srv_encap_kind (0=裸/単一VLAN)
+    __u32 encap_kind;           // enum tcp_srv_encap_kind (0=裸/設定VLAN一致)
 };
 
 enum tcp_srv_state { TS_SYN_RCVD = 1, TS_ESTABLISHED, TS_LAST_ACK };
@@ -367,7 +367,7 @@ TCP の再送に委ねる。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` 
    `dport` が `listen_ports` ビットマップに立っているかのどれかが外れたら XDP_PASS。ここを通ったパケットは絶対に PASS しない。
 2. IP の申告長 (IPv4 `tot_len` / IPv6 `payload_len`) がフレームに収まり、TCP ヘッダ長 (`doff`) が IP の申告長に収まること、
    および TCP オプション長 (WS / TSopt) が正当であることを確認する。外れたら状態を変えずに DROP (`bad_len++`)。フレーム末尾の Ethernet パディングは許す。
-3. キー = (saddr, sport, daddr, dport) で `tcp_srv_flow_map` を引く。
+3. キー = (saddr, sport, daddr, dport, encap_kind, encap_id) で `tcp_srv_flow_map` を引く。
 
    | 受信 | エントリ | 処理 | 応答 |
    |---|---|---|---|

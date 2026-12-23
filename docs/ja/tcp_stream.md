@@ -160,8 +160,8 @@ veth やコンテナで VLAN を使う場合、この指定は事実上必須で
 
 指定時は、その VID のタグ付きフレームとタグなしフレームを受け付け、タグなしで届いたフレームへの応答にはタグを押し戻します。
 挿入するタグの PCP は `--tcp-vlan-pcp` (既定 0) で指定し、自動設定する広告 MSS からはタグの 4 バイトを引きます。
-VID 未指定 (0) では、タグ付きフレームは XDP_PASS でカーネルへ渡します。
-指定できる VID は 1 つで、`--tcp-tunnel` 未指定時は QinQ / 802.1ad を扱いません（`--tcp-tunnel` 指定時は QinQ や VXLAN/GENEVE/GTP-U/stateless GRE/IPIP/単一ラベル MPLS の内側 TCP にそのまま折り返し応答し、テナント識別子ごとにフローを分離します）。
+VID 未指定 (0) では、`--tcp-tunnel` 未指定時にタグ付きフレームを XDP_PASS でカーネルへ渡します（`--tcp-tunnel` 指定時は単一 VLAN・QinQ の両タグがフレーム内にある場合に応答します）。
+指定できる VID は 1 つで、`--tcp-tunnel` 未指定時は QinQ / 802.1ad を扱いません（`--tcp-tunnel` 指定時は QinQ や VXLAN [UDP 4789] / GENEVE [UDP 6081, オプション最大 64B] / GTP-U [UDP 2152] / stateless GRE / IPIP・SIT / 単一ラベル MPLS の内側 TCP にそのまま折り返し応答し、VNI・TEID・MPLS ラベル・VLAN 対でフローを分離します）。
 
 相手の設定を変えられる場合は、送信側で `ethtool -K <dev> txvlan off` としてタグをフレーム内に入れる方法もあります (レスポンダ側の VID 指定は必要です)。
 送信側 (`tcpflow.go` などのプラグイン) の VLAN は、経路が 802.1Q の子を通れば自動で付き、それ以外は `base_packet` で指定します。

@@ -35,7 +35,7 @@ A required option such as `--device` can be supplied through its environment var
 
 Values use the same formats and validation as CLI flags, including count/PPS suffixes and Go durations.
 Set booleans to `true` or `false`; a CLI flag such as `--recv=false` overrides an environment value of `true`.
-Explicit `--tcp-mss`, `--tcp-rto`, `--tcp-vlan-id`, or `--tcp-vlan-pcp` requires `--tcp-server`, including when supplied through `XDPERF_TCP_*`.
+Explicit `--tcp-mss`, `--tcp-rto`, `--tcp-vlan-id`, `--tcp-vlan-pcp`, or `--tcp-tunnel` requires `--tcp-server`, including when supplied through `XDPERF_TCP_*`.
 Even explicit zero or default values are rejected without the responder.
 
 ```shell

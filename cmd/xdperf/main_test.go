@@ -30,6 +30,7 @@ func TestTCPResponderOnlyFlags(t *testing.T) {
 	for flag, values := range map[string][]string{
 		"tcp-mss": {"0", "1000"}, "tcp-rto": {"0s", "200ms"},
 		"tcp-vlan-id": {"0", "110"}, "tcp-vlan-pcp": {"0", "3"},
+		"tcp-tunnel": {"false", "true"},
 	} {
 		for _, value := range values {
 			t.Run(flag+"="+value, func(t *testing.T) {

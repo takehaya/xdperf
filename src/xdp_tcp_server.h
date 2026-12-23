@@ -477,10 +477,12 @@ __noinline int tcp_srv_parse_tunnel(struct xdp_md *ctx)
         goto parse_inner_eth;
     }
     if (udport == 6081) {
-        // GENEVE (RFC 8926): preserve options verbatim (bounded <= 64B)
+        // GENEVE (RFC 8926): preserve options verbatim (bounded <= 64B so LCO shim fits <= 160B)
         if ((h[0] >> 6) != 0 || h[1] || h[7])
             return 0;
         __u32 opt_bytes = (__u32)(h[0] & 0x3f) * 4;
+        if (opt_bytes > 64)
+            return 0;
         proto = ((__u16)h[2] << 8) | h[3];
         rep->encap_kind = TCP_SRV_ENCAP_GENEVE;
         rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
@@ -1100,7 +1102,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
         // Clamp advertised MSS dynamically for outer tunnel overhead against device MTU.
         if (cfg->tunnel && cfg->mtu > 0) {
             __u32 overhead = (l4_off - rep->outer_l3_off) + TCP_HDR_LEN;
-            if (rep->outer_vlans >= 2 || (cfg->vlan_id && !tagged && rep->outer_vlans >= 1))
+            if (rep->outer_vlans >= 2)
                 overhead += 4;
             if (cfg->mtu < overhead + 64) {
                 st->bad_len++;
