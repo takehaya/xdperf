@@ -139,6 +139,26 @@ show-trace_pipe: ## show trace_pipe
 examples: build ## Run veth-based end-to-end example scenarios (requires sudo)
 	sudo -E ./examples/run_all.sh
 
+## Docs site:
+.PHONY: site-image site site-local
+SITE_IMAGE ?= xdperf-site:bookworm
+# Extra flags for docs/website/build.py, e.g. SITE_BUILD_FLAGS=--strict.
+SITE_BUILD_FLAGS ?=
+
+site-image: ## Build the Docker image for the mdBook documentation site
+	docker build --platform linux/amd64 -f docs/website/Dockerfile -t "$(SITE_IMAGE)" docs/website
+
+site: site-image ## Build the documentation site into out/site/ in Docker (MDBOOK_SITE_URL sets the URL path)
+	@mkdir -p out
+	docker run --rm --network none --user "$$(id -u):$$(id -g)" \
+	  -e MDBOOK_SITE_URL \
+	  -v "$(CURDIR):/work:ro" \
+	  -v "$(CURDIR)/out:/work/out" \
+	  "$(SITE_IMAGE)" python3 docs/website/build.py $(SITE_BUILD_FLAGS)
+
+site-local: ## Build the documentation site into out/site/ using a local mdbook
+	python3 docs/website/build.py $(SITE_BUILD_FLAGS)
+
 ## VM Lab:
 .PHONY: vmlab-image vmlab-up vmlab-demo vmlab-down vmlab-clean
 VMLAB := ./scripts/vmlab/vmlab.sh
