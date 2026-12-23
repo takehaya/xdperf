@@ -17,6 +17,8 @@ func TestScheduleConfig(t *testing.T) {
 	for _, c := range []ScheduleConfig{
 		{Pattern: "typo"}, {Pattern: "burst"}, {Pattern: "poisson"}, {Pattern: "poisson", PPS: math.NaN()},
 		{Pattern: "poisson", PPS: 1, Length: MaxScheduleGaps + 1},
+		{Pattern: "gaps"}, {Pattern: "gaps", GapsNS: []uint64{0, 0}}, {Pattern: "constant"},
+		{Pattern: "burst", BurstSize: 4},
 	} {
 		if _, err := c.Build(); err == nil {
 			t.Errorf("%+v: no error", c)

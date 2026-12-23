@@ -20,6 +20,13 @@ const (
 
 	// LatePolicyShift moves the rest of the schedule later, so a stall never
 	// causes a burst. The average rate drops instead.
+	//
+	// Each worker shifts only its own share of the schedule: when a worker is
+	// later than its own gap, its next packet leaves one such gap after the
+	// late one. When a stall
+	// delays several workers at once, they all restart from about the same
+	// moment and can then release their packets together. The intended spacing
+	// is kept only with one worker (--parallelism 1).
 	LatePolicyShift LatePolicy = "shift"
 )
 
@@ -103,6 +110,9 @@ func (c ScheduleConfig) Build() (*TxSchedule, error) {
 		}
 		s, err = PoissonSchedule(c.PPS, n, c.Seed)
 	case "gaps":
+		if len(c.GapsNS) == 0 || len(c.GapsNS) > MaxScheduleGaps {
+			return nil, fmt.Errorf("gaps_ns has %d entries, want 1..%d", len(c.GapsNS), MaxScheduleGaps)
+		}
 		s = &TxSchedule{GapsNS: c.GapsNS}
 	default:
 		return nil, fmt.Errorf("unknown schedule pattern %q", c.Pattern)
@@ -110,6 +120,18 @@ func (c ScheduleConfig) Build() (*TxSchedule, error) {
 	if err != nil {
 		return nil, err
 	}
+	if allZero(s.GapsNS) {
+		return nil, fmt.Errorf("schedule gaps are all zero; omit the schedule to send at maximum speed")
+	}
 	s.LatePolicy = c.LatePolicy
 	return s, nil
+}
+
+func allZero(gaps []uint64) bool {
+	for _, g := range gaps {
+		if g != 0 {
+			return false
+		}
+	}
+	return true
 }

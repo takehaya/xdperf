@@ -76,7 +76,7 @@ list repeats and holds 1 to 131072 entries of at most one hour each. A new
 pattern is a new list; the XDP program does not change. The Go SDK builds common
 ones: `guest.ConstantSchedule`, `guest.BurstSchedule` and `guest.PoissonSchedule`.
 
-- **Falling behind:** `late_policy: "catch_up"` (default) keeps the original times, so overdue packets leave back to back and the average rate holds. `"shift"` moves the rest of the schedule later instead of bursting.
+- **Falling behind:** `late_policy: "catch_up"` (default) keeps the original times, so overdue packets leave back to back and the average rate holds. `"shift"` moves the rest of the schedule later instead of bursting. Each worker shifts only its own share: after a stall that delays all workers, they restart at about the same time and can release their packets together. `shift` therefore keeps the intended spacing only with one worker (`--parallelism 1`).
 - **Pairing gaps with packets:** the list and the packet pool cycle independently. For a trace replay, use one worker and make both the same length.
 - **Limits:** a schedule cannot be combined with `--pps`, `--duration` or TCP flow variants.
 
