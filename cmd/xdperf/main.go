@@ -230,6 +230,11 @@ func newApp(version string) *cli.App {
 			Value:  1,
 			Usage:  "TCP responder: ACK every N in-order data segments (PSH/FIN/out-of-order are always acked)",
 		},
+		cli.BoolFlag{
+			Name:   "tcp-tunnel",
+			EnvVar: "XDPERF_TCP_TUNNEL",
+			Usage:  "TCP responder: accept and reply inside symmetric outer tunnels (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, single-label MPLS)",
+		},
 		cli.StringFlag{
 			Name:   "otlp-attributes",
 			EnvVar: "XDPERF_OTLP_ATTRIBUTES",
@@ -312,6 +317,7 @@ func ParseArgs(ctx *cli.Context) (xdperf.Config, error) {
 	c.TCPListen = ctx.String("tcp-listen")
 	c.TCPMaxConns = ctx.Int("tcp-max-conns")
 	c.TCPAckEvery = ctx.Int("tcp-ack-every")
+	c.TCPTunnel = ctx.Bool("tcp-tunnel")
 	c.TCPSweepAfter = ctx.Duration("tcp-sweep-after")
 
 	// Parse count
@@ -335,7 +341,7 @@ func ParseArgs(ctx *cli.Context) (xdperf.Config, error) {
 		c.LoggerConfig.Verbose = 1
 	}
 
-	for _, flag := range []string{"tcp-mss", "tcp-rto", "tcp-vlan-id", "tcp-vlan-pcp"} {
+	for _, flag := range []string{"tcp-mss", "tcp-rto", "tcp-vlan-id", "tcp-vlan-pcp", "tcp-tunnel"} {
 		if !c.TCPServer && ctx.IsSet(flag) {
 			return xdperf.Config{}, fmt.Errorf("--%s requires --tcp-server", flag)
 		}

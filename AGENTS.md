@@ -116,7 +116,7 @@ Cソースは`src/`に配置:
 - `xdp_tcp_decap.h`：VXLAN、GENEVE、SRv6、GTP-U、GRE、IPIP、MPLSの受信解析。
 - `xdp_tcp_template_ext.h`、`xdp_tcp_timestamp.h`、`xdp_tcp_payload.h`：Timestampsと繰り返しペイロードを扱う拡張経路。
 - `xdp_mixed_rx_stats.h`：混合RXの未照合理由と不正TCPを分類する。ロード時の診断ブロック追加は `pkg/coreelf/mixed_rx.go` が担当する。
-- `xdp_tcp_server.h` — XDP TCP レスポンダ `xdp_rx_tcp_server` (`--tcp-server`) と `tcp_srv_reply_inplace`。複数ポート待ち受けビットマップ・RFC 7323 Timestamps / PAWS を持ち、フロー状態は `tcp_srv_flow_map` (LRU_HASH、相手の IP・ポートと自分の IP・ポートがキー、エントリ単位の `busy` atomic trylock で直列化)。
+- `xdp_tcp_server.h` — XDP TCP レスポンダ `xdp_rx_tcp_server` (`--tcp-server`、オンデマンド遅延ロード) と `tcp_srv_reply_inner` / `tcp_srv_reply_outer`。複数ポート待ち受けビットマップ・RFC 7323 Timestamps / PAWS・`--tcp-tunnel` 対称カプセル化応答 (QinQ/VXLAN/GENEVE/GTP-U/GRE/IPIP/MPLS、外側 IPv6 UDP LCO) を持ち、フロー状態は `tcp_srv_flow_map` (LRU_HASH、内側 4-tuple + `encap_kind`/`encap_id` がキー、エントリ単位の `busy` atomic trylock で直列化)。
 
 コンパイルはDocker (`Dockerfile.bpf`) 経由でclang → bpf2go → `pkg/coreelf/bpf_bpf{el,eb}.go`を生成。Cソース変更後: `make bpf-gen`。
 

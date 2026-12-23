@@ -10,12 +10,15 @@
 // There is no timer: SYN-ACK and FIN+ACK are retransmitted only when the
 // peer retransmits its SYN / FIN (reactive, like dperf's server side). Flow
 // state lives in an LRU hash keyed by (peer address, peer port, local
-// address, local port); stale entries are evicted by the LRU or recycled by a
-// new SYN from the same peer. Concurrent packets for the same flow across
-// multiple RX queues are serialized by a non-blocking per-flow atomic trylock
-// (busy): a colliding packet is dropped (busy_drops++) rather than spinning in
-// NAPI, letting TCP retransmission recover cleanly. See docs/ja/design_xdp_tcp.md
-// section 12.
+// address, local port, encap kind, encap id); stale entries are evicted by
+// the LRU or recycled by a new SYN from the same peer. Concurrent packets for
+// the same flow across multiple RX queues are serialized by a non-blocking
+// per-flow atomic trylock (busy): a colliding packet is dropped (busy_drops++)
+// rather than spinning in NAPI, letting TCP retransmission recover cleanly.
+// With --tcp-tunnel enabled, symmetric outer envelopes (QinQ, VXLAN, GENEVE,
+// GTP-U, stateless GRE, IPIP/SIT, single-label MPLS) are parsed and rewritten
+// in place; asymmetric tunnels (SRv6, stateful GRE, GTP-U ext, multi-MPLS)
+// pass to the kernel via XDP_PASS. See docs/ja/design_xdp_tcp.md section 12.
 
 #include <linux/errno.h>
 #include "xdp_tcp.h"
@@ -23,6 +26,9 @@
 #define TCP_SRV_DEFAULT_MAX_FLOWS 262144
 #define TCP_TS_OPT_LEN 12                        // NOP(2) + TS(10)
 #define TCP_SRV_PAWS_IDLE_NS 2073600000000000ULL // 24 days (RFC 7323 5.5)
+#define TCP_SRV_MAX_L3_OFF 216
+#define TCP_SRV_MAX_L4_OFF 256
+#define TCP_SRV_MAX_UDP_SHIM 160
 
 enum tcp_srv_state {
     TS_SYN_RCVD = 1, // SYN-ACK sent, waiting for the third ACK
@@ -30,13 +36,26 @@ enum tcp_srv_state {
     TS_LAST_ACK, // peer FIN received, our FIN+ACK sent, waiting for its ACK
 };
 
-struct tcp_srv_key {
-    __u32 addr[4];    // peer address, network byte order; IPv4 in addr[0]
-    __u32 local[4];   // our address (the listen address may be a wildcard)
-    __u16 port;       // peer port, host byte order
-    __u16 local_port; // our listen port, host byte order
+enum tcp_srv_encap_kind {
+    TCP_SRV_ENCAP_NONE = 0,
+    TCP_SRV_ENCAP_VLAN = 1,
+    TCP_SRV_ENCAP_MPLS = 2,
+    TCP_SRV_ENCAP_IPIP = 3,
+    TCP_SRV_ENCAP_GRE = 4,
+    TCP_SRV_ENCAP_VXLAN = 5,
+    TCP_SRV_ENCAP_GENEVE = 6,
+    TCP_SRV_ENCAP_GTPU = 7,
 };
-_Static_assert(sizeof(struct tcp_srv_key) == 36, "tcp_srv_key size");
+
+struct tcp_srv_key {
+    __u32 addr[4];    // inner peer address, network byte order; IPv4 in addr[0]
+    __u32 local[4];   // inner local address (listen address may be wildcard)
+    __u32 encap_id;   // tenant discriminator (VNI / TEID / MPLS label / VLANs)
+    __u16 port;       // inner peer port, host byte order
+    __u16 local_port; // inner listen port, host byte order
+    __u32 encap_kind; // enum tcp_srv_encap_kind
+};
+_Static_assert(sizeof(struct tcp_srv_key) == 44, "tcp_srv_key size");
 
 struct tcp_srv_flow {
     __u32 busy; // atomic trylock: 0 = idle, 1 = held (kept 1 on delete)
@@ -80,11 +99,14 @@ static __always_inline __u32 tcp_srv_ts_clock(struct tcp_srv_flow *f, __u64 now)
 
 struct tcp_srv_cfg {
     __u16 vlan_id;
-    __u16 mss; // advertised in SYN-ACK
+    __u16 mss; // advertised in SYN-ACK (clamped dynamically in tunnel mode)
+    __u16 mtu; // device MTU for dynamic tunnel MSS clamping (0 = no extra clamp)
     __u8 vlan_pcp;
-    __u8 ip_version;          // 4 or 6
-    __u8 ack_every;           // ACK every N in-order data segments (>= 1)
-    __u8 any_addr;            // 1 = accept any destination address of the family
+    __u8 ip_version; // inner IP version: 4 or 6
+    __u8 ack_every;  // ACK every N in-order data segments (>= 1)
+    __u8 any_addr;   // 1 = accept any inner destination address of the family
+    __u8 tunnel;     // 1 = accept and reply inside symmetric outer tunnels
+    __u8 pad;
     __u32 listen_ip[4];       // network byte order; IPv4 in [0]
     __u32 listen_ports[2048]; // 65536-bit bitmap of listening TCP ports (host order)
 };
@@ -116,9 +138,8 @@ struct tcp_srv_stats {
     __u64 paws_drops;     // segments rejected by RFC 7323 PAWS check
 };
 
-// Reply parameters passed via per-CPU scratch map to the global helper
-// tcp_srv_reply_inplace so the verifier checks reply building once instead
-// of once per branch reaching send:.
+// Reply parameters and parsed tunnel envelope metadata passed via per-CPU
+// scratch map to global helpers so the verifier checks each helper once.
 enum tcp_srv_opt_kind {
     TCP_SRV_OPT_NONE = 0,   // 20B TCP header
     TCP_SRV_OPT_SYN = 1,    // 28B: MSS(4) + NOP/WS(4)
@@ -131,7 +152,6 @@ struct tcp_srv_reply {
     __u32 ack;
     __u32 tsval;
     __u32 tsecr;
-    __u32 l3_off;
     __u16 mss;
     __u16 vlan_id;
     __u8 flags;
@@ -143,7 +163,32 @@ struct tcp_srv_reply {
     __u8 opt_ws;     // scratch output from tcp_srv_parse_opts
     __u8 opt_has_ts; // scratch output from tcp_srv_parse_opts
     __u32 opt_tsval; // scratch output from tcp_srv_parse_opts
-    __u32 pad;
+
+    // Parsed envelope metadata (all offsets relative to ctx->data)
+    __u32 outer_l3_off;  // offset right after outer Ethernet + outer VLAN(s)
+    __u32 outer_udp_off; // 0 if no outer UDP tunnel
+    __u32 gtpu_off;      // 0 if not GTP-U
+    __u32 mpls_off;      // 0 if not MPLS
+    __u32 inner_eth_off; // 0 if no inner Ethernet
+    __u32 l3_off;        // inner IP header offset
+    __u32 l4_off;        // inner TCP header offset
+    __u32 ip_end;        // end of inner IP datagram
+    __u32 inner_limit;   // enclosing tunnel or frame end bound for inner IP
+    __u32 payload_len;   // inner IP payload length (before subtracting TCP hl)
+    __u32 encap_id;      // tenant discriminator
+    __u32 encap_kind;    // enum tcp_srv_encap_kind
+    __u32 src_ip[4];     // inner peer IP (network byte order)
+    __u32 dst_ip[4];     // inner local IP (network byte order)
+    __u64 outer_pseudo;  // outer IPv6 saddr+daddr 16-bit sum for LCO
+    __u64 inner_pseudo;  // inner IP saddr+daddr 16-bit sum for LCO
+    __u32 hdr_len;       // full reply frame length (before push_vlan)
+    __u8 outer_ip_ver;   // 0 (no outer IP), 4, or 6
+    __u8 tagged;         // 1 if configured outer vlan_id was present
+    __u8 outer_vlans;    // number of outer VLAN tags present in frame (0..2)
+    __u8 reply_tcp_len;  // inner TCP header (+ options) length written by reply helper
+    struct tcp_srv_key key;
+    struct tcp_srv_flow new_flow;
+    __u8 scratch[64]; // per-CPU header rewrite scratch (keeps BPF stack small)
 };
 
 struct {
@@ -187,7 +232,7 @@ __noinline int tcp_srv_parse_opts(struct xdp_md *ctx, __u32 l4_off, __u32 doff)
     rep->opt_ws = 0xFF;
     rep->opt_has_ts = 0;
     rep->opt_tsval = 0;
-    if (l4_off > TCP_MAX_L4_OFF || doff < 5 || doff > 15)
+    if (l4_off > TCP_SRV_MAX_L4_OFF || doff < 5 || doff > 15)
         return -1;
     __u32 off = l4_off + TCP_HDR_LEN;
     __u32 end = l4_off + doff * 4;
@@ -226,12 +271,366 @@ __noinline int tcp_srv_parse_opts(struct xdp_md *ctx, __u32 l4_off, __u32 doff)
     return 0;
 }
 
-// Rewrites the frame in place using parameters in tcp_srv_reply_map[0]:
-// MACs / IPs / ports swapped, TCP header + constant-size options (20/28/32/40B)
-// written, payload removed, IP length / IPv4 header checksum / TCP checksum
-// recomputed. Strict order: adjust_tail -> write headers/options -> adjust_head
-// (push stripped 802.1Q tag) last. Global function so it is verified once.
-__noinline int tcp_srv_reply_inplace(struct xdp_md *ctx)
+// Parse outer symmetric tunnel envelope and inner IP header into
+// tcp_srv_reply_map[0] when --tcp-tunnel is enabled. Global function so
+// tunnel parsing is verified once. Returns 1 if inner IP matches cfg, else 0.
+__noinline int tcp_srv_parse_tunnel(struct xdp_md *ctx)
+{
+    __u32 zero = 0;
+    struct tcp_srv_cfg *cfg = bpf_map_lookup_elem(&tcp_srv_cfg_map, &zero);
+    struct tcp_srv_reply *rep = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
+    if (!cfg || !rep)
+        return 0;
+
+    rep->outer_l3_off = 0;
+    rep->outer_udp_off = 0;
+    rep->gtpu_off = 0;
+    rep->mpls_off = 0;
+    rep->inner_eth_off = 0;
+    rep->l3_off = 0;
+    rep->l4_off = 0;
+    rep->ip_end = 0;
+    rep->inner_limit = 0;
+    rep->payload_len = 0;
+    rep->encap_id = 0;
+    rep->encap_kind = TCP_SRV_ENCAP_NONE;
+    rep->outer_ip_ver = 0;
+    rep->tagged = 0;
+    rep->outer_vlans = 0;
+
+    __u32 frame_len = (__u32)((void *)(long)ctx->data_end - (void *)(long)ctx->data);
+    __u32 limit = frame_len;
+    __u8 h[40];
+    if (frame_len < 14 || bpf_xdp_load_bytes(ctx, 0, h, 14) < 0)
+        return 0;
+
+    __u16 proto = ((__u16)h[12] << 8) | h[13];
+    __u32 off = 14;
+    __u16 outer_vid = 0;
+    __u16 inner_vid = 0;
+    __u8 vlan_cnt = 0;
+
+    if (cfg->vlan_id) {
+        if (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
+            if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
+                return 0;
+            __u16 vid = (((__u16)h[0] << 8) | h[1]) & 0x0FFF;
+            if (vid != cfg->vlan_id)
+                return 0;
+            outer_vid = vid;
+            proto = ((__u16)h[2] << 8) | h[3];
+            off += 4;
+            rep->tagged = 1;
+            vlan_cnt = 1;
+            if (proto == ETH_P_8021Q) {
+                if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
+                    return 0;
+                inner_vid = (((__u16)h[0] << 8) | h[1]) & 0x0FFF;
+                proto = ((__u16)h[2] << 8) | h[3];
+                off += 4;
+                vlan_cnt = 2;
+            }
+        }
+        // Untagged while vlan_id is configured: tag stripped by driver/veth.
+    } else {
+        if (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
+            if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
+                return 0;
+            outer_vid = (((__u16)h[0] << 8) | h[1]) & 0x0FFF;
+            proto = ((__u16)h[2] << 8) | h[3];
+            off += 4;
+            vlan_cnt = 1;
+            if (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
+                if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
+                    return 0;
+                inner_vid = (((__u16)h[0] << 8) | h[1]) & 0x0FFF;
+                proto = ((__u16)h[2] << 8) | h[3];
+                off += 4;
+                vlan_cnt = 2;
+            }
+        }
+    }
+    if (proto == ETH_P_8021Q || proto == ETH_P_8021AD)
+        return 0;
+
+    rep->outer_l3_off = off;
+    rep->outer_vlans = vlan_cnt;
+    __u32 vlan_encap_id = ((__u32)outer_vid << 12) | inner_vid;
+
+    if (proto == ETH_P_MPLS_UC) {
+        if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
+            return 0;
+        if (!(h[2] & 1)) // multi-label MPLS is asymmetric/unsupported: XDP_PASS
+            return 0;
+        __u32 label = ((__u32)h[0] << 12) | ((__u32)h[1] << 4) | (h[2] >> 4);
+        rep->mpls_off = off;
+        rep->encap_kind = TCP_SRV_ENCAP_MPLS;
+        rep->encap_id = label;
+        off += 4;
+        if (off >= limit || bpf_xdp_load_bytes(ctx, off, h, 1) < 0)
+            return 0;
+        __u8 ver = h[0] >> 4;
+        if (ver == 4)
+            proto = ETH_P_IP;
+        else if (ver == 6)
+            proto = ETH_P_IPV6;
+        else
+            return 0;
+        goto parse_inner_ip;
+    }
+
+    // Check first IP header: either bare/VLAN inner TCP or outer tunnel IP.
+    __u8 next = 0;
+    if (proto == ETH_P_IP) {
+        if (off + 20 > limit || bpf_xdp_load_bytes(ctx, off, h, 20) < 0)
+            return 0;
+        if (h[0] != 0x45 || (h[6] & 0x3f) || h[7])
+            return 0;
+        next = h[9];
+        if (next == IPPROTO_TCP) {
+            if (vlan_cnt > 0 && !(cfg->vlan_id && vlan_cnt == 1)) {
+                rep->encap_kind = TCP_SRV_ENCAP_VLAN;
+                rep->encap_id = vlan_encap_id;
+            }
+            goto parse_inner_ip;
+        }
+        __u32 tot = ((__u32)h[2] << 8) | h[3];
+        if (tot < 20 || off + tot > limit)
+            return 0;
+        rep->outer_ip_ver = 4;
+        limit = off + tot;
+        off += 20;
+    } else if (proto == ETH_P_IPV6) {
+        if (off + 40 > limit || bpf_xdp_load_bytes(ctx, off, h, 40) < 0)
+            return 0;
+        if ((h[0] >> 4) != 6)
+            return 0;
+        next = h[6];
+        if (next == IPPROTO_TCP) {
+            if (vlan_cnt > 0 && !(cfg->vlan_id && vlan_cnt == 1)) {
+                rep->encap_kind = TCP_SRV_ENCAP_VLAN;
+                rep->encap_id = vlan_encap_id;
+            }
+            goto parse_inner_ip;
+        }
+        __u32 plen = ((__u32)h[4] << 8) | h[5];
+        if (off + 40 + plen > limit)
+            return 0;
+        rep->outer_ip_ver = 6;
+        limit = off + 40 + plen;
+        off += 40;
+    } else {
+        return 0;
+    }
+
+    // Outer tunnel protocol dispatch (asymmetric SRv6 / stateful GRE / GTP ext -> XDP_PASS).
+    if (next == IPPROTO_IPIP) {
+        rep->encap_kind = TCP_SRV_ENCAP_IPIP;
+        rep->encap_id = vlan_encap_id;
+        proto = ETH_P_IP;
+        goto parse_inner_ip;
+    }
+    if (next == IPPROTO_IPV6) {
+        rep->encap_kind = TCP_SRV_ENCAP_IPIP;
+        rep->encap_id = vlan_encap_id;
+        proto = ETH_P_IPV6;
+        goto parse_inner_ip;
+    }
+    if (next == IPPROTO_GRE) {
+        if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
+            return 0;
+        // Stateless GRE only (no checksum, key, sequence, or routing bits).
+        if (h[0] != 0 || h[1] != 0)
+            return 0;
+        proto = ((__u16)h[2] << 8) | h[3];
+        off += 4;
+        rep->encap_kind = TCP_SRV_ENCAP_GRE;
+        rep->encap_id = vlan_encap_id;
+        if (proto == 0x6558)
+            goto parse_inner_eth;
+        if (proto == ETH_P_IP || proto == ETH_P_IPV6)
+            goto parse_inner_ip;
+        return 0;
+    }
+    if (next != IPPROTO_UDP)
+        return 0;
+
+    if (off + 8 > limit || bpf_xdp_load_bytes(ctx, off, h, 8) < 0)
+        return 0;
+    __u16 udport = ((__u16)h[2] << 8) | h[3];
+    __u32 ulen = ((__u32)h[4] << 8) | h[5];
+    if (ulen < 16 || off + ulen > limit)
+        return 0;
+    rep->outer_udp_off = off;
+    limit = off + ulen;
+    off += 8;
+
+    if (off + 8 > limit || bpf_xdp_load_bytes(ctx, off, h, 8) < 0)
+        return 0;
+    if (udport == 4789) {
+        // VXLAN (RFC 7348)
+        if (h[0] != 0x08 || h[1] || h[2] || h[3] || h[7])
+            return 0;
+        rep->encap_kind = TCP_SRV_ENCAP_VXLAN;
+        rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
+        off += 8;
+        goto parse_inner_eth;
+    }
+    if (udport == 6081) {
+        // GENEVE (RFC 8926): preserve options verbatim (bounded <= 64B)
+        if ((h[0] >> 6) != 0 || h[1] || h[7])
+            return 0;
+        __u32 opt_bytes = (__u32)(h[0] & 0x3f) * 4;
+        proto = ((__u16)h[2] << 8) | h[3];
+        rep->encap_kind = TCP_SRV_ENCAP_GENEVE;
+        rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
+        off += 8 + opt_bytes;
+        if (off > limit || off > 176)
+            return 0;
+        if (proto == 0x6558)
+            goto parse_inner_eth;
+        if (proto == ETH_P_IP || proto == ETH_P_IPV6)
+            goto parse_inner_ip;
+        return 0;
+    }
+    if (udport == 2152) {
+        // GTP-U G-PDU without extension headers, seq, or N-PDU (flags == 0x30)
+        if (h[0] != 0x30 || h[1] != 0xff)
+            return 0;
+        __u32 gtp_len = ((__u32)h[2] << 8) | h[3];
+        if (off + 8 + gtp_len > limit)
+            return 0;
+        rep->gtpu_off = off;
+        rep->encap_kind = TCP_SRV_ENCAP_GTPU;
+        rep->encap_id = ((__u32)h[4] << 24) | ((__u32)h[5] << 16) | ((__u32)h[6] << 8) | h[7];
+        limit = off + 8 + gtp_len;
+        off += 8;
+        if (off >= limit || bpf_xdp_load_bytes(ctx, off, h, 1) < 0)
+            return 0;
+        __u8 ver = h[0] >> 4;
+        if (ver == 4)
+            proto = ETH_P_IP;
+        else if (ver == 6)
+            proto = ETH_P_IPV6;
+        else
+            return 0;
+        goto parse_inner_ip;
+    }
+    return 0;
+
+parse_inner_eth:
+    if (off > 192 || off + 14 > limit || bpf_xdp_load_bytes(ctx, off, h, 14) < 0)
+        return 0;
+    rep->inner_eth_off = off;
+    proto = ((__u16)h[12] << 8) | h[13];
+    off += 14;
+    if (proto == ETH_P_8021Q) {
+        if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
+            return 0;
+        proto = ((__u16)h[2] << 8) | h[3];
+        off += 4;
+    }
+
+parse_inner_ip:
+    if (off > TCP_SRV_MAX_L3_OFF)
+        return 0;
+    if (cfg->ip_version == 4) {
+        if (proto != ETH_P_IP || off + 20 > limit || bpf_xdp_load_bytes(ctx, off, h, 20) < 0)
+            return 0;
+        if (h[0] != 0x45 || h[9] != IPPROTO_TCP || (h[6] & 0x3f) || h[7])
+            return 0;
+        __u32 saddr, daddr;
+        __builtin_memcpy(&saddr, h + 12, 4);
+        __builtin_memcpy(&daddr, h + 16, 4);
+        if (!cfg->any_addr && daddr != cfg->listen_ip[0])
+            return 0;
+        rep->src_ip[0] = saddr;
+        rep->src_ip[1] = rep->src_ip[2] = rep->src_ip[3] = 0;
+        rep->dst_ip[0] = daddr;
+        rep->dst_ip[1] = rep->dst_ip[2] = rep->dst_ip[3] = 0;
+        __u32 tot = ((__u32)h[2] << 8) | h[3];
+        rep->l3_off = off;
+        rep->l4_off = off + 20;
+        rep->ip_end = off + tot;
+        rep->inner_limit = limit;
+        rep->payload_len = tot >= 20 ? tot - 20 : 0;
+        return 1;
+    }
+    if (proto != ETH_P_IPV6 || off + 40 > limit || bpf_xdp_load_bytes(ctx, off, h, 40) < 0)
+        return 0;
+    if ((h[0] >> 4) != 6 || h[6] != IPPROTO_TCP)
+        return 0;
+    __u32 src6[4], dst6[4];
+    __builtin_memcpy(src6, h + 8, 16);
+    __builtin_memcpy(dst6, h + 24, 16);
+    if (!cfg->any_addr && (dst6[0] != cfg->listen_ip[0] || dst6[1] != cfg->listen_ip[1] || dst6[2] != cfg->listen_ip[2] ||
+                           dst6[3] != cfg->listen_ip[3]))
+        return 0;
+    __builtin_memcpy(rep->src_ip, src6, 16);
+    __builtin_memcpy(rep->dst_ip, dst6, 16);
+    __u32 plen = ((__u32)h[4] << 8) | h[5];
+    rep->l3_off = off;
+    rep->l4_off = off + 40;
+    rep->ip_end = off + 40 + plen;
+    rep->inner_limit = limit;
+    rep->payload_len = plen;
+    return 1;
+}
+
+// Compute and write outer IPv6 UDP checksum in O(1) via Local Checksum Offload
+// (LCO). Because the inner TCP segment is already finalized with a valid
+// checksum, its 16-bit sum equals tcp_csum_fold(inner_pseudo + IPPROTO_TCP +
+// tcp_len). Global function so bare and IPv4 paths never verify this loop.
+__noinline int tcp_srv_outer_udp6_lco(struct xdp_md *ctx, __u32 outer_udp_off, __u32 l4_off, __u32 tcp_len)
+{
+    __u32 zero = 0;
+    struct tcp_srv_reply *r = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
+    if (!r)
+        return -1;
+    if (outer_udp_off > 100 || l4_off > TCP_SRV_MAX_L4_OFF + 4 || l4_off < outer_udp_off + 8 || tcp_len > 4096)
+        return -1;
+    __u32 shim_len = l4_off - outer_udp_off;
+    if (shim_len > TCP_SRV_MAX_UDP_SHIM)
+        return -1;
+
+    __u8 *data = (void *)(long)ctx->data;
+    void *end = (void *)(long)ctx->data_end;
+    __u32 udp_len = shim_len + tcp_len;
+    __u64 sum = r->outer_pseudo + IPPROTO_UDP + udp_len;
+    __u16 inner = tcp_csum_fold(r->inner_pseudo + IPPROTO_TCP + tcp_len);
+    if (shim_len & 1)
+        inner = (inner >> 8) | (inner << 8);
+    sum += inner;
+
+#pragma unroll
+    for (int j = 0; j < TCP_SRV_MAX_UDP_SHIM; j += 2) {
+        if ((__u32)j < shim_len) {
+            __u32 at = outer_udp_off + (__u32)j;
+            asm volatile("" : "+r"(at));
+            at &= 255;
+            if ((void *)(data + at + 1) > end)
+                return -1;
+            __u16 word = (__u16)data[at] << 8;
+            if ((__u32)j + 1 < shim_len) {
+                if ((void *)(data + at + 2) > end)
+                    return -1;
+                word |= data[at + 1];
+            }
+            sum += word;
+        }
+    }
+    __u16 check = tcp_csum_fold(sum);
+    __u8 cb[2];
+    put_be16(cb, check ? check : 0xffff);
+    if (bpf_xdp_store_bytes(ctx, outer_udp_off + 6, cb, 2) < 0)
+        return -1;
+    return 0;
+}
+
+// Rewrites the inner IP + TCP headers in place using tcp_srv_reply_map[0]
+// (adjust_tail -> inner IP swap/len/csum -> inner TCP 20/28/32/40B header).
+// Global function using per-CPU scratch buffer to keep cumulative stack small.
+__noinline int tcp_srv_reply_inner(struct xdp_md *ctx)
 {
     __u32 zero = 0;
     struct tcp_srv_reply *r = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
@@ -241,7 +640,7 @@ __noinline int tcp_srv_reply_inplace(struct xdp_md *ctx)
     __u32 l3_off = r->l3_off;
     __u8 ip_version = r->ip_version;
     __u8 opt_kind = r->opt_kind;
-    if ((l3_off != 14 && l3_off != 18) || (ip_version != 4 && ip_version != 6) || opt_kind > TCP_SRV_OPT_SYN_TS)
+    if (l3_off > TCP_SRV_MAX_L3_OFF || (ip_version != 4 && ip_version != 6) || opt_kind > TCP_SRV_OPT_SYN_TS)
         return -1;
 
     __u32 opt_len = 0;
@@ -253,12 +652,14 @@ __noinline int tcp_srv_reply_inplace(struct xdp_md *ctx)
         opt_len = TCP_SYN_OPT_LEN + TCP_TS_OPT_LEN;
 
     __u32 tcp_len = TCP_HDR_LEN + opt_len;
-    __u32 l4_off = l3_off + (ip_version == 4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr));
+    __u32 inner_ip_hdr = (ip_version == 4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr));
+    __u32 l4_off = l3_off + inner_ip_hdr;
+    if (l4_off > TCP_SRV_MAX_L4_OFF)
+        return -1;
     __u32 hdr_len = l4_off + tcp_len;
 
-    // Ports first: the frame is truncated below, but the TCP header survives.
-    __u8 ports[4];
-    if (bpf_xdp_load_bytes(ctx, l4_off, ports, sizeof(ports)) < 0)
+    // Ports first into scratch[40..43]: the frame is truncated below, but TCP survives.
+    if (bpf_xdp_load_bytes(ctx, l4_off, r->scratch + 40, 4) < 0)
         return -1;
 
     void *data = (void *)(long)ctx->data;
@@ -267,123 +668,215 @@ __noinline int tcp_srv_reply_inplace(struct xdp_md *ctx)
     if (cur_len != hdr_len) {
         if (bpf_xdp_adjust_tail(ctx, (int)hdr_len - (int)cur_len) < 0)
             return -1;
-        data = (void *)(long)ctx->data;
-        data_end = (void *)(long)ctx->data_end;
     }
 
-    struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end)
-        return -1;
-    {
-        __u8 tmp[ETH_ALEN];
-        __builtin_memcpy(tmp, eth->h_dest, ETH_ALEN);
-        __builtin_memcpy(eth->h_dest, eth->h_source, ETH_ALEN);
-        __builtin_memcpy(eth->h_source, tmp, ETH_ALEN);
-    }
-
-    __u64 tsum = IPPROTO_TCP + tcp_len;
+    // Rewrite inner IP header in scratch[0..39] and compute inner TCP pseudo-header sum.
+    __u64 inner_pseudo = 0;
     if (ip_version == 4) {
-        struct iphdr *iph = data + l3_off;
-        if ((void *)(iph + 1) > data_end)
+        if (bpf_xdp_load_bytes(ctx, l3_off, r->scratch, 20) < 0)
             return -1;
-        __be32 t = iph->saddr;
-        iph->saddr = iph->daddr;
-        iph->daddr = t;
-        iph->tot_len = bpf_htons(sizeof(*iph) + tcp_len);
-        iph->ttl = 64;
-        iph->check = 0;
+        __builtin_memcpy(r->scratch + 44, r->scratch + 12, 4);
+        __builtin_memcpy(r->scratch + 12, r->scratch + 16, 4);
+        __builtin_memcpy(r->scratch + 16, r->scratch + 44, 4);
+        put_be16(r->scratch + 2, sizeof(struct iphdr) + tcp_len);
+        r->scratch[8] = 64; // TTL
+        r->scratch[10] = r->scratch[11] = 0;
         __u64 isum = 0;
-        __u16 *w = (__u16 *)iph;
-#pragma unroll
-        for (int i = 0; i < 10; i++)
-            isum += bpf_ntohs(w[i]);
-        iph->check = bpf_htons(tcp_csum_fold(isum));
-#pragma unroll
-        for (int i = 6; i < 10; i++) // saddr + daddr
-            tsum += bpf_ntohs(w[i]);
-    } else {
-        struct ipv6hdr *ip6h = data + l3_off;
-        if ((void *)(ip6h + 1) > data_end)
+        SUM16_BUF(isum, r->scratch, 20);
+        put_be16(r->scratch + 10, tcp_csum_fold(isum));
+        SUM16_BUF(inner_pseudo, r->scratch + 12, 8);
+        if (bpf_xdp_store_bytes(ctx, l3_off, r->scratch, 20) < 0)
             return -1;
-        struct in6_addr t = ip6h->saddr;
-        ip6h->saddr = ip6h->daddr;
-        ip6h->daddr = t;
-        ip6h->payload_len = bpf_htons(tcp_len);
-        ip6h->hop_limit = 64;
-        __u16 *w = (__u16 *)ip6h;
-#pragma unroll
-        for (int i = 4; i < 20; i++) // saddr + daddr
-            tsum += bpf_ntohs(w[i]);
+    } else {
+        if (bpf_xdp_load_bytes(ctx, l3_off, r->scratch, 40) < 0)
+            return -1;
+        __builtin_memcpy(r->scratch + 44, r->scratch + 8, 16);
+        __builtin_memcpy(r->scratch + 8, r->scratch + 24, 16);
+        __builtin_memcpy(r->scratch + 24, r->scratch + 44, 16);
+        put_be16(r->scratch + 4, tcp_len);
+        r->scratch[7] = 64; // hop_limit
+        SUM16_BUF(inner_pseudo, r->scratch + 8, 32);
+        if (bpf_xdp_store_bytes(ctx, l3_off, r->scratch, 40) < 0)
+            return -1;
     }
 
-    __u8 th[TCP_HDR_LEN + TCP_SYN_OPT_LEN + TCP_TS_OPT_LEN] = {0};
-    th[0] = ports[2]; // source <- received destination
-    th[1] = ports[3];
-    th[2] = ports[0];
-    th[3] = ports[1];
-    put_be32(th + 4, r->seq);
-    put_be32(th + 8, r->ack);
-    th[12] = (__u8)((tcp_len / 4) << 4);
-    th[13] = r->flags;
-    put_be16(th + 14, 65535);
+    __u64 tsum = inner_pseudo + IPPROTO_TCP + tcp_len;
+    __builtin_memset(r->scratch, 0, 40);
+    r->scratch[0] = r->scratch[42]; // source <- received destination
+    r->scratch[1] = r->scratch[43];
+    r->scratch[2] = r->scratch[40];
+    r->scratch[3] = r->scratch[41];
+    put_be32(r->scratch + 4, r->seq);
+    put_be32(r->scratch + 8, r->ack);
+    r->scratch[12] = (__u8)((tcp_len / 4) << 4);
+    r->scratch[13] = r->flags;
+    put_be16(r->scratch + 14, 65535);
     if (opt_kind == TCP_SRV_OPT_SYN || opt_kind == TCP_SRV_OPT_SYN_TS) {
-        th[20] = 2; // MSS
-        th[21] = 4;
-        put_be16(th + 22, r->mss);
+        r->scratch[20] = 2; // MSS
+        r->scratch[21] = 4;
+        put_be16(r->scratch + 22, r->mss);
         if (r->wscale != 0xFF) {
-            th[24] = 1; // NOP
-            th[25] = 3; // Window scale
-            th[26] = 3;
-            th[27] = r->wscale;
+            r->scratch[24] = 1; // NOP
+            r->scratch[25] = 3; // Window scale
+            r->scratch[26] = 3;
+            r->scratch[27] = r->wscale;
         } else {
-            th[24] = 1;
-            th[25] = 1;
-            th[26] = 1;
-            th[27] = 1;
+            r->scratch[24] = 1;
+            r->scratch[25] = 1;
+            r->scratch[26] = 1;
+            r->scratch[27] = 1;
         }
     }
     if (opt_kind == TCP_SRV_OPT_TS) {
-        th[20] = 1; // NOP
-        th[21] = 1; // NOP
-        th[22] = 8; // Timestamps
-        th[23] = 10;
-        put_be32(th + 24, r->tsval);
-        put_be32(th + 28, r->tsecr);
+        r->scratch[20] = 1; // NOP
+        r->scratch[21] = 1; // NOP
+        r->scratch[22] = 8; // Timestamps
+        r->scratch[23] = 10;
+        put_be32(r->scratch + 24, r->tsval);
+        put_be32(r->scratch + 28, r->tsecr);
     } else if (opt_kind == TCP_SRV_OPT_SYN_TS) {
-        th[28] = 1; // NOP
-        th[29] = 1; // NOP
-        th[30] = 8; // Timestamps
-        th[31] = 10;
-        put_be32(th + 32, r->tsval);
-        put_be32(th + 36, r->tsecr);
+        r->scratch[28] = 1; // NOP
+        r->scratch[29] = 1; // NOP
+        r->scratch[30] = 8; // Timestamps
+        r->scratch[31] = 10;
+        put_be32(r->scratch + 32, r->tsval);
+        put_be32(r->scratch + 36, r->tsecr);
     }
-    SUM16_BUF(tsum, th, sizeof(th)); // unused trailing bytes are zero
-    put_be16(th + 16, tcp_csum_fold(tsum));
+    SUM16_BUF(tsum, r->scratch, 40); // unused trailing bytes are zero
+    put_be16(r->scratch + 16, tcp_csum_fold(tsum));
 
     long store_err;
     if (opt_kind == TCP_SRV_OPT_SYN_TS)
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, th, 40);
+        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 40);
     else if (opt_kind == TCP_SRV_OPT_TS)
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, th, 32);
+        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 32);
     else if (opt_kind == TCP_SRV_OPT_SYN)
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, th, 28);
+        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 28);
     else
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, th, 20);
+        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 20);
     if (store_err < 0)
         return -1;
+
+    r->inner_pseudo = inner_pseudo;
+    r->reply_tcp_len = (__u8)tcp_len;
+    r->hdr_len = hdr_len;
+    return 0;
+}
+
+// Rewrites outer Ethernet MACs and any symmetric outer tunnel headers (inner
+// Ethernet MACs, MPLS TTL, GTP-U length, outer IPv4/IPv6, outer UDP length &
+// zero check), then pushes a stripped outer 802.1Q tag LAST. Called after
+// tcp_srv_reply_inner returns to keep cumulative BPF stack well under 512B.
+__noinline int tcp_srv_reply_outer(struct xdp_md *ctx)
+{
+    __u32 zero = 0;
+    struct tcp_srv_reply *r = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
+    if (!r)
+        return -1;
+
+    __u32 outer_l3_off = r->outer_l3_off;
+    __u32 hdr_len = r->hdr_len;
+    __u32 tcp_len = r->reply_tcp_len;
+    __u32 inner_ip_hdr = (r->ip_version == 4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr));
+    if (outer_l3_off > 22)
+        return -1;
+
+    // Swap outer Ethernet MACs.
+    if (bpf_xdp_load_bytes(ctx, 0, r->scratch, 12) < 0)
+        return -1;
+    __builtin_memcpy(r->scratch + 12, r->scratch + 6, 6);
+    __builtin_memcpy(r->scratch + 18, r->scratch, 6);
+    if (bpf_xdp_store_bytes(ctx, 0, r->scratch + 12, 12) < 0)
+        return -1;
+
+    // Swap inner Ethernet MACs for L2 tunnels (VXLAN, GENEVE TEB, GRE TEB).
+    __u32 inner_eth_off = r->inner_eth_off;
+    if (inner_eth_off != 0) {
+        if (inner_eth_off > 192)
+            return -1;
+        if (bpf_xdp_load_bytes(ctx, inner_eth_off, r->scratch, 12) < 0)
+            return -1;
+        __builtin_memcpy(r->scratch + 12, r->scratch + 6, 6);
+        __builtin_memcpy(r->scratch + 18, r->scratch, 6);
+        if (bpf_xdp_store_bytes(ctx, inner_eth_off, r->scratch + 12, 12) < 0)
+            return -1;
+    }
+
+    // Update MPLS TTL (preserve label, TC, BOS).
+    __u32 mpls_off = r->mpls_off;
+    if (mpls_off != 0) {
+        if (mpls_off > 22)
+            return -1;
+        r->scratch[0] = 64;
+        if (bpf_xdp_store_bytes(ctx, mpls_off + 3, r->scratch, 1) < 0)
+            return -1;
+    }
+
+    // Update GTP-U payload length (inner IP total length) at gtpu_off + 2 (= udp_off + 10).
+    __u32 gtpu_off = r->gtpu_off;
+    if (gtpu_off != 0) {
+        if (gtpu_off > 136)
+            return -1;
+        put_be16(r->scratch, inner_ip_hdr + tcp_len);
+        if (bpf_xdp_store_bytes(ctx, gtpu_off + 2, r->scratch, 2) < 0)
+            return -1;
+    }
+
+    // Rewrite outer IP header (for IP-in-IP, GRE, VXLAN, GENEVE, GTP-U).
+    __u64 outer_pseudo = 0;
+    __u8 outer_ip_ver = r->outer_ip_ver;
+    if (outer_ip_ver == 4) {
+        if (bpf_xdp_load_bytes(ctx, outer_l3_off, r->scratch, 20) < 0)
+            return -1;
+        __builtin_memcpy(r->scratch + 44, r->scratch + 12, 4);
+        __builtin_memcpy(r->scratch + 12, r->scratch + 16, 4);
+        __builtin_memcpy(r->scratch + 16, r->scratch + 44, 4);
+        put_be16(r->scratch + 2, hdr_len - outer_l3_off);
+        r->scratch[8] = 64; // TTL
+        r->scratch[10] = r->scratch[11] = 0;
+        __u64 osum = 0;
+        SUM16_BUF(osum, r->scratch, 20);
+        put_be16(r->scratch + 10, tcp_csum_fold(osum));
+        if (bpf_xdp_store_bytes(ctx, outer_l3_off, r->scratch, 20) < 0)
+            return -1;
+    } else if (outer_ip_ver == 6) {
+        if (bpf_xdp_load_bytes(ctx, outer_l3_off, r->scratch, 40) < 0)
+            return -1;
+        __builtin_memcpy(r->scratch + 44, r->scratch + 8, 16);
+        __builtin_memcpy(r->scratch + 8, r->scratch + 24, 16);
+        __builtin_memcpy(r->scratch + 24, r->scratch + 44, 16);
+        put_be16(r->scratch + 4, hdr_len - (outer_l3_off + 40));
+        r->scratch[7] = 64; // hop_limit
+        SUM16_BUF(outer_pseudo, r->scratch + 8, 32);
+        if (bpf_xdp_store_bytes(ctx, outer_l3_off, r->scratch, 40) < 0)
+            return -1;
+        r->outer_pseudo = outer_pseudo;
+    }
+
+    // Rewrite outer UDP header: preserve sport/dport, zero check (IPv6 LCO runs after return).
+    __u32 outer_udp_off = r->outer_udp_off;
+    if (outer_udp_off != 0) {
+        if (outer_udp_off > 96 || hdr_len < outer_udp_off + 8)
+            return -1;
+        if (bpf_xdp_load_bytes(ctx, outer_udp_off, r->scratch, 8) < 0)
+            return -1;
+        put_be16(r->scratch + 4, hdr_len - outer_udp_off);
+        r->scratch[6] = r->scratch[7] = 0;
+        if (bpf_xdp_store_bytes(ctx, outer_udp_off, r->scratch, 8) < 0)
+            return -1;
+    }
 
     if (r->push_vlan) {
         // Re-insert the 802.1Q tag the receive path stripped.
         if (bpf_xdp_adjust_head(ctx, -(int)sizeof(struct vlan_hdr)) < 0)
             return -1;
-        data = (void *)(long)ctx->data;
-        data_end = (void *)(long)ctx->data_end;
+        void *data = (void *)(long)ctx->data;
+        void *data_end = (void *)(long)ctx->data_end;
         if (data + sizeof(struct ethhdr) + sizeof(struct vlan_hdr) > data_end)
             return -1;
         __u8 *p = data;
-        __u8 macs[2 * ETH_ALEN];
-        __builtin_memcpy(macs, p + sizeof(struct vlan_hdr), sizeof(macs));
-        __builtin_memcpy(p, macs, sizeof(macs));
+        __builtin_memcpy(r->scratch, p + sizeof(struct vlan_hdr), 2 * ETH_ALEN);
+        __builtin_memcpy(p, r->scratch, 2 * ETH_ALEN);
         struct vlan_hdr *vh = data + 2 * ETH_ALEN + 2;
         __u16 *tpid = data + 2 * ETH_ALEN;
         *tpid = bpf_htons(ETH_P_8021Q);
@@ -404,104 +897,135 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
     if (!cfg || !st || !rep)
         return XDP_PASS;
 
-    void *data = (void *)(long)ctx->data;
-    void *data_end = (void *)(long)ctx->data_end;
-    struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end)
-        return XDP_PASS;
-
-    __u16 proto = eth->h_proto;
-    __u32 l3_off = sizeof(*eth);
+    __builtin_memset(&rep->key, 0, sizeof(rep->key));
+    __u32 l3_off = 0;
+    __u32 l4_off = 0;
+    __u32 payload_len = 0;
+    __u32 ip_end = 0;
+    __u32 inner_limit = 0;
     __u8 tagged = 0;
-    if (cfg->vlan_id) {
-        if (proto == bpf_htons(ETH_P_8021Q)) {
-            struct vlan_hdr *vh = data + l3_off;
-            if ((void *)(vh + 1) > data_end)
+
+    if (cfg->tunnel) {
+        if (!tcp_srv_parse_tunnel(ctx))
+            return XDP_PASS;
+        l3_off = rep->l3_off;
+        l4_off = rep->l4_off;
+        ip_end = rep->ip_end;
+        inner_limit = rep->inner_limit;
+        payload_len = rep->payload_len;
+        tagged = rep->tagged;
+        __builtin_memcpy(rep->key.addr, rep->src_ip, 16);
+        __builtin_memcpy(rep->key.local, rep->dst_ip, 16);
+        rep->key.encap_id = rep->encap_id;
+        rep->key.encap_kind = rep->encap_kind;
+    } else {
+        void *data = (void *)(long)ctx->data;
+        void *data_end = (void *)(long)ctx->data_end;
+        struct ethhdr *eth = data;
+        if ((void *)(eth + 1) > data_end)
+            return XDP_PASS;
+
+        __u16 proto = eth->h_proto;
+        l3_off = sizeof(*eth);
+        if (cfg->vlan_id) {
+            if (proto == bpf_htons(ETH_P_8021Q)) {
+                struct vlan_hdr *vh = data + l3_off;
+                if ((void *)(vh + 1) > data_end)
+                    return XDP_PASS;
+                if ((bpf_ntohs(vh->h_vlan_TCI) & 0x0FFF) != cfg->vlan_id)
+                    return XDP_PASS;
+                proto = vh->h_vlan_encapsulated_proto;
+                l3_off += sizeof(*vh);
+                tagged = 1;
+            } else if (proto == bpf_htons(ETH_P_8021AD)) {
                 return XDP_PASS;
-            if ((bpf_ntohs(vh->h_vlan_TCI) & 0x0FFF) != cfg->vlan_id)
-                return XDP_PASS;
-            proto = vh->h_vlan_encapsulated_proto;
-            l3_off += sizeof(*vh);
-            tagged = 1;
-        } else if (proto == bpf_htons(ETH_P_8021AD)) {
+            }
+            // Untagged while a VLAN is configured: tag stripped by the driver
+            // or carried in skb metadata; accept on L3/L4 match, push it back
+            // on the reply via tcp_srv_reply_outer.
+        } else if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
             return XDP_PASS;
         }
-        // Untagged while a VLAN is configured: tag stripped by the driver or
-        // carried in skb metadata; accept on the L3/L4 match, push it back on
-        // the reply via tcp_srv_reply_inplace.
-    } else if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
-        return XDP_PASS;
+
+        inner_limit = (__u32)(data_end - data);
+        if (cfg->ip_version == 4) {
+            if (proto != bpf_htons(ETH_P_IP))
+                return XDP_PASS;
+            struct iphdr *iph = data + l3_off;
+            if ((void *)(iph + 1) > data_end)
+                return XDP_PASS;
+            if (iph->ihl != 5 || iph->protocol != IPPROTO_TCP)
+                return XDP_PASS;
+            if (!cfg->any_addr && iph->daddr != cfg->listen_ip[0])
+                return XDP_PASS;
+            // Any fragment, including the first one (MF set, offset 0): no
+            // reassembly here, so it is not a complete segment.
+            if ((bpf_ntohs(iph->frag_off) & 0x3FFF) != 0)
+                return XDP_PASS;
+            rep->key.addr[0] = iph->saddr;
+            rep->key.local[0] = iph->daddr;
+            l4_off = l3_off + sizeof(*iph);
+            __u32 tot = bpf_ntohs(iph->tot_len);
+            ip_end = l3_off + tot;
+            payload_len = tot >= sizeof(*iph) ? tot - sizeof(*iph) : 0;
+        } else {
+            if (proto != bpf_htons(ETH_P_IPV6))
+                return XDP_PASS;
+            struct ipv6hdr *ip6h = data + l3_off;
+            if ((void *)(ip6h + 1) > data_end)
+                return XDP_PASS;
+            if (ip6h->nexthdr != IPPROTO_TCP)
+                return XDP_PASS;
+            if (!cfg->any_addr &&
+                (ip6h->daddr.in6_u.u6_addr32[0] != cfg->listen_ip[0] || ip6h->daddr.in6_u.u6_addr32[1] != cfg->listen_ip[1] ||
+                 ip6h->daddr.in6_u.u6_addr32[2] != cfg->listen_ip[2] || ip6h->daddr.in6_u.u6_addr32[3] != cfg->listen_ip[3]))
+                return XDP_PASS;
+            rep->key.addr[0] = ip6h->saddr.in6_u.u6_addr32[0];
+            rep->key.addr[1] = ip6h->saddr.in6_u.u6_addr32[1];
+            rep->key.addr[2] = ip6h->saddr.in6_u.u6_addr32[2];
+            rep->key.addr[3] = ip6h->saddr.in6_u.u6_addr32[3];
+            rep->key.local[0] = ip6h->daddr.in6_u.u6_addr32[0];
+            rep->key.local[1] = ip6h->daddr.in6_u.u6_addr32[1];
+            rep->key.local[2] = ip6h->daddr.in6_u.u6_addr32[2];
+            rep->key.local[3] = ip6h->daddr.in6_u.u6_addr32[3];
+            l4_off = l3_off + sizeof(*ip6h);
+            payload_len = bpf_ntohs(ip6h->payload_len);
+            ip_end = l4_off + payload_len;
+        }
+        rep->outer_l3_off = l3_off;
+        rep->outer_udp_off = 0;
+        rep->gtpu_off = 0;
+        rep->mpls_off = 0;
+        rep->inner_eth_off = 0;
+        rep->outer_ip_ver = 0;
+        rep->outer_vlans = tagged;
+        rep->l3_off = l3_off;
+        rep->l4_off = l4_off;
     }
 
-    struct tcp_srv_key key = {0};
-    __u32 l4_off;
-    __u32 payload_len;
-    __u32 ip_end; // end of the IP datagram as declared by its header
-    if (cfg->ip_version == 4) {
-        if (proto != bpf_htons(ETH_P_IP))
-            return XDP_PASS;
-        struct iphdr *iph = data + l3_off;
-        if ((void *)(iph + 1) > data_end)
-            return XDP_PASS;
-        if (iph->ihl != 5 || iph->protocol != IPPROTO_TCP)
-            return XDP_PASS;
-        if (!cfg->any_addr && iph->daddr != cfg->listen_ip[0])
-            return XDP_PASS;
-        // Any fragment, including the first one (MF set, offset 0): no
-        // reassembly here, so it is not a complete segment.
-        if ((bpf_ntohs(iph->frag_off) & 0x3FFF) != 0)
-            return XDP_PASS;
-        key.addr[0] = iph->saddr;
-        key.local[0] = iph->daddr;
-        l4_off = l3_off + sizeof(*iph);
-        __u32 tot = bpf_ntohs(iph->tot_len);
-        ip_end = l3_off + tot;
-        payload_len = tot >= sizeof(*iph) ? tot - sizeof(*iph) : 0;
-    } else {
-        if (proto != bpf_htons(ETH_P_IPV6))
-            return XDP_PASS;
-        struct ipv6hdr *ip6h = data + l3_off;
-        if ((void *)(ip6h + 1) > data_end)
-            return XDP_PASS;
-        if (ip6h->nexthdr != IPPROTO_TCP)
-            return XDP_PASS;
-        if (!cfg->any_addr &&
-            (ip6h->daddr.in6_u.u6_addr32[0] != cfg->listen_ip[0] || ip6h->daddr.in6_u.u6_addr32[1] != cfg->listen_ip[1] ||
-             ip6h->daddr.in6_u.u6_addr32[2] != cfg->listen_ip[2] || ip6h->daddr.in6_u.u6_addr32[3] != cfg->listen_ip[3]))
-            return XDP_PASS;
-        key.addr[0] = ip6h->saddr.in6_u.u6_addr32[0];
-        key.addr[1] = ip6h->saddr.in6_u.u6_addr32[1];
-        key.addr[2] = ip6h->saddr.in6_u.u6_addr32[2];
-        key.addr[3] = ip6h->saddr.in6_u.u6_addr32[3];
-        key.local[0] = ip6h->daddr.in6_u.u6_addr32[0];
-        key.local[1] = ip6h->daddr.in6_u.u6_addr32[1];
-        key.local[2] = ip6h->daddr.in6_u.u6_addr32[2];
-        key.local[3] = ip6h->daddr.in6_u.u6_addr32[3];
-        l4_off = l3_off + sizeof(*ip6h);
-        payload_len = bpf_ntohs(ip6h->payload_len);
-        ip_end = l4_off + payload_len;
-    }
-
-    struct tcphdr *th = data + l4_off;
-    if ((void *)(th + 1) > data_end)
+    if (l4_off > TCP_SRV_MAX_L4_OFF)
         return XDP_PASS;
-    __u16 dport = bpf_ntohs(th->dest);
+    if (bpf_xdp_load_bytes(ctx, l4_off, rep->scratch, TCP_HDR_LEN) < 0)
+        return XDP_PASS;
+
+    __u16 sport = ((__u16)rep->scratch[0] << 8) | rep->scratch[1];
+    __u16 dport = ((__u16)rep->scratch[2] << 8) | rep->scratch[3];
     if (!(cfg->listen_ports[(dport >> 5) & 2047] & (1U << (dport & 31))))
         return XDP_PASS;
-    key.port = bpf_ntohs(th->source);
-    key.local_port = dport;
+    rep->key.port = sport;
+    rep->key.local_port = dport;
 
     // From here on the packet is ours: never XDP_PASS (the kernel has no
     // socket on this port and would answer with RST).
-    __u32 seq = bpf_ntohl(th->seq);
-    __u32 ack = bpf_ntohl(th->ack_seq);
-    __u8 flags = ((__u8 *)th)[13];
-    __u32 doff = th->doff;
+    __u32 seq = ((__u32)rep->scratch[4] << 24) | ((__u32)rep->scratch[5] << 16) | ((__u32)rep->scratch[6] << 8) | rep->scratch[7];
+    __u32 ack = ((__u32)rep->scratch[8] << 24) | ((__u32)rep->scratch[9] << 16) | ((__u32)rep->scratch[10] << 8) | rep->scratch[11];
+    __u32 doff = rep->scratch[12] >> 4;
+    __u8 flags = rep->scratch[13];
     __u32 hl = doff * 4;
-    // The declared lengths must fit in the frame (trailing Ethernet padding
-    // is fine) and leave room for the TCP header; otherwise the segment
-    // would be acked for bytes that never arrived.
-    if (hl < TCP_HDR_LEN || payload_len < hl || ip_end > (__u32)(data_end - data)) {
+    // The declared lengths must fit in the enclosing frame/tunnel (trailing
+    // Ethernet padding is fine) and leave room for the TCP header; otherwise
+    // the segment would be acked for bytes that never arrived.
+    if (hl < TCP_HDR_LEN || payload_len < hl || ip_end > inner_limit) {
         st->bad_len++;
         return XDP_DROP;
     }
@@ -521,7 +1045,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
     }
 
     __u64 now = bpf_ktime_get_ns();
-    struct tcp_srv_flow *f = bpf_map_lookup_elem(&tcp_srv_flow_map, &key);
+    struct tcp_srv_flow *f = bpf_map_lookup_elem(&tcp_srv_flow_map, &rep->key);
     if (f && !tcp_srv_trylock(f)) {
         st->busy_drops++;
         return XDP_DROP;
@@ -529,6 +1053,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
 
     __u32 r_seq = 0, r_ack = 0, r_tsval = 0, r_tsecr = 0;
     __u8 r_flags = 0, r_syn_opts = 0, r_ts_ok = 0, r_wscale = 0xFF;
+    __u16 r_mss = cfg->mss;
 
     if (flags & TCPF_RST) {
         st->rst_rcvd++;
@@ -541,7 +1066,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
         // RFC 7323 5.2: RST is never subjected to PAWS.
         if (seq == f->rcv_nxt) {
             __u8 was_est = (f->state != TS_SYN_RCVD);
-            long err = bpf_map_delete_elem(&tcp_srv_flow_map, &key);
+            long err = bpf_map_delete_elem(&tcp_srv_flow_map, &rep->key);
             if (err == 0 && was_est)
                 st->reset_est++;
             else if (err < 0 && err != -ENOENT)
@@ -571,6 +1096,19 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
             r_flags = TCPF_ACK;
             st->challenge_acks++;
             goto send;
+        }
+        // Clamp advertised MSS dynamically for outer tunnel overhead against device MTU.
+        if (cfg->tunnel && cfg->mtu > 0) {
+            __u32 overhead = (l4_off - rep->outer_l3_off) + TCP_HDR_LEN;
+            if (rep->outer_vlans >= 2 || (cfg->vlan_id && !tagged && rep->outer_vlans >= 1))
+                overhead += 4;
+            if (cfg->mtu < overhead + 64) {
+                st->bad_len++;
+                goto drop;
+            }
+            __u32 max_mss = cfg->mtu - overhead;
+            if (max_mss < r_mss)
+                r_mss = (__u16)max_mss;
         }
         if (f && f->state == TS_SYN_RCVD && f->rcv_nxt == seq + 1) {
             // Same SYN again: our SYN-ACK was lost, resend the same one. The
@@ -607,17 +1145,17 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
                 f->bytes_rcvd = 0;
                 f->last_ns = now;
             } else {
-                struct tcp_srv_flow nf = {0};
-                nf.state = TS_SYN_RCVD;
-                nf.wscale_ok = wscale_ok;
-                nf.ts_ok = ts_ok;
-                nf.iss = iss;
-                nf.snd_nxt = iss + 1;
-                nf.rcv_nxt = rcv_nxt;
-                nf.ts_recent = ts_recent;
-                nf.ts_clock = ts_clock;
-                nf.last_ns = now;
-                long err = bpf_map_update_elem(&tcp_srv_flow_map, &key, &nf, BPF_NOEXIST);
+                __builtin_memset(&rep->new_flow, 0, sizeof(rep->new_flow));
+                rep->new_flow.state = TS_SYN_RCVD;
+                rep->new_flow.wscale_ok = wscale_ok;
+                rep->new_flow.ts_ok = ts_ok;
+                rep->new_flow.iss = iss;
+                rep->new_flow.snd_nxt = iss + 1;
+                rep->new_flow.rcv_nxt = rcv_nxt;
+                rep->new_flow.ts_recent = ts_recent;
+                rep->new_flow.ts_clock = ts_clock;
+                rep->new_flow.last_ns = now;
+                long err = bpf_map_update_elem(&tcp_srv_flow_map, &rep->key, &rep->new_flow, BPF_NOEXIST);
                 if (err < 0) {
                     if (err == -EEXIST)
                         st->busy_drops++;
@@ -785,7 +1323,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
 
     if (state == TS_LAST_ACK) {
         if (ack == f->snd_nxt) {
-            long err = bpf_map_delete_elem(&tcp_srv_flow_map, &key);
+            long err = bpf_map_delete_elem(&tcp_srv_flow_map, &rep->key);
             if (err == 0)
                 st->closed++;
             else if (err < 0 && err != -ENOENT)
@@ -826,8 +1364,7 @@ send:
     rep->ack = r_ack;
     rep->tsval = r_tsval;
     rep->tsecr = r_tsecr;
-    rep->l3_off = l3_off;
-    rep->mss = cfg->mss;
+    rep->mss = r_mss;
     rep->vlan_id = cfg->vlan_id;
     rep->flags = r_flags;
     if (r_syn_opts)
@@ -838,9 +1375,18 @@ send:
     rep->ip_version = cfg->ip_version;
     rep->push_vlan = (cfg->vlan_id && !tagged) ? 1 : 0;
     rep->vlan_pcp = cfg->vlan_pcp;
-    if (tcp_srv_reply_inplace(ctx) < 0) {
+    rep->reply_tcp_len = 0;
+    if (tcp_srv_reply_inner(ctx) < 0 || tcp_srv_reply_outer(ctx) < 0) {
         st->build_errors++;
         return XDP_DROP;
+    }
+    // Called after reply helpers return to keep cumulative BPF stack <= 512.
+    if (rep->outer_udp_off && rep->outer_ip_ver == 6) {
+        __u32 shift = rep->push_vlan ? sizeof(struct vlan_hdr) : 0;
+        if (tcp_srv_outer_udp6_lco(ctx, rep->outer_udp_off + shift, rep->l4_off + shift, rep->reply_tcp_len) < 0) {
+            st->build_errors++;
+            return XDP_DROP;
+        }
     }
     return XDP_TX;
 

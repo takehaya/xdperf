@@ -221,17 +221,27 @@ func (x *Xdperf) resolveTCPListen() (*tcpListen, error) {
 }
 
 func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {
+	mtu := x.Device.MTU
+	if mtu > 65535 {
+		mtu = 65535
+	} else if mtu < 0 {
+		mtu = 0
+	}
 	cfg := coreelf.BpfTcpSrvCfg{
 		VlanId:      uint16(x.cfg.TCPVlanID),
 		VlanPcp:     uint8(x.cfg.TCPVlanPCP),
 		IpVersion:   l.ipVersion,
 		AckEvery:    uint8(x.cfg.TCPAckEvery),
 		Mss:         l.mss,
+		Mtu:         uint16(mtu),
 		ListenIp:    ipTo4Words(l.ip),
 		ListenPorts: l.ports,
 	}
 	if l.any {
 		cfg.AnyAddr = 1
+	}
+	if x.cfg.TCPTunnel {
+		cfg.Tunnel = 1
 	}
 	zero := uint32(0)
 	if err := x.bpfobjs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
@@ -444,6 +454,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Bool("any_addr", l.any),
 		zap.Uint16("mss", l.mss),
 		zap.Int("vlan_id", x.cfg.TCPVlanID),
+		zap.Bool("tunnel", x.cfg.TCPTunnel),
 		zap.Int("ack_every", x.cfg.TCPAckEvery),
 		zap.Int("max_conns", x.cfg.TCPMaxConns),
 		zap.Duration("sweep_after", x.tcpServerSweepAfter()),

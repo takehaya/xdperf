@@ -121,6 +121,7 @@ func TestValidateTCPServer(t *testing.T) {
 		{"ipv6 any", func(c *Config) { c.TCPListen = "[::]:5201" }, false},
 		{"ipv6 multiport", func(c *Config) { c.TCPListen = "[::]:80,443,8080-8083" }, false},
 		{"with duration", func(c *Config) { c.Duration = time.Second }, false},
+		{"with tunnel", func(c *Config) { c.TCPTunnel = true }, false},
 		{"swap-resp", func(c *Config) { c.SwapResp = true }, true},
 		{"flow report needs TCP variants", func(c *Config) { c.TCPFlowReport = "flows.csv" }, true},
 		{"rx-device", func(c *Config) { c.RxDevice = "eth1" }, true},

@@ -185,6 +185,52 @@ func TestBpfDeferredMixedLoad(t *testing.T) {
 	}
 }
 
+// Ordinary startup must not verify xdp_rx_tcp_server; LoadTCPServerProgram
+// loads it on demand sharing tcp_srv_flow_map with the base collection.
+func TestBpfDeferredTCPServerLoad(t *testing.T) {
+	objs, spec, err := ReadBaseCollectionWithSizes(defaultConsts(), map[string]uint32{"diff_map": 1, "tcp_srv_flow_map": 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer objs.Close()
+	if objs.XdpRxTcpServer != nil {
+		t.Fatal("xdp_rx_tcp_server loaded during base startup")
+	}
+	flowInfo, err := objs.TcpSrvFlowMap.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	flowID, _ := flowInfo.ID()
+	if err := LoadTCPServerProgram(objs, spec); err != nil {
+		t.Fatal(err)
+	}
+	if objs.XdpRxTcpServer == nil {
+		t.Fatal("xdp_rx_tcp_server is nil after LoadTCPServerProgram")
+	}
+	info, err := objs.XdpRxTcpServer.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, ok := info.MapIDs()
+	if !ok {
+		t.Fatal("missing program map IDs")
+	}
+	shared := false
+	for _, id := range ids {
+		if id == flowID {
+			shared = true
+		}
+	}
+	if !shared {
+		t.Fatal("deferred TCP responder uses a different tcp_srv_flow_map")
+	}
+	checkVerifierBudget(t, "xdp_rx_tcp_server", objs.XdpRxTcpServer, srvTCPVerifierBudget,
+		"did xdp_rx_tcp_server branch explosion exceed its verifier budget?")
+	if err := LoadTCPServerProgram(objs, spec); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // These are independently verified on every kernel in the BPF CI matrix.
 func TestBpfMixedSpecializations(t *testing.T) {
 	for name, features := range map[string]MixedProgramFeatures{

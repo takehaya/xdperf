@@ -265,6 +265,12 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to load eBPF objects: %w", err)
 	}
+	if cfg.TCPServer {
+		if err := coreelf.LoadTCPServerProgram(obj, bpfSpec, cfg.DebugMode > 0); err != nil {
+			obj.Close()
+			return nil, fmt.Errorf("failed to load TCP responder eBPF program: %w", err)
+		}
+	}
 	cleanupFnList = append(cleanupFnList, func(ctx context.Context) error {
 		return obj.Close()
 	})

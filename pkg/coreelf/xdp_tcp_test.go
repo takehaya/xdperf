@@ -79,6 +79,10 @@ func loadTCPObjsWith(t *testing.T, features MixedProgramFeatures) *BpfObjects {
 		objs.Close()
 		t.Fatal(err)
 	}
+	if err := LoadTCPServerProgram(objs, spec); err != nil {
+		objs.Close()
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { objs.Close() })
 	return objs
 }
@@ -1895,6 +1899,336 @@ func TestTcpServerRecycleClearsTimestampsAndDropsBadOpts(t *testing.T) {
 	if st := srvStats(t, objs); st.BadLen != 1 {
 		t.Fatalf("bad_len = %d, want 1", st.BadLen)
 	}
+}
+
+func setupServerTunnel(t *testing.T, objs *BpfObjects, v6 bool, mtu uint16) {
+	t.Helper()
+	cfg := BpfTcpSrvCfg{IpVersion: 4, AckEvery: 1, Mss: 1448, Mtu: mtu, Tunnel: 1, ListenIp: ipWords(ipB4)}
+	if v6 {
+		cfg.IpVersion = 6
+		cfg.Mss = 1428
+		cfg.ListenIp = ipWords(ipB6)
+	}
+	cfg.ListenPorts[testDstPort>>5] |= 1 << (testDstPort & 31)
+	zero := uint32(0)
+	if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wrapEth(dst, src net.HardwareAddr, ethType uint16, payload []byte) []byte {
+	b := make([]byte, 14+len(payload))
+	copy(b[0:6], dst)
+	copy(b[6:12], src)
+	binary.BigEndian.PutUint16(b[12:14], ethType)
+	copy(b[14:], payload)
+	return b
+}
+
+func ip4Csum(hdr []byte) uint16 {
+	var sum uint32
+	for i := 0; i < len(hdr); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(hdr[i : i+2]))
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	return ^uint16(sum)
+}
+
+func wrapIPv4(src, dst net.IP, proto uint8, payload []byte) []byte {
+	h := make([]byte, 20+len(payload))
+	h[0] = 0x45
+	binary.BigEndian.PutUint16(h[2:4], uint16(len(h)))
+	h[8] = 64
+	h[9] = proto
+	copy(h[12:16], src.To4())
+	copy(h[16:20], dst.To4())
+	binary.BigEndian.PutUint16(h[10:12], ip4Csum(h[:20]))
+	copy(h[20:], payload)
+	return h
+}
+
+func wrapIPv6(src, dst net.IP, next uint8, payload []byte) []byte {
+	h := make([]byte, 40+len(payload))
+	h[0] = 0x60
+	binary.BigEndian.PutUint16(h[4:6], uint16(len(payload)))
+	h[6] = next
+	h[7] = 64
+	copy(h[8:24], src.To16())
+	copy(h[24:40], dst.To16())
+	copy(h[40:], payload)
+	return h
+}
+
+func wrapUDP(sport, dport uint16, payload []byte) []byte {
+	u := make([]byte, 8+len(payload))
+	binary.BigEndian.PutUint16(u[0:2], sport)
+	binary.BigEndian.PutUint16(u[2:4], dport)
+	binary.BigEndian.PutUint16(u[4:6], uint16(len(u)))
+	copy(u[8:], payload)
+	return u
+}
+
+func verifyIPv6UDPCsum(t *testing.T, ip6Hdr []byte, udpSeg []byte) {
+	t.Helper()
+	got := binary.BigEndian.Uint16(udpSeg[6:8])
+	if got == 0 {
+		t.Fatal("outer IPv6 UDP checksum is 0")
+	}
+	var sum uint32
+	for i := 8; i < 40; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(ip6Hdr[i : i+2]))
+	}
+	sum += 17 // IPPROTO_UDP
+	sum += uint32(len(udpSeg))
+	for i := 0; i < len(udpSeg); i += 2 {
+		if i == 6 {
+			continue
+		}
+		var w uint16
+		if i+1 < len(udpSeg) {
+			w = binary.BigEndian.Uint16(udpSeg[i : i+2])
+		} else {
+			w = uint16(udpSeg[i]) << 8
+		}
+		sum += uint32(w)
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	want := ^uint16(sum)
+	if want == 0 {
+		want = 0xffff
+	}
+	if got != want {
+		t.Fatalf("outer IPv6 UDP checksum = %#04x, want %#04x", got, want)
+	}
+}
+
+func TestTcpServerTunnels(t *testing.T) {
+	outerSrcMAC := net.HardwareAddr{0x02, 0xaa, 0x00, 0x00, 0x00, 0x01}
+	outerDstMAC := net.HardwareAddr{0x02, 0xbb, 0x00, 0x00, 0x00, 0x02}
+	outerSrc4 := net.IP{10, 0, 0, 1}
+	outerDst4 := net.IP{10, 0, 0, 2}
+	outerSrc6 := net.ParseIP("2001:db8::1")
+	outerDst6 := net.ParseIP("2001:db8::2")
+
+	innerSyn4 := buildSeg(t, toServer(false, 100, 0, tcpSYN, 0))
+	innerSyn6 := buildSeg(t, toServer(true, 200, 0, tcpSYN, 0))
+
+	t.Run("vxlan ipv4 + dynamic MSS + tenant isolation", func(t *testing.T) {
+		objs := loadTCPObjs(t)
+		setupServerTunnel(t, objs, false, 1500)
+		makeVXLAN := func(vni uint32, inner []byte) []byte {
+			vx := []byte{0x08, 0, 0, 0, byte(vni >> 16), byte(vni >> 8), byte(vni), 0}
+			return wrapEth(outerDstMAC, outerSrcMAC, 0x0800,
+				wrapIPv4(outerSrc4, outerDst4, 17, wrapUDP(55555, 4789, append(vx, inner...))))
+		}
+		// VNI 100 SYN -> SYN-ACK inside VXLAN with outer UDP ports preserved, IPv4 UDP csum=0, dynamic MSS=1410.
+		ret, out := runProg(t, objs.XdpRxTcpServer, makeVXLAN(100, innerSyn4))
+		if ret != xdpTx {
+			t.Fatalf("VXLAN v4 SYN: ret %d, want XDP_TX", ret)
+		}
+		if !bytes.Equal(out[0:6], outerSrcMAC) || !bytes.Equal(out[6:12], outerDstMAC) {
+			t.Fatal("outer MACs not swapped")
+		}
+		if binary.BigEndian.Uint16(out[34:36]) != 55555 || binary.BigEndian.Uint16(out[36:38]) != 4789 {
+			t.Fatalf("outer UDP ports not preserved: sport=%d dport=%d",
+				binary.BigEndian.Uint16(out[34:36]), binary.BigEndian.Uint16(out[36:38]))
+		}
+		if binary.BigEndian.Uint16(out[40:42]) != 0 {
+			t.Fatalf("outer IPv4 UDP check = %#x, want 0", binary.BigEndian.Uint16(out[40:42]))
+		}
+		if ip4Csum(out[14:34]) != 0 {
+			t.Fatal("outer IPv4 header checksum invalid")
+		}
+		inner := decode(t, out[50:])
+		if tcpFlags(inner.tcp) != tcpSYN|tcpACK || inner.tcp.Ack != 101 {
+			t.Fatalf("inner SYN-ACK invalid: flags=%#x ack=%d", tcpFlags(inner.tcp), inner.tcp.Ack)
+		}
+		// MTU 1500 - (outer IP 20 + UDP 8 + VXLAN 8 + inner Eth 14 + inner IP 20 + TCP 20 = 90) = 1410.
+		var gotMSS uint16
+		for _, o := range inner.tcp.Options {
+			if o.OptionType == layers.TCPOptionKindMSS {
+				gotMSS = binary.BigEndian.Uint16(o.OptionData)
+			}
+		}
+		if gotMSS != 1410 {
+			t.Fatalf("VXLAN dynamic MSS = %d, want 1410", gotMSS)
+		}
+
+		// Same inner 4-tuple on VNI 200 creates an isolated second flow (recycled == 0).
+		if ret, _ := runProg(t, objs.XdpRxTcpServer, makeVXLAN(200, innerSyn4)); ret != xdpTx {
+			t.Fatalf("VXLAN VNI 200 SYN: ret %d", ret)
+		}
+		if st := srvStats(t, objs); st.Recycled != 0 {
+			t.Fatalf("different VNIs collided: recycled=%d", st.Recycled)
+		}
+	})
+
+	t.Run("vxlan ipv6 LCO checksum", func(t *testing.T) {
+		objs := loadTCPObjs(t)
+		setupServerTunnel(t, objs, false, 1500)
+		vx := []byte{0x08, 0, 0, 0, 0, 0, 42, 0}
+		pkt := wrapEth(outerDstMAC, outerSrcMAC, 0x86dd,
+			wrapIPv6(outerSrc6, outerDst6, 17, wrapUDP(49152, 4789, append(vx, innerSyn4...))))
+		ret, out := runProg(t, objs.XdpRxTcpServer, pkt)
+		if ret != xdpTx {
+			t.Fatalf("VXLAN v6 SYN: ret %d", ret)
+		}
+		verifyIPv6UDPCsum(t, out[14:54], out[54:])
+		inner := decode(t, out[70:])
+		if tcpFlags(inner.tcp) != tcpSYN|tcpACK || inner.tcp.Ack != 101 {
+			t.Fatalf("VXLAN v6 inner SYN-ACK invalid")
+		}
+	})
+
+	t.Run("geneve with options", func(t *testing.T) {
+		objs := loadTCPObjs(t)
+		setupServerTunnel(t, objs, false, 1500)
+		// opt_len=2 (8 bytes of options), proto=0x6558 (TEB), VNI=0x123456
+		gnv := []byte{0x02, 0, 0x65, 0x58, 0x12, 0x34, 0x56, 0, 0x01, 0x02, 0x03, 0x01, 0xaa, 0xbb, 0xcc, 0xdd}
+		pkt := wrapEth(outerDstMAC, outerSrcMAC, 0x0800,
+			wrapIPv4(outerSrc4, outerDst4, 17, wrapUDP(60000, 6081, append(gnv, innerSyn4...))))
+		ret, out := runProg(t, objs.XdpRxTcpServer, pkt)
+		if ret != xdpTx {
+			t.Fatalf("GENEVE SYN: ret %d", ret)
+		}
+		if !bytes.Equal(out[50:58], gnv[8:16]) {
+			t.Fatal("GENEVE options were not preserved")
+		}
+		inner := decode(t, out[58:])
+		if tcpFlags(inner.tcp) != tcpSYN|tcpACK || inner.tcp.Ack != 101 {
+			t.Fatal("GENEVE inner SYN-ACK invalid")
+		}
+	})
+
+	t.Run("gtp-u ipv4 and ipv6", func(t *testing.T) {
+		for _, outerV6 := range []bool{false, true} {
+			objs := loadTCPObjs(t)
+			setupServerTunnel(t, objs, false, 1500)
+			innerIP := innerSyn4[14:]
+			gtpu := make([]byte, 8+len(innerIP))
+			gtpu[0] = 0x30
+			gtpu[1] = 0xff
+			binary.BigEndian.PutUint16(gtpu[2:4], uint16(len(innerIP)))
+			binary.BigEndian.PutUint32(gtpu[4:8], 0xdeadbeef)
+			copy(gtpu[8:], innerIP)
+			var pkt []byte
+			if outerV6 {
+				pkt = wrapEth(outerDstMAC, outerSrcMAC, 0x86dd, wrapIPv6(outerSrc6, outerDst6, 17, wrapUDP(2152, 2152, gtpu)))
+			} else {
+				pkt = wrapEth(outerDstMAC, outerSrcMAC, 0x0800, wrapIPv4(outerSrc4, outerDst4, 17, wrapUDP(2152, 2152, gtpu)))
+			}
+			ret, out := runProg(t, objs.XdpRxTcpServer, pkt)
+			if ret != xdpTx {
+				t.Fatalf("GTP-U outerV6=%v SYN: ret %d", outerV6, ret)
+			}
+			udpOff := 34
+			if outerV6 {
+				udpOff = 54
+				verifyIPv6UDPCsum(t, out[14:54], out[54:])
+			}
+			gtpLen := binary.BigEndian.Uint16(out[udpOff+10 : udpOff+12])
+			wantInnerIPLen := uint16(20 + 28) // IPv4(20) + TCP SYN-ACK(28)
+			if gtpLen != wantInnerIPLen {
+				t.Fatalf("GTP-U outerV6=%v length = %d, want %d", outerV6, gtpLen, wantInnerIPLen)
+			}
+			inner := decode(t, wrapEth(macA, macB, 0x0800, out[udpOff+16:]))
+			if tcpFlags(inner.tcp) != tcpSYN|tcpACK || inner.tcp.Ack != 101 {
+				t.Fatalf("GTP-U outerV6=%v inner SYN-ACK invalid", outerV6)
+			}
+		}
+	})
+
+	t.Run("stateless gre teb, sit ip6-in-ip4, single mpls, qinq", func(t *testing.T) {
+		// GRE TEB
+		objs := loadTCPObjs(t)
+		setupServerTunnel(t, objs, false, 1500)
+		gre := append([]byte{0, 0, 0x65, 0x58}, innerSyn4...)
+		pkt := wrapEth(outerDstMAC, outerSrcMAC, 0x0800, wrapIPv4(outerSrc4, outerDst4, 47, gre))
+		ret, out := runProg(t, objs.XdpRxTcpServer, pkt)
+		if ret != xdpTx || ip4Csum(out[14:34]) != 0 {
+			t.Fatalf("GRE TEB: ret %d", ret)
+		}
+		if inner := decode(t, out[38:]); tcpFlags(inner.tcp) != tcpSYN|tcpACK {
+			t.Fatal("GRE TEB inner SYN-ACK invalid")
+		}
+
+		// SIT (IPv6 inside IPv4)
+		objs6 := loadTCPObjs(t)
+		setupServerTunnel(t, objs6, true, 1500)
+		sit := wrapEth(outerDstMAC, outerSrcMAC, 0x0800, wrapIPv4(outerSrc4, outerDst4, 41, innerSyn6[14:]))
+		ret, out = runProg(t, objs6.XdpRxTcpServer, sit)
+		if ret != xdpTx || ip4Csum(out[14:34]) != 0 {
+			t.Fatalf("SIT: ret %d", ret)
+		}
+		if inner := decode(t, wrapEth(macA, macB, 0x86dd, out[34:])); tcpFlags(inner.tcp) != tcpSYN|tcpACK || inner.tcp.Ack != 201 {
+			t.Fatal("SIT inner IPv6 SYN-ACK invalid")
+		}
+
+		// Single-label MPLS (label=1000, BOS=1, TTL=12 -> reply TTL=64)
+		mplsHdr := []byte{0x00, 0x03, 0xe9, 12} // (1000 << 4) | 1
+		mpls := wrapEth(outerDstMAC, outerSrcMAC, 0x8847, append(mplsHdr, innerSyn4[14:]...))
+		ret, out = runProg(t, objs.XdpRxTcpServer, mpls)
+		if ret != xdpTx || out[17] != 64 || !bytes.Equal(out[14:17], mplsHdr[0:3]) {
+			t.Fatalf("MPLS: ret %d hdr=%x", ret, out[14:18])
+		}
+		if inner := decode(t, wrapEth(macA, macB, 0x0800, out[18:])); tcpFlags(inner.tcp) != tcpSYN|tcpACK {
+			t.Fatal("MPLS inner SYN-ACK invalid")
+		}
+
+		// QinQ (802.1ad VID 100 + 802.1Q VID 200)
+		qinq := make([]byte, 0, len(innerSyn4)+8)
+		qinq = append(qinq, innerSyn4[:12]...)
+		qinq = append(qinq, 0x88, 0xa8, 0x00, 100, 0x81, 0x00, 0x00, 200)
+		qinq = append(qinq, innerSyn4[12:]...)
+		ret, out = runProg(t, objs.XdpRxTcpServer, qinq)
+		if ret != xdpTx || !bytes.Equal(out[12:20], []byte{0x88, 0xa8, 0x00, 100, 0x81, 0x00, 0x00, 200}) {
+			t.Fatalf("QinQ: ret %d tags=%x", ret, out[12:20])
+		}
+		if inner := decode(t, append(append([]byte{}, out[:12]...), out[20:]...)); tcpFlags(inner.tcp) != tcpSYN|tcpACK {
+			t.Fatal("QinQ inner SYN-ACK invalid")
+		}
+	})
+
+	t.Run("asymmetric tunnels pass untouched", func(t *testing.T) {
+		objs := loadTCPObjs(t)
+		setupServerTunnel(t, objs, false, 1500)
+
+		// SRv6 (IPPROTO_ROUTING = 43)
+		srh := make([]byte, 24)
+		srh[0] = 4 // next=IPIP
+		srh[1] = 2 // hdrlen
+		srh[2] = 4 // routing type SRH
+		srv6 := wrapEth(outerDstMAC, outerSrcMAC, 0x86dd, wrapIPv6(outerSrc6, outerDst6, 43, append(srh, innerSyn4[14:]...)))
+		if ret, _ := runProg(t, objs.XdpRxTcpServer, srv6); ret != xdpPass {
+			t.Fatalf("SRv6: ret %d, want XDP_PASS", ret)
+		}
+
+		// Stateful GRE (Key flag 0x2000 set)
+		greKey := append([]byte{0x20, 0, 0x08, 0x00, 0, 0, 0, 1}, innerSyn4[14:]...)
+		if ret, _ := runProg(t, objs.XdpRxTcpServer, wrapEth(outerDstMAC, outerSrcMAC, 0x0800, wrapIPv4(outerSrc4, outerDst4, 47, greKey))); ret != xdpPass {
+			t.Fatalf("stateful GRE: ret %d, want XDP_PASS", ret)
+		}
+
+		// GTP-U with extension header flag (0x34)
+		gtpuExt := make([]byte, 12+len(innerSyn4[14:]))
+		gtpuExt[0] = 0x34
+		gtpuExt[1] = 0xff
+		binary.BigEndian.PutUint16(gtpuExt[2:4], uint16(4+len(innerSyn4[14:])))
+		copy(gtpuExt[12:], innerSyn4[14:])
+		if ret, _ := runProg(t, objs.XdpRxTcpServer, wrapEth(outerDstMAC, outerSrcMAC, 0x0800, wrapIPv4(outerSrc4, outerDst4, 17, wrapUDP(2152, 2152, gtpuExt)))); ret != xdpPass {
+			t.Fatalf("GTP-U ext: ret %d, want XDP_PASS", ret)
+		}
+
+		// Multi-label MPLS (BOS=0)
+		mpls2 := wrapEth(outerDstMAC, outerSrcMAC, 0x8847, append([]byte{0x00, 0x01, 0x00, 64, 0x00, 0x02, 0x01, 64}, innerSyn4[14:]...))
+		if ret, _ := runProg(t, objs.XdpRxTcpServer, mpls2); ret != xdpPass {
+			t.Fatalf("multi-label MPLS: ret %d, want XDP_PASS", ret)
+		}
+	})
 }
 
 var _ = xdpAborted

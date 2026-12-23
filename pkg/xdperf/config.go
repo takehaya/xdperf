@@ -64,6 +64,7 @@ type Config struct {
 	TCPListen   string // "[ip]:<port|lo-hi>[,<port|lo-hi>...]"; empty host = any IPv4, "[::]:..." = any IPv6
 	TCPMaxConns int    // flow table size (LRU)
 	TCPAckEvery int    // ACK every N in-order data segments
+	TCPTunnel   bool   // parse and reply inside symmetric outer tunnels
 	// TCPSweepAfter retires LAST_ACK / SYN_RCVD entries idle for this long;
 	// 0 = max(65 * TCPRTO, 2s), longer than any FIN/SYN retransmission gap.
 	TCPSweepAfter time.Duration
