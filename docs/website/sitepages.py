@@ -38,8 +38,9 @@ def write_root_page(site_dir: Path, languages: list[str]) -> None:
 
 
 def root_page(languages: list[str]) -> str:
-    """Open English at a language-neutral URL, even after a switch to Japanese."""
-    languages = sorted(languages, key=lambda lang: lang != "en")
+    """Open Japanese at a language-neutral URL: most pages exist only in
+    Japanese, and most English pages are stubs that link back to it."""
+    languages = sorted(languages, key=lambda lang: lang != "ja")
     target = f"{languages[0]}/"
     links = " / ".join(
         f'<a href="{lang}/" hreflang="{lang}" lang="{lang}">{LANG_NAMES[lang]}</a>'
@@ -49,7 +50,7 @@ def root_page(languages: list[str]) -> str:
         f'<link rel="alternate" hreflang="{lang}" href="{lang}/">\n' for lang in languages
     )
     return f"""<!DOCTYPE html>
-<html lang="en">
+<html lang="{languages[0]}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

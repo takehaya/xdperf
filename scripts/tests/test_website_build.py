@@ -235,7 +235,7 @@ class TestOutlines(unittest.TestCase):
         self.assertEqual(targets["cli.html"], "cli.html")
         self.assertEqual(targets["print.html"], "print.html")
         self.assertEqual(targets["part3-ch1.html"], "part3-ch1.html")
-        self.assertIn('location.replace("en/"', sitepages.root_page(["ja", "en"]))
+        self.assertIn('location.replace("ja/"', sitepages.root_page(["en", "ja"]))
 
 
 class TestStrictAndStubs(unittest.TestCase):
