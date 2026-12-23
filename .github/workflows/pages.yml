@@ -1,0 +1,80 @@
+---
+name: Documentation Pages
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - "docs/**"
+      - "README.md"
+      - ".github/workflows/pages.yml"
+      - "scripts/tests/test_website_build.py"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build mdBook site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Install pinned mdBook binary
+        run: |
+          version=0.4.43
+          sha256=d20c2f20eb1c117dc5ebeec120e2d2f6455c90fe8b4f21b7466625d8b67b9e60
+          tmp=$(mktemp -d)
+          curl -fsSL --retry 3 \
+            "https://github.com/rust-lang/mdBook/releases/download/v${version}/mdbook-v${version}-x86_64-unknown-linux-gnu.tar.gz" \
+            -o "$tmp/mdbook.tar.gz"
+          echo "${sha256}  $tmp/mdbook.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/mdbook.tar.gz" -C "$tmp" mdbook
+          sudo install -m 0755 "$tmp/mdbook" /usr/local/bin/mdbook
+          rm -rf "$tmp"
+          mdbook --version
+
+      - name: Test the documentation builder
+        run: python3 -m unittest scripts.tests.test_website_build
+
+      # Pull requests fail on a broken link, anchor or image. A push to main
+      # deploys anyway and prints them as warnings.
+      - name: Build and verify static site
+        env:
+          MDBOOK_SITE_URL: /xdperf/
+          SITE_BUILD_FLAGS: ${{ github.event_name == 'pull_request' && '--strict' || '' }}
+        run: python3 docs/website/build.py ${SITE_BUILD_FLAGS:+"$SITE_BUILD_FLAGS"}
+
+      - name: Setup Pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: out/site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
