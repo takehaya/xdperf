@@ -14,6 +14,10 @@ PLUGIN_PATH="${PLUGIN_PATH:-$REPO_ROOT/out/bin}"
 SRC_IP="${SRC_IP:-192.168.20.2}"
 DST_IP="${DST_IP:-192.168.20.1}"
 CPU_MODE="${CPU_MODE:-auto}"
+# 受信ホストへの SSH と、受信ホストで root になるコマンド。受信ホストの一時ファイルは RX_DIR に置く
+RX_SSH="${RX_SSH:-ssh -o BatchMode=yes}"
+RX_SUDO="${RX_SUDO-sudo -n}" # 受信側に root で入るなら空にする
+RX_DIR="${RX_DIR:-/tmp}"
 TESTS="${TESTS:-gap rate}"
 ROUNDS="${ROUNDS:-3}"
 
@@ -23,6 +27,7 @@ GAP_WORKERS="${GAP_WORKERS:-1 4}"
 GAP_SECONDS="${GAP_SECONDS:-5}"
 GAP_MAX_PACKETS="${GAP_MAX_PACKETS:-4000000}" # xdperf-gap の上限は 4194304
 KEEP_RAW="${KEEP_RAW:-1}"
+GAP_CLOCK="${GAP_CLOCK:-auto}" # xdperf-gap -clock。NIC が XDP に時刻を渡さないときは sw にする
 PATTERN_PPS="${PATTERN_PPS:-100000}" # バーストとポアソンの平均レート (1000000 未満)
 
 # rate: 指定した --pps に届くか
@@ -33,18 +38,18 @@ RATE_SECONDS="${RATE_SECONDS:-5}"
 
 OUT="${OUT:-pacing-$(date +%Y%m%d-%H%M%S)}"
 WASM_CACHE="${WASM_CACHE:-$OUT/wasm-cache}"
-RXTOOL=/tmp/xdperf-gap.$$
-RXRAW=/tmp/xdperf-gap.$$.raw
+RXTOOL=$RX_DIR/xdperf-gap.$$
+RXRAW=$RX_DIR/xdperf-gap.$$.raw
 GEN='' RXPID=''
 
 die() { echo "エラー: $*" >&2; exit 1; }
-rx() { ssh -o BatchMode=yes "$RX_HOST" "$@"; }
+rx() { $RX_SSH "$RX_HOST" "$@"; }
 
 cleanup() {
     trap - EXIT
-    [ -z "$GEN" ] || kill -INT "$GEN" 2>/dev/null || true
-    [ -z "$RXPID" ] || { exec {TORX}>&-; wait "$RXPID"; } 2>/dev/null || true
-    rx "sudo -n rm -f $RXTOOL $RXRAW" 2>/dev/null || true
+    [ -z "$GEN" ] || gen_stop || true
+    [ -z "$RXPID" ] || rx_end 2>/dev/null || true
+    rx "$RX_SUDO rm -f $RXTOOL $RXRAW" 2>/dev/null || true
 }
 trap cleanup EXIT
 trap '' PIPE
@@ -56,7 +61,7 @@ for b in "$XDPERF_BIN" "$XDPERF_GAP" ${XDPERF_BASE:+"$XDPERF_BASE"}; do
     command -v "$b" >/dev/null || die "$b がありません（make build を実行してください）"
 done
 [ -f "$PLUGIN_PATH/simpleudp.go.wasm" ] || die "$PLUGIN_PATH/simpleudp.go.wasm がありません"
-rx "sudo -n true" || die "$RX_HOST へのSSH、またはパスワードなし sudo ができません"
+rx "$RX_SUDO true" || die "$RX_HOST へのSSH、または $RX_SUDO での root 実行ができません"
 mkdir -p "$OUT/logs" "$OUT/raw"
 rx "cat > $RXTOOL && chmod +x $RXTOOL" <"$XDPERF_GAP"
 
@@ -65,7 +70,7 @@ rx "cat > $RXTOOL && chmod +x $RXTOOL" <"$XDPERF_GAP"
     echo "--- TX"; uname -a; cat /proc/cmdline; lscpu
     ethtool -i "$TX_DEV"; ethtool -l "$TX_DEV"; ethtool -g "$TX_DEV"; ethtool -a "$TX_DEV"; ethtool -T "$TX_DEV"
     lspci -vv -s "$(ethtool -i "$TX_DEV" | awk '/bus-info/{print $2}')" | grep -E 'ConnectX|LnkSta:'
-    echo "--- RX"; rx "uname -a; lscpu; sudo -n ethtool -i $RX_DEV; sudo -n ethtool -l $RX_DEV; sudo -n ethtool -a $RX_DEV; sudo -n ethtool -T $RX_DEV; sudo -n ethtool -c $RX_DEV"
+    echo "--- RX"; rx "uname -a; lscpu; for o in -i -l -a -T -c; do $RX_SUDO ethtool \$o $RX_DEV; done"
 } >"$OUT/env.txt" 2>&1 || true
 
 # ---- 部品 ----
@@ -73,7 +78,8 @@ rx_start() { # xdperf-gap の引数
     local line args
     args=$(printf '%q ' "$@")
     rm -f "$OUT/rx.out"
-    exec {TORX}> >(exec ssh -o BatchMode=yes "$RX_HOST" "sudo -n $RXTOOL -dev $RX_DEV -port 5678 $args" >"$OUT/rx.out" 2>>"$OUT/logs/xdperf-gap.log")
+    # shellcheck disable=SC2086
+    exec {TORX}> >(exec $RX_SSH "$RX_HOST" "$RX_SUDO $RXTOOL -dev $RX_DEV -port 5678 $args" >"$OUT/rx.out" 2>>"$OUT/logs/xdperf-gap.log")
     RXPID=$!
     for _ in $(seq 150); do
         line=$(head -1 "$OUT/rx.out" 2>/dev/null || true)
@@ -85,11 +91,17 @@ rx_start() { # xdperf-gap の引数
     die "受信ツールが起動しません"
 }
 
-rx_stop() { # 受信を終え、集計行を RESULT に入れる
-    echo >&"$TORX" 2>/dev/null || true # 全部届いて先に終了していることがある
+rx_end() { # 受信ツールに改行を送って止め、終了を待つ
+    local rc=0
+    { echo >&"$TORX"; } 2>/dev/null || true # 全部届いて先に終了していることがある
     exec {TORX}>&-
-    wait "$RXPID" || die "受信ツールが失敗しました ($OUT/logs/xdperf-gap.log)"
+    wait "$RXPID" || rc=$?
     RXPID=''
+    return "$rc"
+}
+
+rx_stop() { # 受信を終え、集計行を RESULT に入れる
+    rx_end || die "受信ツールが失敗しました ($OUT/logs/xdperf-gap.log)"
     RESULT=$(sed -n 2p "$OUT/rx.out")
 }
 
@@ -103,9 +115,22 @@ bin_of() { if [ "$1" = base ]; then echo "$XDPERF_BASE"; else echo "$XDPERF_BIN"
 gen() { # 版 worker数 ログ schedule 追加の引数...  （xdperf に置き換わる）
     local v=$1 w=$2 log=$3 s=$4
     shift 4
+    exec {TORX}>&- # 送信側が受信ツールの標準入力を開いたままにしないようにする
     exec "$(bin_of "$v")" run --device "$TX_DEV" --plugin simpleudp.go --plugin-path "$PLUGIN_PATH" \
         --wasm-cache-dir "$WASM_CACHE" --parallelism "$w" --cpu-mode "$CPU_MODE" \
         --cfg "$(cfg "$s")" "$@" </dev/null >"$log" 2>&1
+}
+
+# 送信側を止める。バックグラウンドの xdperf は送信を始めるまで SIGINT を無視するので、
+# TERM を送る（送信中の TERM は SIGINT と同じく正常な終了になる）。15秒で止まらなければ KILL し、1 を返す
+gen_stop() {
+    local rc=0
+    kill -TERM "$GEN" 2>/dev/null || true
+    for _ in $(seq 150); do kill -0 "$GEN" 2>/dev/null || break; sleep 0.1; done
+    if kill -KILL "$GEN" 2>/dev/null; then rc=1; fi
+    wait "$GEN" 2>/dev/null || true
+    GEN=''
+    return "$rc"
 }
 
 late() { # summary JSON → XDP が送信を決めた時点の遅れ "平均,最大"
@@ -127,7 +152,8 @@ run_gap() { # 版 パターン名 pps worker数 回
     poisson) sched="{\"pattern\":\"poisson\",\"pps\":$pps,\"seed\":$r}" ;;
     esac
     [ -z "$sched" ] || ideal=$sched
-    rx_start -count "$count" -schedule "$ideal" $([ "$KEEP_RAW" = 1 ] && echo -raw "$RXRAW")
+    # shellcheck disable=SC2046
+    rx_start -clock "$GAP_CLOCK" -count "$count" -schedule "$ideal" $([ "$KEEP_RAW" = 1 ] && echo -raw "$RXRAW")
     if [ -n "$sched" ]; then set -- ; else set -- --pps "$pps"; fi
     (gen "$v" "$w" "$OUT/logs/$id.log" "$sched" --count "$count" --summary-json "$OUT/logs/$id.json" "$@") &
     GEN=$!
@@ -136,7 +162,7 @@ run_gap() { # 版 パターン名 pps worker数 回
     rx_stop
     if [ "$rc" != 0 ]; then status="exit_$rc"; tail -2 "$OUT/logs/$id.log" >&2; fi
     if [ "$status" = ok ] && [ "$(cut -d, -f2 <<<"$RESULT")" != "$count" ]; then status=lost; fi
-    if [ "$KEEP_RAW" = 1 ]; then rx "sudo -n cat $RXRAW" | gzip -1 >"$OUT/raw/$id.u64.gz" || true; fi
+    if [ "$KEEP_RAW" = 1 ]; then rx "$RX_SUDO cat $RXRAW" | gzip -1 >"$OUT/raw/$id.u64.gz" || true; fi
     echo "$v,$pat,$pps,$w,$r,$count,$(late "$OUT/logs/$id.json"),$RESULT,$status" | tee -a "$OUT/gap.csv"
     if [ "$v" = new ] && [ "$rc" = 0 ] && ! grep -q late_mean_ns "$OUT/logs/$id.json"; then
         die "$XDPERF_BIN は送信スケジュールに対応していません（summary に pacing がありません）"
@@ -168,11 +194,7 @@ run_rate() { # 版 pps worker数 回
     sleep "$RATE_SECONDS"
     b=$(snap)
     kill -0 "$GEN" 2>/dev/null || status=exited_early
-    kill -INT "$GEN" 2>/dev/null || true
-    for _ in $(seq 150); do kill -0 "$GEN" 2>/dev/null || break; sleep 0.1; done
-    if kill -KILL "$GEN" 2>/dev/null; then status=${status/ok/slow_stop}; fi
-    wait "$GEN" 2>/dev/null || true
-    GEN=''
+    gen_stop || status=${status/ok/slow_stop}
     rx_stop
     awk -v p="$v,$pps,$w,$r" -v pps="$pps" -v a="$a" -v b="$b" -v s="$status" 'BEGIN {
         split(a,A," "); split(b,B," "); n=B[2]-A[2]; sec=(B[1]-A[1])/1e6; got=n/sec

@@ -10,12 +10,17 @@ GAP_BIN="${GAP_BIN:-${REPO_ROOT}/out/bin/xdperf-gap}"
 PACKETS="${PACKETS:-2000}"
 GAP_LOG="${XDPERF_EXAMPLE_RUNDIR}/gap.log"
 GAP_PID=""
+GAP_IN=""
 
 cleanup() {
     if [ -n "${GAP_PID}" ]; then
         kill "${GAP_PID}" 2>/dev/null || true
         wait "${GAP_PID}" 2>/dev/null || true
         GAP_PID=""
+    fi
+    if [ -n "${GAP_IN}" ]; then
+        exec {GAP_IN}>&-
+        GAP_IN=""
     fi
 }
 trap cleanup EXIT
@@ -40,9 +45,10 @@ column() {
 check() {
     local name="$1" schedule="$2" col="$3" min="$4" max="$5" i arrived value
     shift 5
-    ip netns exec "${NS_RX}" "${GAP_BIN}" -dev "${VETH_RX}" -port "${DST_PORT}" \
-        -clock sw -count "${PACKETS}" -schedule "${schedule}" \
-        < <(exec sleep 120) > "${GAP_LOG}" 2>&1 &
+    # xdperf-gap stops at the end of stdin: this script holds the pipe open
+    # until cleanup.
+    exec {GAP_IN}> >(exec ip netns exec "${NS_RX}" "${GAP_BIN}" -dev "${VETH_RX}" -port "${DST_PORT}" \
+        -clock sw -count "${PACKETS}" -schedule "${schedule}" > "${GAP_LOG}" 2>&1)
     GAP_PID=$!
     for i in $(seq 100); do
         grep -q '^ready' "${GAP_LOG}" && break
