@@ -3,11 +3,13 @@ package coreelf
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 )
 
 func TestMixedRXInstrumentation(t *testing.T) {
@@ -22,11 +24,21 @@ func TestMixedRXInstrumentation(t *testing.T) {
 	for _, name := range []string{"xdp_rx_tcp_mixed", "xdp_rx_tcp_mixed_ext"} {
 		p := spec.Programs[name]
 		old := before.Programs[name].Instructions
-		slots, blocks, slot := make([]int, len(p.Instructions)), map[int]bool{}, 0
+		slots, blocks, slot := make([]int, len(p.Instructions)), map[int]string{}, 0
 		for i, ins := range p.Instructions {
 			slots[i] = slot
 			if ins.Symbol() == "mixed_rx_unmatched_count" || ins.Symbol() == "mixed_rx_invalid_count" {
-				blocks[slot] = true
+				blocks[slot] = ins.Symbol()
+			}
+			slot += int(ins.Size() / asm.InstructionSize)
+		}
+		// The original unmatched block lies in the main function, before the
+		// inserted blocks, so it keeps its index.
+		oldSlots, unmatched, slot := make([]int, len(old)), -1, 0
+		for i, ins := range old {
+			oldSlots[i] = slot
+			if i < len(p.Instructions) && p.Instructions[i].Symbol() == "mixed_rx_original_unmatched" {
+				unmatched = slot
 			}
 			slot += int(ins.Size() / asm.InstructionSize)
 		}
@@ -43,13 +55,18 @@ func TestMixedRXInstrumentation(t *testing.T) {
 				continue
 			}
 			a, b := old[j], p.Instructions[i]
+			from := oldSlots[j]
 			j++
 			if a.Offset != b.Offset {
 				if !a.OpCode.Class().IsJump() {
 					t.Fatalf("unexpected changed instruction: %v", a)
 				}
-				if !blocks[slots[i]+1+int(b.Offset)] {
-					t.Fatalf("redirected branch does not reach a diagnostic block: %v", b)
+				want := "mixed_rx_invalid_count"
+				if from+1+int(a.Offset) == unmatched {
+					want = "mixed_rx_unmatched_count"
+				}
+				if got := blocks[slots[i]+1+int(b.Offset)]; got != want {
+					t.Fatalf("redirected branch reaches %q, want %q: %v", got, want, b)
 				}
 				branches++
 				b.Offset = a.Offset
@@ -91,6 +108,7 @@ func TestMixedRXInstrumentationFailsClosed(t *testing.T) {
 	for _, tc := range []struct{ kind, want string }{
 		{"missing_program", "xdp_rx_tcp_mixed: mixed RX program missing"},
 		{"missing_source", "xdp_rx_tcp_mixed: mixed RX diagnostic shape changed: branches=0 main=0 counter=false"},
+		{"no_subprogram", "xdp_rx_tcp_mixed: mixed RX diagnostic shape changed: branches=3 main=0 counter=true"},
 		{"wrong_branch", "xdp_rx_tcp_mixed: unexpected mixed RX length branch"},
 		{"different_target", "xdp_rx_tcp_mixed: mixed RX length branches have different targets"},
 		{"wrong_return", "xdp_rx_tcp_mixed: mixed RX invalid-header return changed"},
@@ -140,6 +158,10 @@ func TestMixedRXInstrumentationFailsClosed(t *testing.T) {
 			case "missing_source":
 				for i := range p.Instructions {
 					p.Instructions[i].Metadata = asm.Metadata{}
+				}
+			case "no_subprogram":
+				for i, ins := range p.Instructions {
+					p.Instructions[i] = btf.WithFuncMetadata(ins, nil)
 				}
 			case "numeric_call":
 				for i, ins := range p.Instructions {
@@ -202,6 +224,7 @@ func TestMixedRXExtendedFailsClosed(t *testing.T) {
 		{"unmatched_branch", "extended RX unmatched/context shape changed"},
 		{"context_argument", "extended RX unmatched/context shape changed"},
 		{"tail_call", "extended RX unmatched/context shape changed"},
+		{"two_tail_calls", "extended RX unmatched/context shape changed"},
 		{"neighbor_check", "extended RX unmatched neighbor check changed"},
 		{"diagnostic_source", "legacy RX diagnostic function mixed_rx_terminal missing"},
 	} {
@@ -240,6 +263,13 @@ func TestMixedRXExtendedFailsClosed(t *testing.T) {
 								}
 							}
 						}
+						break
+					}
+				}
+			case "two_tail_calls":
+				for i, ins := range p.Instructions {
+					if ins.OpCode == asm.Call.Op(asm.ImmSource) && ins.Constant == int64(asm.FnTailCall) {
+						p.Instructions = slices.Insert(p.Instructions, i+1, ins)
 						break
 					}
 				}
