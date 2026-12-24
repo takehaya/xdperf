@@ -223,13 +223,14 @@ func monotonicNow() (uint64, error) {
 // packet) beyond which an entry is retired (0 = every such entry, used at
 // shutdown when nothing more will arrive).
 //
-// The data plane keeps running meanwhile, so an entry is deleted only if a
-// fresh lookup still shows the snapshotted state, ISN and timestamp (a new SYN
-// from the same peer recreates the entry with a new ISN), and it is counted
-// only when the delete itself succeeds (the data plane may have closed it
-// first). A packet arriving between that lookup and the delete can still be
-// lost; the window is two syscalls wide and only affects entries that have
-// been idle for the whole sweep threshold.
+// The data plane keeps running meanwhile, so an entry is skipped while its
+// trylock is held (Busy != 0 during live sweeps, stale > 0) and is deleted
+// only if a fresh lookup still shows the snapshotted state, ISN and timestamp
+// (a new SYN from the same peer recycles the entry in place with a new ISN),
+// and it is counted only when the delete itself succeeds (the data plane may
+// have closed it first). A packet arriving between that lookup and the delete
+// can still be lost; the window is two syscalls wide and only affects entries
+// that have been idle for the whole sweep threshold.
 func (x *Xdperf) sweepTCPServerFlows(sw *tcpServerSweep, stale uint64) error {
 	now, err := monotonicNow()
 	if err != nil {
@@ -242,6 +243,9 @@ func (x *Xdperf) sweepTCPServerFlows(sw *tcpServerSweep, stale uint64) error {
 	}
 	var victims []victim
 	consider := func(k coreelf.BpfTcpSrvKey, v coreelf.BpfTcpSrvFlow) {
+		if stale > 0 && v.Busy != 0 {
+			return
+		}
 		if v.State != tcpSrvLastAck && v.State != tcpSrvSynRcvd {
 			return
 		}
@@ -295,8 +299,8 @@ func (x *Xdperf) sweepTCPServerFlows(sw *tcpServerSweep, stale uint64) error {
 			}
 			return err
 		}
-		if cur.State != vc.val.State || cur.Iss != vc.val.Iss || cur.LastNs != vc.val.LastNs {
-			continue // the flow moved on (new packet or recycled by a new SYN)
+		if (stale > 0 && cur.Busy != 0) || cur.State != vc.val.State || cur.Iss != vc.val.Iss || cur.LastNs != vc.val.LastNs {
+			continue // the flow is held on a CPU or moved on (new packet or recycled by a new SYN)
 		}
 		if err := m.Delete(&vc.key); err != nil {
 			if errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -474,6 +478,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 			Unexpected:          s.Unexpected,
 			BadLength:           s.BadLen,
 			ChallengeAcks:       s.ChallengeAcks,
+			BusyDrops:           s.BusyDrops,
 			BuildErrors:         s.BuildErrors,
 		}
 	}
@@ -502,6 +507,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Uint64("unexpected", s.Unexpected),
 		zap.Uint64("bad_length", s.BadLen),
 		zap.Uint64("challenge_acks", s.ChallengeAcks),
+		zap.Uint64("busy_drops", s.BusyDrops),
 		zap.Uint64("build_errors", s.BuildErrors),
 	)
 	return x.writeSummary()

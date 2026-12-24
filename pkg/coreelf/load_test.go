@@ -56,6 +56,8 @@ func TestBpfProgramsLoad(t *testing.T) {
 			t.Errorf("program %s is nil", p.name)
 		}
 	}
+	checkVerifierBudget(t, "xdp_rx_tcp_server", objs.XdpRxTcpServer, srvTCPVerifierBudget,
+		"did xdp_rx_tcp_server branch explosion exceed its verifier budget?")
 }
 
 // TestBpfProgramsLoadVariants verifies loading with different constant combinations.
@@ -250,6 +252,9 @@ func TestBpfMixedSpecializations(t *testing.T) {
 		})
 	}
 }
+
+// TCP responder verifies xdp_rx_tcp_server cleanly across CI kernels.
+const srvTCPVerifierBudget = 60_000
 
 // TCP TX verifies one scan attempt as a global function (tcp_tx_step_run in
 // src/xdp_tcp.h): every CI kernel needs under 40k instructions. A static

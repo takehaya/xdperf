@@ -144,7 +144,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 - 状態の無いセグメント (未知の相手、掃除済み、LRU で追い出された) には RST を返します。Linux クライアントは固まらずにすぐエラーになります。
 - `--tcp-ack-every N` は PSH の無いセグメントを N 個ためてから ACK します。`tcpflow.go` クライアントはフロー最後とウィンドウが埋まるセグメントに PSH を付けるので停滞しませんが、PSH を付けない送信者が N 個未満で送信を止めると、相手の RTO まで ACK が出ません。N は 2〜4 程度に留めてください。
 - SYN-ACK に SACK / Timestamps は付けません。広告ウィンドウは 65535、相手が Window Scale を提示していれば WS=7 を返します (受けたデータは捨てるので実質無制限)。
-- フロー状態は spin lock 無しの LRU_HASH です。1 フローのパケットは NIC の RSS で同じ CPU に届く前提です。
+- フロー状態は LRU_HASH に置き、各エントリの `busy` に対する non-blocking な atomic trylock で同一フローへの並列更新を防ぎます。別 CPU が処理中のフローに同時に届いたパケットはスピンせず `busy_drops` として落とし、TCP の再送に委ねます（RSS が 4-tuple で同じキューに振る環境では通常 0 です）。
 
 `xdperf-sink` (カーネル TCP) と差し替えて同じ表に並べれば、「経路 (例: Cilium の NodePort) の限界」と「バックエンドの TCP スタックの限界」を切り分けられます。
 
