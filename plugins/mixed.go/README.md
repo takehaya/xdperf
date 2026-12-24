@@ -28,6 +28,9 @@ The plugin supplies connection counts and byte targets.
 | `timestamps` | `false` | Offer TCP Timestamps and use them after negotiation |
 | `payload_pattern` | None | Repeated base64 pattern of at most 256 bytes |
 | `flow_variable_params` | None | SDK variant-level variable_params; vary the inner source IP of an explicit tcp_base per flow |
+| `connections` | omitted | Total TCP connection attempts across the 4 flow slots; `0` repeats until `--duration`, `--count`, or `--infinite` |
+| `cps` | `0` | Target initial TCP connection attempts/second (requires `connections`, rejects `--pps`; use `--count` or `--infinite` with this plugin) |
+| `port_reuse_delay_ms` | `60000` | Quarantine after DONE/FAILED (requires `connections`; 0 = default, explicit values >= `1000`) |
 
 Zero or omitted tuning fields use the defaults above.
 

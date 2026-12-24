@@ -37,8 +37,8 @@ static __always_inline int TCP_DECIDE_NAME(struct tcp_flow *f, const struct tcp_
             f->state = TF_SKIPPED;
             st->skipped++;
             kind = TXA_CLOSED;
-        } else if ((!global->start_ns || now >= global->start_ns) && (!global->end_ns || now < global->end_ns) &&
-                   (!global->target_cps || allow_start)) {
+        } else if ((!cfg->start_ns || now >= cfg->start_ns) && (!cfg->end_ns || now < cfg->end_ns) &&
+                   (!cfg->target_cps || allow_start)) {
             f->state = TF_SYN_SENT;
 #if TCP_DECIDE_XCHG
             // A reused slot (connections mode) starts its rounds again.
@@ -310,7 +310,7 @@ out:
 #endif
     if (mixed_mode && mixed_has_timestamps && timestamps) {
         __u32 clock = now / 1000000;
-        if ((state != TF_CLOSED || f->connection_id >= global->flow_count) && (__s32)(clock - f->ts_clock) < 0)
+        if ((state != TF_CLOSED || (cfg->slot_count && f->connection_id >= cfg->flow_count)) && (__s32)(clock - f->ts_clock) < 0)
             clock = f->ts_clock;
         f->ts_clock = clock;
         extra->timestamps = (a->flags & TCPF_SYN) || f->ts_enabled;

@@ -315,7 +315,7 @@ sudo xdperf run --device eth0 --count 10k --infinite
 
 **Note**: `--duration` requires `--pps` when the set contains packet variants.
 TCP-only duration works without PPS.
-When PPS is supplied, the CLI still derives count from duration and PPS; mixed mode also enforces that frame limit.
+When PPS is supplied, the CLI still derives count from duration and PPS; non-repeating mixed mode enforces that frame limit, while mixed sets with repeating TCP `connections` use the derived count only to size the packet Diff pool and stop on `--duration`.
 
 In packet mode, the send budget is `floor(PPS × duration in seconds)` packets.
 This budget is preserved when it is split across workers and batches.

@@ -332,27 +332,29 @@ func TestMixedTCPKnobs(t *testing.T) {
 
 func TestTCPConnectionsValidation(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		connections *uint32
-		duration    time.Duration
-		count       uint64
-		bytes       string
-		variants    int
-		want        int
+		name            string
+		connections     *uint32
+		duration        time.Duration
+		count           uint64
+		bytes           string
+		variants        int
+		wantFlows       int
+		wantConnections int
 	}{
-		{"omitted", nil, 0, 0, "1024", 1, 4},
-		{"finite", ptrConnections(1000), 0, 0, "1024", 1, 1000},
-		{"partial batch", ptrConnections(7), 0, 0, "1024", 1, 7},
-		{"fewer than slots", ptrConnections(2), 0, 0, "1024", 1, 2},
-		{"duration", ptrConnections(0), time.Second, 0, "1024", 1, 25536},
-		{"capacity", ptrConnections(25536), 0, 0, "1024", 1, 25536},
-		{"over capacity", ptrConnections(25537), 0, 0, "1024", 1, 25536},
-		{"maximum attempts", ptrConnections(math.MaxUint32), 0, 0, "1024", 1, 25536},
-		{"zero without duration", ptrConnections(0), 0, 0, "1024", 1, 0},
-		{"unlimited bytes", ptrConnections(10), time.Second, 0, "0", 1, 0},
-		{"count", ptrConnections(10), 0, 5, "1024", 1, 0},
-		{"multiple TCP variants", ptrConnections(10), 0, 0, "1024", 2, 0},
-		{"packet mixture", ptrConnections(10), 0, 0, "1024", 3, 0},
+		{"omitted", nil, 0, 0, "1024", 1, 4, 4},
+		{"finite", ptrConnections(1000), 0, 0, "1024", 1, 4, 1000},
+		{"partial batch", ptrConnections(7), 0, 0, "1024", 1, 4, 7},
+		{"fewer than slots", ptrConnections(2), 0, 0, "1024", 1, 4, 2},
+		{"duration", ptrConnections(0), time.Second, 0, "1024", 1, 4, 25536},
+		{"count unlimited", ptrConnections(0), 0, 50, "1024", 1, 4, 25536},
+		{"capacity", ptrConnections(25536), 0, 0, "1024", 1, 4, 25536},
+		{"over capacity", ptrConnections(25537), 0, 0, "1024", 1, 4, 25536},
+		{"maximum attempts", ptrConnections(math.MaxUint32), 0, 0, "1024", 1, 4, 25536},
+		{"zero without duration", ptrConnections(0), 0, 0, "1024", 1, 0, 0},
+		{"unlimited bytes", ptrConnections(10), time.Second, 0, "0", 1, 0, 0},
+		{"count", ptrConnections(10), 0, 5, "1024", 1, 4, 10},
+		{"multiple TCP variants", ptrConnections(10), 0, 0, "1024", 2, 8, 20},
+		{"packet mixture", ptrConnections(10), 0, 0, "1024", 3, 4, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := mixedResponse()
@@ -363,7 +365,10 @@ func TestTCPConnectionsValidation(t *testing.T) {
 			}
 			resp.VariablePacketTemplate.Variants = []guest.PacketVariant{v}
 			if tc.variants == 2 {
-				resp.VariablePacketTemplate.Variants = append(resp.VariablePacketTemplate.Variants, v)
+				v2 := v
+				tf2 := *v.TCPFlow
+				v2.TCPFlow = &tf2
+				resp.VariablePacketTemplate.Variants = append(resp.VariablePacketTemplate.Variants, v2)
 			}
 			if tc.variants == 3 {
 				resp.VariablePacketTemplate.Variants = append(resp.VariablePacketTemplate.Variants, guest.PacketVariant{Weight: 1})
@@ -372,7 +377,7 @@ func TestTCPConnectionsValidation(t *testing.T) {
 			cfg.Count, cfg.Duration = tc.count, tc.duration
 			x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
 			err := x.prepareMixed(resp)
-			if tc.want == 0 {
+			if tc.wantConnections == 0 {
 				if err == nil {
 					t.Fatal("accepted invalid connections")
 				}
@@ -381,10 +386,78 @@ func TestTCPConnectionsValidation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if x.mixed.flows != 4 || x.mixed.connections != tc.want || x.mixed.repeat != (tc.connections != nil) {
+			if x.mixed.flows != tc.wantFlows || x.mixed.connections != tc.wantConnections || x.mixed.repeat != (tc.connections != nil) {
 				t.Fatalf("plan: %+v", x.mixed)
 			}
 		})
+	}
+}
+
+func TestTCPMultiVariantPortPartitioning(t *testing.T) {
+	// 10 total ports (65526..65535):
+	// group 0: non-repeating 2 flows -> 2 ports
+	// group 1: repeating connections=3 (<= fair share 4) -> 3 ports, reuse=false
+	// group 2: repeating connections=0 (unbounded) -> remaining 5 ports, reuse=true
+	resp := mixedResponse()
+	resp.VariablePacketTemplate.TCPPortBase = 65526
+	baseTCP := resp.VariablePacketTemplate.Variants[1]
+	g0 := baseTCP
+	tf0 := *baseTCP.TCPFlow
+	tf0.Flows = tf0.Flows[:2]
+	tf0.Connections = nil
+	g0.TCPFlow = &tf0
+
+	g1 := baseTCP
+	tf1 := *baseTCP.TCPFlow
+	tf1.Flows = tf1.Flows[:2]
+	tf1.Connections = ptrConnections(3)
+	g1.TCPFlow = &tf1
+
+	g2 := baseTCP
+	tf2 := *baseTCP.TCPFlow
+	tf2.Flows = tf2.Flows[:3]
+	tf2.Connections = ptrConnections(0)
+	g2.TCPFlow = &tf2
+
+	resp.VariablePacketTemplate.Variants = []guest.PacketVariant{resp.VariablePacketTemplate.Variants[0], g0, g1, g2}
+	cfg := mixedConfig()
+	cfg.Count = 500
+	cfg.CountFromDuration = true
+	cfg.Duration = time.Second
+	cfg.PPS = 500
+	x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
+	if err := x.prepareMixed(resp); err != nil {
+		t.Fatal(err)
+	}
+	if x.mixed.connections != 10 || x.mixed.flows != 7 || !x.mixed.repeat || !x.mixed.reuse {
+		t.Fatalf("unexpected plan: %+v", x.mixed)
+	}
+	want := []struct {
+		slotFirst, slots, flowFirst, flowCount uint32
+		repeat, reuse                          bool
+	}{
+		{0, 2, 0, 2, false, false},
+		{2, 2, 2, 3, true, false},
+		{4, 3, 5, 5, true, true},
+	}
+	for i, w := range want {
+		got := x.mixed.groups[i]
+		if got.slotFirst != w.slotFirst || got.slots != w.slots || got.flowFirst != w.flowFirst || got.flowCount != w.flowCount || got.repeat != w.repeat || got.reuse != w.reuse {
+			t.Fatalf("group %d: got %+v, want %+v", i, got, w)
+		}
+	}
+	// Packet + repeating TCP with CountFromDuration keeps cfg.Count for the packet pool,
+	// while disabling CountLimited so duration governs shutdown.
+	if x.cfg.Count != 500 || x.mixedCountLimited() {
+		t.Fatalf("packet+repeat derived count: count=%d countLimited=%v", x.cfg.Count, x.mixedCountLimited())
+	}
+	if err := x.cfg.validateRunBounds(x.mixed); err != nil {
+		t.Fatalf("validateRunBounds: %v", err)
+	}
+	// Explicit --count enables CountLimited.
+	x.cfg.CountFromDuration = false
+	if !x.mixedCountLimited() {
+		t.Fatal("explicit --count should enable mixedCountLimited")
 	}
 }
 

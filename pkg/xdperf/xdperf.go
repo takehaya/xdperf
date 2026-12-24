@@ -118,7 +118,7 @@ func calculateTCPMapSizes(cfg Config, resp *guest.GeneratorProcessResponse) (flo
 	if !hasTCP {
 		return 1, 1
 	}
-	flowEntries = uint32(min(max(totalFlows, 1), 65536))
+	flowEntries = uint32(min(max(totalFlows, 1), capacity))
 	srcIPEntries = uint32(min(max(1+maxSrcIPs, 1), 65536))
 	return flowEntries, srcIPEntries
 }
