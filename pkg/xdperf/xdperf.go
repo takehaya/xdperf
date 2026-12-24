@@ -531,12 +531,6 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	// Parallelism. Each worker gets its own plan below.
 	logPlan := calculatePacketBatchPlan(x.cfg, 0)
 
-	runOpts := ebpf.RunOptions{
-		Data:    in,
-		Flags:   unix.BPF_F_TEST_XDP_LIVE_FRAMES,
-		Context: xdpmd,
-	}
-
 	// Get NIC stats before sending (only if flag is set)
 	var nicStatsBefore NICStats
 	if x.cfg.ShowNICStats {
@@ -626,7 +620,7 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 		go func(cpu int) {
 			defer wg.Done()
 			defer p.Close()
-			if err := x.run(ctx, cpu, p, runOpts, plan); err != nil {
+			if err := x.run(ctx, cpu, p, in, xdpmd, plan); err != nil {
 				x.Logger.Error("error in run", zap.Int("cpu", cpu), zap.Error(err))
 				// Fail Fast: cancel all other goroutines on first error
 				once.Do(func() {
@@ -691,7 +685,7 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	return x.writeSummary()
 }
 
-func (x *Xdperf) run(ctx context.Context, cpu int, xdpProg *ebpf.Program, runOpts ebpf.RunOptions, plan packetBatchPlan) error {
+func (x *Xdperf) run(ctx context.Context, cpu int, xdpProg *ebpf.Program, data []byte, md coreelf.XdpMd, plan packetBatchPlan) error {
 	runtime.LockOSThread()
 	var cpuset unix.CPUSet
 	cpuset.Set(cpu)
@@ -699,9 +693,9 @@ func (x *Xdperf) run(ctx context.Context, cpu int, xdpProg *ebpf.Program, runOpt
 		return fmt.Errorf("failed to set CPU affinity: %v", err)
 	}
 	if x.pacing != nil {
-		return x.runPaced(ctx, cpu, xdpProg, runOpts.Data, runOpts.Context.(coreelf.XdpMd))
+		return x.runPaced(ctx, cpu, xdpProg, data, md)
 	}
-	return runPacketBatches(ctx, xdpProg.Run, runOpts, plan)
+	return x.runMaxSpeed(ctx, cpu, xdpProg, data, md, plan)
 }
 
 func (x *Xdperf) Close() {
