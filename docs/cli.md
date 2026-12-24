@@ -293,8 +293,10 @@ Finite TCP-only sets can omit both; sets containing packets require one.
 **Note**: When `--infinite` is set, `--count` specifies the number of packet pools (packet templates) instead of total packets to send.
 
 For finite packet mode, the total is preserved across workers and, in TCP and mixed runs with `--pps`, across PPS batches, including any remainder in the final batch.
-This count guarantee applies when no signals are delivered during transmission.
-If a signal interrupts a BPF run, the underlying library may retry the batch after sending some packets, exceeding the requested count; cancellation can also stop transmission before the budget is exhausted.
+In a packet-only run (no TCP flows), SIGINT or SIGTERM stops the run at once, before the budget is exhausted; the final statistics and the summary then show the packets actually sent.
+In such a run, other signals that interrupt a BPF run do not change the count: xdperf reads how many packets were sent and continues with the rest.
+Each such interruption pauses the worker while it enters the next run (up to tens of milliseconds on veth).
+The count is exact as long as no iteration aborts (`XDP_ABORTED`): an interrupted call sends its aborted iterations again, while a call that completes counts them as spent.
 Mixed TCP enforces the frame budget in BPF, including batch retries. Duration/signal drain and abort can send closing frames outside the budget (see above).
 
 ```shell
@@ -583,7 +585,7 @@ sudo xdperf run --device eth0 --count 100 --debugmode 1
 
 #### `--infinite`
 
-Enable infinite mode. In this mode, packets are sent continuously until interrupted with Ctrl-C: at maximum speed, or at the times of the plugin's schedule when it returns one.
+Enable infinite mode. In this mode, packets are sent continuously, at maximum speed or at the times of the plugin's schedule when it returns one, until Ctrl-C (SIGINT) or SIGTERM stops the run at once.
 
 **Constraints:**
 - Requires `--send` mode (enabled by default)
