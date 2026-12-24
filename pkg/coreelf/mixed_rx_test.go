@@ -3,11 +3,13 @@ package coreelf
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 )
 
 func TestMixedRXInstrumentation(t *testing.T) {
@@ -22,6 +24,24 @@ func TestMixedRXInstrumentation(t *testing.T) {
 	for _, name := range []string{"xdp_rx_tcp_mixed", "xdp_rx_tcp_mixed_ext"} {
 		p := spec.Programs[name]
 		old := before.Programs[name].Instructions
+		slots, blocks, slot := make([]int, len(p.Instructions)), map[int]string{}, 0
+		for i, ins := range p.Instructions {
+			slots[i] = slot
+			if ins.Symbol() == "mixed_rx_unmatched_count" || ins.Symbol() == "mixed_rx_invalid_count" {
+				blocks[slot] = ins.Symbol()
+			}
+			slot += int(ins.Size() / asm.InstructionSize)
+		}
+		// The original unmatched block lies in the main function, before the
+		// inserted blocks, so it keeps its index.
+		oldSlots, unmatched, slot := make([]int, len(old)), -1, 0
+		for i, ins := range old {
+			oldSlots[i] = slot
+			if i < len(p.Instructions) && p.Instructions[i].Symbol() == "mixed_rx_original_unmatched" {
+				unmatched = slot
+			}
+			slot += int(ins.Size() / asm.InstructionSize)
+		}
 		added, branches := 0, 0
 		for i, j := 0, 0; i < len(p.Instructions) && j < len(old); i++ {
 			if p.Instructions[i].Symbol() == "mixed_rx_unmatched_count" {
@@ -35,10 +55,18 @@ func TestMixedRXInstrumentation(t *testing.T) {
 				continue
 			}
 			a, b := old[j], p.Instructions[i]
+			from := oldSlots[j]
 			j++
 			if a.Offset != b.Offset {
 				if !a.OpCode.Class().IsJump() {
 					t.Fatalf("unexpected changed instruction: %v", a)
+				}
+				want := "mixed_rx_invalid_count"
+				if from+1+int(a.Offset) == unmatched {
+					want = "mixed_rx_unmatched_count"
+				}
+				if got := blocks[slots[i]+1+int(b.Offset)]; got != want {
+					t.Fatalf("redirected branch reaches %q, want %q: %v", got, want, b)
 				}
 				branches++
 				b.Offset = a.Offset
@@ -77,7 +105,23 @@ func TestMixedRXInstrumentation(t *testing.T) {
 }
 
 func TestMixedRXInstrumentationFailsClosed(t *testing.T) {
-	for _, kind := range []string{"missing_program", "missing_source", "wrong_branch", "different_target", "wrong_return", "numeric_call", "dispatcher_missing", "dispatcher_empty", "dispatcher_verdict", "dispatcher_edge", "dispatcher_exit", "account_missing", "account_empty"} {
+	for _, tc := range []struct{ kind, want string }{
+		{"missing_program", "xdp_rx_tcp_mixed: mixed RX program missing"},
+		{"missing_source", "xdp_rx_tcp_mixed: mixed RX diagnostic shape changed: branches=0 main=0 counter=false"},
+		{"no_subprogram", "xdp_rx_tcp_mixed: mixed RX diagnostic shape changed: branches=3 main=0 counter=true"},
+		{"wrong_branch", "xdp_rx_tcp_mixed: unexpected mixed RX length branch"},
+		{"different_target", "xdp_rx_tcp_mixed: mixed RX length branches have different targets"},
+		{"wrong_return", "xdp_rx_tcp_mixed: mixed RX invalid-header return changed"},
+		{"numeric_call", "xdp_rx_tcp_mixed: mixed RX has an unrelocatable subprogram call"},
+		{"dispatcher_missing", "mixed RX dispatcher accounting programs missing"},
+		{"dispatcher_empty", "mixed RX dispatcher accounting programs missing"},
+		{"dispatcher_verdict", "mixed RX dispatcher PASS verdict changed"},
+		{"dispatcher_edge", "mixed RX dispatcher shared exit changed"},
+		{"dispatcher_exit", "mixed RX dispatcher shared exit changed"},
+		{"account_missing", "mixed RX dispatcher accounting programs missing"},
+		{"account_empty", "mixed RX dispatcher accounting subprograms missing"},
+	} {
+		kind := tc.kind
 		t.Run(kind, func(t *testing.T) {
 			spec, err := LoadBpf()
 			if err != nil {
@@ -115,6 +159,10 @@ func TestMixedRXInstrumentationFailsClosed(t *testing.T) {
 				for i := range p.Instructions {
 					p.Instructions[i].Metadata = asm.Metadata{}
 				}
+			case "no_subprogram":
+				for i, ins := range p.Instructions {
+					p.Instructions[i] = btf.WithFuncMetadata(ins, nil)
+				}
 			case "numeric_call":
 				for i, ins := range p.Instructions {
 					if ins.IsFunctionCall() {
@@ -147,8 +195,12 @@ func TestMixedRXInstrumentationFailsClosed(t *testing.T) {
 					offset += int(ins.Size() / asm.InstructionSize)
 				}
 			}
-			if err := PrepareMixedRXDiagnostics(spec); err == nil {
+			err = PrepareMixedRXDiagnostics(spec)
+			if err == nil {
 				t.Fatal("accepted unsupported instruction layout")
+			}
+			if !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("error %q, want %q", err, tc.want)
 			}
 		})
 	}
@@ -167,7 +219,16 @@ func instructionsEqual(t *testing.T, a, b *ebpf.ProgramSpec) bool {
 }
 
 func TestMixedRXExtendedFailsClosed(t *testing.T) {
-	for _, kind := range []string{"timestamp_branch", "unmatched_branch", "context_argument", "tail_call", "neighbor_check", "diagnostic_source"} {
+	for _, tc := range []struct{ kind, want string }{
+		{"timestamp_branch", "xdp_rx_tcp_mixed_ext: mixed RX diagnostic shape changed"},
+		{"unmatched_branch", "extended RX unmatched/context shape changed"},
+		{"context_argument", "extended RX unmatched/context shape changed"},
+		{"tail_call", "extended RX unmatched/context shape changed"},
+		{"two_tail_calls", "extended RX unmatched/context shape changed"},
+		{"neighbor_check", "extended RX unmatched neighbor check changed"},
+		{"diagnostic_source", "legacy RX diagnostic function mixed_rx_terminal missing"},
+	} {
+		kind := tc.kind
 		t.Run(kind, func(t *testing.T) {
 			spec, err := LoadBpf()
 			if err != nil {
@@ -205,6 +266,13 @@ func TestMixedRXExtendedFailsClosed(t *testing.T) {
 						break
 					}
 				}
+			case "two_tail_calls":
+				for i, ins := range p.Instructions {
+					if ins.OpCode == asm.Call.Op(asm.ImmSource) && ins.Constant == int64(asm.FnTailCall) {
+						p.Instructions = slices.Insert(p.Instructions, i+1, ins)
+						break
+					}
+				}
 			case "neighbor_check":
 				for i, ins := range p.Instructions {
 					if ins.Source() != nil && strings.TrimSpace(ins.Source().String()) == "if (inner.neighbor)" {
@@ -219,8 +287,12 @@ func TestMixedRXExtendedFailsClosed(t *testing.T) {
 					}
 				}
 			}
-			if err := PrepareMixedRXDiagnostics(spec); err == nil {
+			err = PrepareMixedRXDiagnostics(spec)
+			if err == nil {
 				t.Fatal("accepted changed extended RX layout")
+			}
+			if !strings.HasPrefix(err.Error(), tc.want) {
+				t.Fatalf("error %q, want %q", err, tc.want)
 			}
 		})
 	}

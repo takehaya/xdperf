@@ -2,6 +2,7 @@ package coreelf
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -36,70 +37,21 @@ func prepareMixedRXProgram(p *ebpf.ProgramSpec) error {
 		return fmt.Errorf("mixed RX program missing")
 	}
 	const label = "mixed_rx_invalid_count"
-	for _, ins := range p.Instructions {
-		if ins.Symbol() == label {
-			return nil
-		}
+	if hasSymbol(p.Instructions, label) {
+		return nil
 	}
-	// BTF source lines survive bpf2go's debug stripping. Fail closed if compiler
-	// changes invalidate this shape, rather than silently leaving drops uncounted.
-	const condition = "if (hl < 20 || ip_end < l4 + hl || ip_end > inner.limit)"
-	var edges []int
-	timestampEdges := 0
-	timestampCall := false
-	source := ""
-	mainEnd, mainSlots := 0, 0
-	offset := 0
-	target := -1
-	countFound := false
-	offsets := make([]int, len(p.Instructions))
-	for i, ins := range p.Instructions {
-		offsets[i] = offset
-		if ins.Symbol() == "mixed_rx_count" {
-			countFound = true
-		}
-		if i > 0 && mainEnd == 0 && btf.FuncMetadata(&ins) != nil {
-			mainEnd = i
-			mainSlots = offset
-		}
-		if ins.Source() != nil {
-			source = strings.TrimSpace(ins.Source().String())
-		}
-		if mainEnd == 0 && source == condition && ins.OpCode.Class().IsJump() {
-			expected := []asm.OpCode{asm.JLT.Imm32(asm.R0, 0, "").OpCode, asm.JLT.Reg32(asm.R0, asm.R1, "").OpCode, asm.JGT.Reg32(asm.R0, asm.R1, "").OpCode}
-			if len(edges) >= len(expected) || ins.OpCode != expected[len(edges)] || (len(edges) == 0 && ins.Constant != 20) {
-				return fmt.Errorf("unexpected mixed RX length branch: %s", ins.OpCode)
-			}
-			dest := offset + 1 + int(ins.Offset)
-			if target != -1 && target != dest {
-				return fmt.Errorf("mixed RX length branches have different targets")
-			}
-			target = dest
-			edges = append(edges, i)
-		}
-		if mainEnd == 0 && ins.IsFunctionCall() && ins.Reference() == "tcp_parse_timestamp" {
-			timestampCall = true
-		}
-		if mainEnd == 0 && strings.Contains(source, "tcp_parse_timestamp(ctx") && ins.OpCode == asm.JSLT.Imm32(asm.R0, 0, "").OpCode && ins.Dst == asm.R0 && ins.Constant == 0 {
-			if target != offset+1+int(ins.Offset) {
-				return fmt.Errorf("mixed RX timestamp return changed")
-			}
-			edges = append(edges, i)
-			timestampEdges++
-		}
-		offset += int(ins.Size() / asm.InstructionSize)
+	layout := scanRXLayout(p.Instructions)
+	found, err := findInvalidHeaderEdges(layout.mainScope(p.Instructions), layout.offsets)
+	if err != nil {
+		return err
 	}
-	if len(edges)-timestampEdges != 3 || mainEnd == 0 || !countFound || (timestampCall && timestampEdges != 1) || (!timestampCall && timestampEdges != 0) {
-		return fmt.Errorf("mixed RX diagnostic shape changed: branches=%d main=%d counter=%v", len(edges), mainEnd, countFound)
+	mainEnd := layout.mainEnd
+	countFound := hasSymbol(p.Instructions, "mixed_rx_count")
+	if len(found.edges)-found.timestampEdges != 3 || mainEnd == 0 || !countFound || (found.timestampCall && found.timestampEdges != 1) || (!found.timestampCall && found.timestampEdges != 0) {
+		return fmt.Errorf("mixed RX diagnostic shape changed: branches=%d main=%d counter=%v", len(found.edges), mainEnd, countFound)
 	}
 	// The old shared return must copy the preselected verdict to r0 and exit.
-	returnIndex := -1
-	for i, off := range offsets[:mainEnd] {
-		if off == target {
-			returnIndex = i
-			break
-		}
-	}
+	returnIndex := slices.Index(layout.offsets[:mainEnd], found.target)
 	if returnIndex < 0 || returnIndex+1 >= mainEnd || p.Instructions[returnIndex].OpCode != asm.Mov.Op32(asm.RegSource) || p.Instructions[returnIndex].Dst != asm.R0 || p.Instructions[returnIndex+1].OpCode != asm.Exit.Op(asm.ImmSource) {
 		return fmt.Errorf("mixed RX invalid-header return changed")
 	}
@@ -120,14 +72,107 @@ func prepareMixedRXProgram(p *ebpf.ProgramSpec) error {
 	updated = append(updated, p.Instructions[:mainEnd]...)
 	updated = append(updated, block...)
 	updated = append(updated, p.Instructions[mainEnd:]...)
-	for _, i := range edges {
-		distance := mainSlots - offsets[i] - 1
+	for _, i := range found.edges {
+		distance := layout.mainSlots - layout.offsets[i] - 1
 		if distance < 0 || distance > 32767 {
 			return fmt.Errorf("mixed RX diagnostic branch out of range")
 		}
 		updated[i].Offset = int16(distance)
 	}
 	p.Instructions = updated
+	return nil
+}
+
+func hasSymbol(insns asm.Instructions, symbol string) bool {
+	for _, ins := range insns {
+		if ins.Symbol() == symbol {
+			return true
+		}
+	}
+	return false
+}
+
+// rxLayout locates instructions by slot. Branch offsets count slots, and a
+// 64-bit immediate load takes two.
+type rxLayout struct {
+	offsets   []int
+	mainEnd   int // first subprogram instruction, or 0 when there is none
+	mainSlots int
+}
+
+func scanRXLayout(insns asm.Instructions) rxLayout {
+	layout := rxLayout{offsets: make([]int, len(insns))}
+	offset := 0
+	for i, ins := range insns {
+		layout.offsets[i] = offset
+		if i > 0 && layout.mainEnd == 0 && btf.FuncMetadata(&ins) != nil {
+			layout.mainEnd = i
+			layout.mainSlots = offset
+		}
+		offset += int(ins.Size() / asm.InstructionSize)
+	}
+	return layout
+}
+
+// mainScope returns the instructions searched for main-function branches.
+// Without a subprogram that is the whole program, which callers then reject.
+func (l rxLayout) mainScope(insns asm.Instructions) asm.Instructions {
+	if l.mainEnd == 0 {
+		return insns
+	}
+	return insns[:l.mainEnd]
+}
+
+// invalidHeaderEdges are the main-function branches to the shared
+// invalid-header return: three length checks and, when timestamps are
+// parsed, the negative tcp_parse_timestamp result.
+type invalidHeaderEdges struct {
+	edges          []int
+	timestampEdges int
+	timestampCall  bool
+	target         int
+}
+
+func findInvalidHeaderEdges(insns asm.Instructions, offsets []int) (invalidHeaderEdges, error) {
+	// BTF source lines survive bpf2go's debug stripping. Fail closed if compiler
+	// changes invalidate this shape, rather than silently leaving drops uncounted.
+	const condition = "if (hl < 20 || ip_end < l4 + hl || ip_end > inner.limit)"
+	found := invalidHeaderEdges{target: -1}
+	source := ""
+	for i, ins := range insns {
+		if ins.Source() != nil {
+			source = strings.TrimSpace(ins.Source().String())
+		}
+		if source == condition && ins.OpCode.Class().IsJump() {
+			if err := found.addLengthBranch(i, offsets[i], ins); err != nil {
+				return found, err
+			}
+		}
+		if ins.IsFunctionCall() && ins.Reference() == "tcp_parse_timestamp" {
+			found.timestampCall = true
+		}
+		if strings.Contains(source, "tcp_parse_timestamp(ctx") && ins.OpCode == asm.JSLT.Imm32(asm.R0, 0, "").OpCode && ins.Dst == asm.R0 && ins.Constant == 0 {
+			if found.target != offsets[i]+1+int(ins.Offset) {
+				return found, fmt.Errorf("mixed RX timestamp return changed")
+			}
+			found.edges = append(found.edges, i)
+			found.timestampEdges++
+		}
+	}
+	return found, nil
+}
+
+func (e *invalidHeaderEdges) addLengthBranch(i, offset int, ins asm.Instruction) error {
+	expected := []asm.OpCode{asm.JLT.Imm32(asm.R0, 0, "").OpCode, asm.JLT.Reg32(asm.R0, asm.R1, "").OpCode, asm.JGT.Reg32(asm.R0, asm.R1, "").OpCode}
+	if len(e.edges) >= len(expected) || ins.OpCode != expected[len(e.edges)] || (len(e.edges) == 0 && ins.Constant != 20) {
+		return fmt.Errorf("unexpected mixed RX length branch: %s", ins.OpCode)
+	}
+	dest := offset + 1 + int(ins.Offset)
+	if e.target != -1 && e.target != dest {
+		return fmt.Errorf("mixed RX length branches have different targets")
+	}
+	e.target = dest
+	e.edges = append(e.edges, i)
 	return nil
 }
 
@@ -205,51 +250,18 @@ func prepareMixedRXDispatcher(spec *ebpf.CollectionSpec) error {
 // block after diagnostics. No normal-path instruction or stack slot is added.
 func prepareExtendedRXUnmatched(p, legacy *ebpf.ProgramSpec) error {
 	const label = "mixed_rx_unmatched_count"
-	for _, ins := range p.Instructions {
-		if ins.Symbol() == label {
-			return nil
-		}
+	if hasSymbol(p.Instructions, label) {
+		return nil
 	}
-	offset, mainEnd, mainSlots, target := 0, 0, 0, -1
-	source := ""
-	offsets := make([]int, len(p.Instructions))
-	var context asm.Instruction
-	tailCalls := 0
-	for i, ins := range p.Instructions {
-		offsets[i] = offset
-		if i > 0 && mainEnd == 0 && btf.FuncMetadata(&ins) != nil {
-			mainEnd = i
-			mainSlots = offset
-		}
-		if ins.Source() != nil {
-			source = strings.TrimSpace(ins.Source().String())
-		}
-		if mainEnd == 0 && source == "if (!parsed)" && ins.OpCode == asm.JEq.Imm32(asm.R0, 0, "").OpCode && ins.Constant == 0 {
-			target = offset + 1 + int(ins.Offset)
-		}
-		if mainEnd == 0 && ins.OpCode == asm.Call.Op(asm.ImmSource) && ins.Constant == int64(asm.FnTailCall) {
-			tailCalls++
-			for j := i - 1; j >= 0; j-- {
-				if p.Instructions[j].Dst == asm.R1 {
-					context = p.Instructions[j]
-					break
-				}
-			}
-		}
-		offset += int(ins.Size() / asm.InstructionSize)
-	}
-	validContext := context.OpCode == asm.LoadMemOp(asm.DWord) && context.Dst == asm.R1 && context.Src == asm.RFP
-	validContext = validContext || (context.OpCode == asm.Mov.Op(asm.RegSource) && context.Dst == asm.R1 && context.Src >= asm.R6 && context.Src <= asm.R9)
-	if target < 0 || mainEnd == 0 || tailCalls != 1 || !validContext {
+	layout := scanRXLayout(p.Instructions)
+	mainEnd := layout.mainEnd
+	scope := layout.mainScope(p.Instructions)
+	target := unmatchedTarget(scope, layout.offsets)
+	context, tailCalls := tailCallContext(scope)
+	if target < 0 || mainEnd == 0 || tailCalls != 1 || !validContext(context) {
 		return fmt.Errorf("extended RX unmatched/context shape changed")
 	}
-	targetIndex := -1
-	for i, off := range offsets[:mainEnd] {
-		if off == target {
-			targetIndex = i
-			break
-		}
-	}
+	targetIndex := slices.Index(layout.offsets[:mainEnd], target)
 	if targetIndex < 0 {
 		return fmt.Errorf("extended RX unmatched target missing")
 	}
@@ -267,8 +279,8 @@ func prepareExtendedRXUnmatched(p, legacy *ebpf.ProgramSpec) error {
 	updated[targetIndex] = updated[targetIndex].WithSymbol("mixed_rx_original_unmatched")
 	edges := 0
 	for i, ins := range updated {
-		if ins.OpCode.Class().IsJump() && ins.OpCode.JumpOp() != asm.Call && ins.OpCode.JumpOp() != asm.Exit && offsets[i]+1+int(ins.Offset) == target {
-			distance := mainSlots - offsets[i] - 1
+		if ins.OpCode.Class().IsJump() && ins.OpCode.JumpOp() != asm.Call && ins.OpCode.JumpOp() != asm.Exit && layout.offsets[i]+1+int(ins.Offset) == target {
+			distance := layout.mainSlots - layout.offsets[i] - 1
 			if distance < 0 || distance > 32767 {
 				return fmt.Errorf("extended RX unmatched branch out of range")
 			}
@@ -282,22 +294,65 @@ func prepareExtendedRXUnmatched(p, legacy *ebpf.ProgramSpec) error {
 	updated = append(updated, context.WithSymbol(label), asm.Call.Label("mixed_rx_unmatched"), asm.Ja.Label("mixed_rx_original_unmatched"))
 	updated = append(updated, p.Instructions[mainEnd:]...)
 	for _, name := range []string{"mixed_rx_unmatched", "mixed_rx_terminal", "mixed_rx_count"} {
-		first, last := -1, len(legacy.Instructions)
-		for i, ins := range legacy.Instructions {
-			if ins.Symbol() == name {
-				first = i
-				continue
-			}
-			if first >= 0 && i > first && btf.FuncMetadata(&ins) != nil {
-				last = i
-				break
-			}
-		}
-		if first < 0 {
+		fn, ok := subprogram(legacy.Instructions, name)
+		if !ok {
 			return fmt.Errorf("legacy RX diagnostic function %s missing", name)
 		}
-		updated = append(updated, legacy.Instructions[first:last]...)
+		updated = append(updated, fn...)
 	}
 	p.Instructions = updated
 	return nil
+}
+
+func unmatchedTarget(insns asm.Instructions, offsets []int) int {
+	target, source := -1, ""
+	for i, ins := range insns {
+		if ins.Source() != nil {
+			source = strings.TrimSpace(ins.Source().String())
+		}
+		if source == "if (!parsed)" && ins.OpCode == asm.JEq.Imm32(asm.R0, 0, "").OpCode && ins.Constant == 0 {
+			target = offsets[i] + 1 + int(ins.Offset)
+		}
+	}
+	return target
+}
+
+func tailCallContext(insns asm.Instructions) (asm.Instruction, int) {
+	var context asm.Instruction
+	tailCalls := 0
+	for i, ins := range insns {
+		if ins.OpCode == asm.Call.Op(asm.ImmSource) && ins.Constant == int64(asm.FnTailCall) {
+			tailCalls++
+			for j := i - 1; j >= 0; j-- {
+				if insns[j].Dst == asm.R1 {
+					context = insns[j]
+					break
+				}
+			}
+		}
+	}
+	return context, tailCalls
+}
+
+func validContext(ins asm.Instruction) bool {
+	valid := ins.OpCode == asm.LoadMemOp(asm.DWord) && ins.Dst == asm.R1 && ins.Src == asm.RFP
+	return valid || (ins.OpCode == asm.Mov.Op(asm.RegSource) && ins.Dst == asm.R1 && ins.Src >= asm.R6 && ins.Src <= asm.R9)
+}
+
+func subprogram(insns asm.Instructions, name string) (asm.Instructions, bool) {
+	first, last := -1, len(insns)
+	for i, ins := range insns {
+		if ins.Symbol() == name {
+			first = i
+			continue
+		}
+		if first >= 0 && i > first && btf.FuncMetadata(&ins) != nil {
+			last = i
+			break
+		}
+	}
+	if first < 0 {
+		return nil, false
+	}
+	return insns[first:last], true
 }
