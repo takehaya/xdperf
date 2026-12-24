@@ -66,6 +66,12 @@ func same(a, b asm.Instruction) bool {
 func compareNormal(a, b *ebpf.ProgramSpec, dispatch bool) {
 	ga, gb := newGraph(a), newGraph(b)
 	ca, cb := ga.cold(dispatch), gb.cold(dispatch)
+	funcs, total := walkNormal(a.Name, ga, gb, ca, cb)
+	checked, n := compareCalled(ga, gb, funcs)
+	total += n
+	fmt.Printf("%s: normal graph identical (%d instructions, %d called functions)\n", a.Name, total, len(checked))
+}
+func walkNormal(name string, ga, gb *graph, ca, cb int) (map[string]bool, int) {
 	queue := [][2]int{{0, 0}}
 	seen := map[[2]int]bool{}
 	funcs := map[string]bool{}
@@ -81,27 +87,10 @@ func compareNormal(a, b *ebpf.ProgramSpec, dispatch bool) {
 		x, y := ga.ins[i], gb.ins[j]
 		jump := x.OpCode.Class().IsJump() && x.OpCode.JumpOp() != asm.Call && x.OpCode.JumpOp() != asm.Exit
 		if jump {
-			xx, yy := x, y
-			xx.Offset = 0
-			yy.Offset = 0
-			if !same(xx, yy) {
-				panic(fmt.Sprintf("%s normal instruction differs: %d:%v -> %d:%v", a.Name, i, x, j, y))
-			}
-			ta, tb := ga.target(i), gb.target(j)
-			invalid := ga.source[i] == "if (hl < 20 || ip_end < l4 + hl || ip_end > inner.limit)" || (strings.Contains(ga.source[i], "tcp_parse_timestamp(ctx") && x.OpCode.JumpOp() == asm.JSGT)
-			if ta == ca {
-				if tb != cb {
-					panic("cold target mismatch")
-				}
-			} else if !invalid {
-				queue = append(queue, [2]int{ta, tb})
-			}
-			if x.OpCode.JumpOp() != asm.Ja {
-				queue = append(queue, [2]int{i + 1, j + 1})
-			}
+			queue = append(queue, jumpSuccessors(name, ga, gb, i, j, ca, cb)...)
 		} else {
 			if !same(x, y) {
-				panic(fmt.Sprintf("%s normal instruction differs: %d:%v -> %d:%v", a.Name, i, x, j, y))
+				panic(fmt.Sprintf("%s normal instruction differs: %d:%v -> %d:%v", name, i, x, j, y))
 			}
 			if x.IsFunctionCall() {
 				funcs[x.Reference()] = true
@@ -112,7 +101,34 @@ func compareNormal(a, b *ebpf.ProgramSpec, dispatch bool) {
 		}
 		total++
 	}
+	return funcs, total
+}
+func jumpSuccessors(name string, ga, gb *graph, i, j, ca, cb int) [][2]int {
+	x, y := ga.ins[i], gb.ins[j]
+	xx, yy := x, y
+	xx.Offset = 0
+	yy.Offset = 0
+	if !same(xx, yy) {
+		panic(fmt.Sprintf("%s normal instruction differs: %d:%v -> %d:%v", name, i, x, j, y))
+	}
+	ta, tb := ga.target(i), gb.target(j)
+	invalid := ga.source[i] == "if (hl < 20 || ip_end < l4 + hl || ip_end > inner.limit)" || (strings.Contains(ga.source[i], "tcp_parse_timestamp(ctx") && x.OpCode.JumpOp() == asm.JSGT)
+	var next [][2]int
+	if ta == ca {
+		if tb != cb {
+			panic("cold target mismatch")
+		}
+	} else if !invalid {
+		next = append(next, [2]int{ta, tb})
+	}
+	if x.OpCode.JumpOp() != asm.Ja {
+		next = append(next, [2]int{i + 1, j + 1})
+	}
+	return next
+}
+func compareCalled(ga, gb *graph, funcs map[string]bool) (map[string]bool, int) {
 	checked := map[string]bool{}
+	total := 0
 	for len(funcs) > 0 {
 		var name string
 		for n := range funcs {
@@ -129,26 +145,30 @@ func compareNormal(a, b *ebpf.ProgramSpec, dispatch bool) {
 		if !oka || !okb {
 			panic("missing function " + name)
 		}
-		for n := 0; ; n++ {
-			enda := ia+n == len(ga.ins) || (n > 0 && ga.ins[ia+n].Symbol() != "")
-			endb := ib+n == len(gb.ins) || (n > 0 && gb.ins[ib+n].Symbol() != "")
-			if enda || endb {
-				if enda != endb {
-					panic("function length differs: " + name)
-				}
-				break
-			}
-			x, y := ga.ins[ia+n], gb.ins[ib+n]
-			if !same(x, y) {
-				panic(fmt.Sprintf("%s differs at %d: %v -> %v", name, n, x, y))
-			}
-			if x.IsFunctionCall() {
-				funcs[x.Reference()] = true
-			}
-			total++
-		}
+		total += compareFunction(name, ga, gb, ia, ib, funcs)
 	}
-	fmt.Printf("%s: normal graph identical (%d instructions, %d called functions)\n", a.Name, total, len(checked))
+	return checked, total
+}
+func compareFunction(name string, ga, gb *graph, ia, ib int, funcs map[string]bool) int {
+	total := 0
+	for n := 0; ; n++ {
+		enda := ia+n == len(ga.ins) || (n > 0 && ga.ins[ia+n].Symbol() != "")
+		endb := ib+n == len(gb.ins) || (n > 0 && gb.ins[ib+n].Symbol() != "")
+		if enda || endb {
+			if enda != endb {
+				panic("function length differs: " + name)
+			}
+			return total
+		}
+		x, y := ga.ins[ia+n], gb.ins[ib+n]
+		if !same(x, y) {
+			panic(fmt.Sprintf("%s differs at %d: %v -> %v", name, n, x, y))
+		}
+		if x.IsFunctionCall() {
+			funcs[x.Reference()] = true
+		}
+		total++
+	}
 }
 func main() {
 	if len(os.Args) != 3 {

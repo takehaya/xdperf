@@ -109,33 +109,8 @@ func readManifest(data []byte) (manifest, error) {
 		return m, fmt.Errorf("incomplete manifest")
 	}
 	for _, t := range m.Types {
-		if !cIdentifier(t.C) {
-			return m, fmt.Errorf("invalid C type %q", t.C)
-		}
-		if t.Kind != "wire" && t.Kind != "internal" {
-			return m, fmt.Errorf("%s: explicit wire/internal kind required", t.C)
-		}
-		if (t.Kind == "wire" && t.Endian != "big" && t.Endian != "little") || (t.Kind == "internal" && t.Endian != "") {
-			return m, fmt.Errorf("%s: invalid endian policy", t.C)
-		}
-		for _, s := range []string{t.Go, t.Go + "Size", t.Go + "Align"} {
-			if err := add(s); err != nil {
-				return m, err
-			}
-		}
-		local := map[string]bool{"MarshalTo": true, "UnmarshalFrom": true}
-		cfields := map[string]bool{}
-		for _, f := range t.Fields {
-			if !cIdentifier(f.C) || !token.IsIdentifier(f.Go) || !token.IsExported(f.Go) || local[f.Go] || cfields[f.C] {
-				return m, fmt.Errorf("%s.%s: invalid or duplicate field", t.C, f.C)
-			}
-			local[f.Go] = true
-			cfields[f.C] = true
-			for _, suffix := range []string{"Offset", "Size"} {
-				if err := add(t.Go + f.Go + suffix); err != nil {
-					return m, err
-				}
-			}
+		if err := checkType(t, add); err != nil {
+			return m, err
 		}
 	}
 	for _, c := range m.Constants {
@@ -147,6 +122,37 @@ func readManifest(data []byte) (manifest, error) {
 		}
 	}
 	return m, nil
+}
+func checkType(t typeSpec, add func(string) error) error {
+	if !cIdentifier(t.C) {
+		return fmt.Errorf("invalid C type %q", t.C)
+	}
+	if t.Kind != "wire" && t.Kind != "internal" {
+		return fmt.Errorf("%s: explicit wire/internal kind required", t.C)
+	}
+	if (t.Kind == "wire" && t.Endian != "big" && t.Endian != "little") || (t.Kind == "internal" && t.Endian != "") {
+		return fmt.Errorf("%s: invalid endian policy", t.C)
+	}
+	for _, s := range []string{t.Go, t.Go + "Size", t.Go + "Align"} {
+		if err := add(s); err != nil {
+			return err
+		}
+	}
+	local := map[string]bool{"MarshalTo": true, "UnmarshalFrom": true}
+	cfields := map[string]bool{}
+	for _, f := range t.Fields {
+		if !cIdentifier(f.C) || !token.IsIdentifier(f.Go) || !token.IsExported(f.Go) || local[f.Go] || cfields[f.C] {
+			return fmt.Errorf("%s.%s: invalid or duplicate field", t.C, f.C)
+		}
+		local[f.Go] = true
+		cfields[f.C] = true
+		for _, suffix := range []string{"Offset", "Size"} {
+			if err := add(t.Go + f.Go + suffix); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 func cIdentifier(s string) bool {
 	if s == "" {
@@ -234,60 +240,74 @@ func extract(spec *btf.Spec, m manifest) (schema, error) {
 		s.Constants = append(s.Constants, constant{c.Go, int64(int32(v))})
 	}
 	for i, t := range m.Types {
-		var st *btf.Struct
-		if err := spec.TypeByName(t.C, &st); err != nil {
-			return s, fmt.Errorf("%s retention: %w", t.C, err)
-		}
-		align, ok := values[fmt.Sprintf("xd_a%d", i)]
-		if !ok || align == 0 {
-			return s, fmt.Errorf("%s: missing alignment", t.C)
-		}
-		r := record{C: t.C, Go: t.Go, Kind: t.Kind, Endian: t.Endian, Size: st.Size, Align: uint32(align)}
-		if len(st.Members) != len(t.Fields) {
-			return s, fmt.Errorf("%s: manifest must name all %d fields", t.C, len(st.Members))
-		}
-		var end uint32
-		for j, mem := range st.Members {
-			path := t.C + "." + mem.Name
-			if mem.Name != t.Fields[j].C || mem.Name == "" {
-				return s, fmt.Errorf("%s: field order/name differs from manifest", path)
-			}
-			if mem.BitfieldSize != 0 || mem.Offset%8 != 0 {
-				return s, fmt.Errorf("%s: bitfield unsupported", path)
-			}
-			typ := mem.Type
-			var count uint32
-			if a, ok := btf.UnderlyingType(typ).(*btf.Array); ok {
-				if a.Nelems == 0 {
-					return s, fmt.Errorf("%s: flexible array unsupported", path)
-				}
-				count = a.Nelems
-				typ = a.Type
-			}
-			n, err := integer(typ)
-			if err != nil {
-				return s, fmt.Errorf("%s: %w", path, err)
-			}
-			size := uint64(n.Size)
-			if count > 0 {
-				size *= uint64(count)
-			}
-			off := uint32(mem.Offset / 8)
-			if size > uint64(st.Size) || uint64(off)+size > uint64(st.Size) || off < end {
-				return s, fmt.Errorf("%s: invalid bounds", path)
-			}
-			if t.Kind == "wire" && off != end {
-				return s, fmt.Errorf("%s: implicit wire padding", path)
-			}
-			r.Fields = append(r.Fields, field{mem.Name, t.Fields[j].Go, off, uint32(size), n.Size, count, n.Encoding == btf.Signed})
-			end = off + uint32(size)
-		}
-		if t.Kind == "wire" && end != st.Size {
-			return s, fmt.Errorf("%s: implicit wire tail padding", t.C)
+		r, err := extractRecord(spec, t, values, i)
+		if err != nil {
+			return s, err
 		}
 		s.Records = append(s.Records, r)
 	}
 	return s, nil
+}
+func extractRecord(spec *btf.Spec, t typeSpec, values map[string]uint64, i int) (record, error) {
+	var st *btf.Struct
+	if err := spec.TypeByName(t.C, &st); err != nil {
+		return record{}, fmt.Errorf("%s retention: %w", t.C, err)
+	}
+	align, ok := values[fmt.Sprintf("xd_a%d", i)]
+	if !ok || align == 0 {
+		return record{}, fmt.Errorf("%s: missing alignment", t.C)
+	}
+	r := record{C: t.C, Go: t.Go, Kind: t.Kind, Endian: t.Endian, Size: st.Size, Align: uint32(align)}
+	if len(st.Members) != len(t.Fields) {
+		return record{}, fmt.Errorf("%s: manifest must name all %d fields", t.C, len(st.Members))
+	}
+	var end uint32
+	for j, mem := range st.Members {
+		f, err := extractField(t, t.Fields[j], mem, st.Size, end)
+		if err != nil {
+			return record{}, err
+		}
+		r.Fields = append(r.Fields, f)
+		end = f.Offset + f.Size
+	}
+	if t.Kind == "wire" && end != st.Size {
+		return record{}, fmt.Errorf("%s: implicit wire tail padding", t.C)
+	}
+	return r, nil
+}
+func extractField(t typeSpec, want fieldSpec, mem btf.Member, structSize, end uint32) (field, error) {
+	path := t.C + "." + mem.Name
+	if mem.Name != want.C || mem.Name == "" {
+		return field{}, fmt.Errorf("%s: field order/name differs from manifest", path)
+	}
+	if mem.BitfieldSize != 0 || mem.Offset%8 != 0 {
+		return field{}, fmt.Errorf("%s: bitfield unsupported", path)
+	}
+	typ := mem.Type
+	var count uint32
+	if a, ok := btf.UnderlyingType(typ).(*btf.Array); ok {
+		if a.Nelems == 0 {
+			return field{}, fmt.Errorf("%s: flexible array unsupported", path)
+		}
+		count = a.Nelems
+		typ = a.Type
+	}
+	n, err := integer(typ)
+	if err != nil {
+		return field{}, fmt.Errorf("%s: %w", path, err)
+	}
+	size := uint64(n.Size)
+	if count > 0 {
+		size *= uint64(count)
+	}
+	off := uint32(mem.Offset / 8)
+	if size > uint64(structSize) || uint64(off)+size > uint64(structSize) || off < end {
+		return field{}, fmt.Errorf("%s: invalid bounds", path)
+	}
+	if t.Kind == "wire" && off != end {
+		return field{}, fmt.Errorf("%s: implicit wire padding", path)
+	}
+	return field{mem.Name, want.Go, off, uint32(size), n.Size, count, n.Encoding == btf.Signed}, nil
 }
 func assertions(s schema, m manifest) string {
 	var b strings.Builder
@@ -325,81 +345,14 @@ func emit(s schema, m manifest) (map[string][]byte, error) {
 	for _, b := range []*strings.Builder{&types, &codec} {
 		fmt.Fprintf(b, "// Code generated by packetdefs-gen; DO NOT EDIT.\npackage %s\n\n", m.Package)
 	}
-	wire, multibyte := false, false
-	for _, r := range s.Records {
-		if r.Kind == "wire" {
-			wire = true
-			for _, f := range r.Fields {
-				if f.Width > 1 {
-					multibyte = true
-				}
-			}
-		}
-	}
-	if wire {
-		codec.WriteString("import (\"fmt\"\n")
-		if multibyte {
-			codec.WriteString("\"encoding/binary\"\n")
-		}
-		codec.WriteString(")\n")
-	}
+	codec.WriteString(codecImports(s.Records))
 	for _, c := range s.Constants {
 		fmt.Fprintf(&types, "const %s = %d\n", c.Name, c.Value)
 	}
 	for _, r := range s.Records {
-		fmt.Fprintf(&types, "// %s is a value type; its Go memory layout is not a C ABI.\ntype %s struct {\n", r.Go, r.Go)
-		for _, f := range r.Fields {
-			fmt.Fprintf(&types, "%s %s\n", f.Go, goType(f))
-		}
-		types.WriteString("}\n")
-		fmt.Fprintf(&types, "const (%sSize = %d; %sAlign = %d\n", r.Go, r.Size, r.Go, r.Align)
-		for _, f := range r.Fields {
-			fmt.Fprintf(&types, "%s%sOffset = %d; %s%sSize = %d\n", r.Go, f.Go, f.Offset, r.Go, f.Go, f.Size)
-		}
-		types.WriteString(")\n")
-		if r.Kind != "wire" {
-			continue
-		}
-		order := "BigEndian"
-		if r.Endian == "little" {
-			order = "LittleEndian"
-		}
-		for _, marshal := range []bool{true, false} {
-			if marshal {
-				fmt.Fprintf(&codec, "func (v %s) MarshalTo(buf []byte) error {\n", r.Go)
-			} else {
-				fmt.Fprintf(&codec, "func (v *%s) UnmarshalFrom(buf []byte) error {\n", r.Go)
-			}
-			fmt.Fprintf(&codec, "if len(buf)<%sSize { return fmt.Errorf(\"%s: need %%d bytes, got %%d\", %sSize, len(buf)) }\n", r.Go, r.Go, r.Go)
-			for _, f := range r.Fields {
-				access := "v." + f.Go
-				offset := fmt.Sprint(f.Offset)
-				if f.Count > 0 {
-					fmt.Fprintf(&codec, "for i := range %s {\n", access)
-					access += "[i]"
-					offset += fmt.Sprintf("+i*%d", f.Width)
-				}
-				plain := f
-				plain.Count = 0
-				if f.Width == 1 {
-					if marshal {
-						fmt.Fprintf(&codec, "buf[%s] = byte(%s)\n", offset, access)
-					} else {
-						fmt.Fprintf(&codec, "%s = %s(buf[%s])\n", access, goType(plain), offset)
-					}
-				} else {
-					slice := fmt.Sprintf("buf[%s: %s+%d]", offset, offset, f.Width)
-					if marshal {
-						fmt.Fprintf(&codec, "binary.%s.PutUint%d(%s, uint%d(%s))\n", order, f.Width*8, slice, f.Width*8, access)
-					} else {
-						fmt.Fprintf(&codec, "%s = %s(binary.%s.Uint%d(%s))\n", access, goType(plain), order, f.Width*8, slice)
-					}
-				}
-				if f.Count > 0 {
-					codec.WriteString("}\n")
-				}
-			}
-			codec.WriteString("return nil\n}\n")
+		emitType(&types, r)
+		if r.Kind == "wire" {
+			emitCodec(&codec, r)
 		}
 	}
 	out := map[string][]byte{}
@@ -411,6 +364,84 @@ func emit(s schema, m manifest) (map[string][]byte, error) {
 		out[name] = v
 	}
 	return out, nil
+}
+func codecImports(records []record) string {
+	wire, multibyte := false, false
+	for _, r := range records {
+		if r.Kind == "wire" {
+			wire = true
+			for _, f := range r.Fields {
+				if f.Width > 1 {
+					multibyte = true
+				}
+			}
+		}
+	}
+	if !wire {
+		return ""
+	}
+	if multibyte {
+		return "import (\"fmt\"\n\"encoding/binary\"\n)\n"
+	}
+	return "import (\"fmt\"\n)\n"
+}
+func emitType(b *strings.Builder, r record) {
+	fmt.Fprintf(b, "// %s is a value type; its Go memory layout is not a C ABI.\ntype %s struct {\n", r.Go, r.Go)
+	for _, f := range r.Fields {
+		fmt.Fprintf(b, "%s %s\n", f.Go, goType(f))
+	}
+	b.WriteString("}\n")
+	fmt.Fprintf(b, "const (%sSize = %d; %sAlign = %d\n", r.Go, r.Size, r.Go, r.Align)
+	for _, f := range r.Fields {
+		fmt.Fprintf(b, "%s%sOffset = %d; %s%sSize = %d\n", r.Go, f.Go, f.Offset, r.Go, f.Go, f.Size)
+	}
+	b.WriteString(")\n")
+}
+func emitCodec(b *strings.Builder, r record) {
+	order := "BigEndian"
+	if r.Endian == "little" {
+		order = "LittleEndian"
+	}
+	for _, marshal := range []bool{true, false} {
+		if marshal {
+			fmt.Fprintf(b, "func (v %s) MarshalTo(buf []byte) error {\n", r.Go)
+		} else {
+			fmt.Fprintf(b, "func (v *%s) UnmarshalFrom(buf []byte) error {\n", r.Go)
+		}
+		fmt.Fprintf(b, "if len(buf)<%sSize { return fmt.Errorf(\"%s: need %%d bytes, got %%d\", %sSize, len(buf)) }\n", r.Go, r.Go, r.Go)
+		for _, f := range r.Fields {
+			emitFieldCodec(b, f, order, marshal)
+		}
+		b.WriteString("return nil\n}\n")
+	}
+}
+func emitFieldCodec(b *strings.Builder, f field, order string, marshal bool) {
+	access := "v." + f.Go
+	offset := fmt.Sprint(f.Offset)
+	if f.Count > 0 {
+		fmt.Fprintf(b, "for i := range %s {\n", access)
+		access += "[i]"
+		offset += fmt.Sprintf("+i*%d", f.Width)
+	}
+	plain := f
+	plain.Count = 0
+	if f.Width == 1 {
+		if marshal {
+			fmt.Fprintf(b, "buf[%s] = byte(%s)\n", offset, access)
+		} else {
+			fmt.Fprintf(b, "%s = %s(buf[%s])\n", access, goType(plain), offset)
+		}
+	} else {
+		slice := fmt.Sprintf("buf[%s: %s+%d]", offset, offset, f.Width)
+		if marshal {
+			fmt.Fprintf(b, "binary.%s.PutUint%d(%s, uint%d(%s))\n", order, f.Width*8, slice, f.Width*8, access)
+		} else {
+			fmt.Fprintf(b, "%s = %s(binary.%s.Uint%d(%s))\n", access, goType(plain), order, f.Width*8, slice)
+		}
+	}
+	if f.Count > 0 {
+		b.WriteString("}\n")
+	}
 }
 func run(repo, input, clang string, check bool) error {
 	repo, err := filepath.Abs(repo)
