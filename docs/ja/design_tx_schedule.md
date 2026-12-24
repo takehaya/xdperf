@@ -106,6 +106,19 @@ worker が呼び直す前に detach が mutex を待ち始めた場合は、2回
 CPU が 20 ms 以上ほかの処理に使われた場合など、dispatcher と関係のない停止でも動くことがある。このときは keeper がすぐに実行を始めるので、dispatcher は書き換わらず、各 worker が1回余分に呼び直すだけで済む。
 空いている CPU がなく keeper が動いていない場合は、dispatcher からプログラムが外れて再び登録されることがあり、そのたびに猶予期間を待つ。
 
+カーネル 7.0 の veth 上で、1,000 pps の送信中に別の XDP プログラムを attach し、その直後に detach したときの、送信の遅れの最大値を示す（各条件 3 回、20 秒）。
+
+| worker 数 | 対策前 | 対策後 | 対策後に処理が動いた回数 |
+|---|---|---|---|
+| 1 | 28〜34 ms | 25〜28 ms | 0 |
+| 2 | 523〜540 ms | 36〜40 ms | 2 |
+| 4 | 779〜793 ms | 32〜42 ms | 2 |
+| 8 | 868〜874 ms | 29〜36 ms | 2 |
+
+attach から detach まで 5 秒空けた場合も、4 worker では 773〜788 ms が 35〜40 ms に、8 worker では 869〜893 ms が 31〜35 ms になった。
+keeper に先に開始を頼まない試作版では、4 worker の1つ目の条件で 54〜71 ms だった。dispatcher の書き換えが増えるためである。
+書き換えがない実行（1,000 pps の 1 worker と 4 worker、10,000 pps の 2 worker、100,000 pps の 1 worker）では、この処理は一度も動かなかった。
+
 処理が動くと警告をログに出し、回数をサマリーの `pacing.stall_reactions` に記録する。
 
 ### 長い待ち時間とバッチサイズ
@@ -121,7 +134,7 @@ CPU が 20 ms 以上ほかの処理に使われた場合など、dispatcher と�
 - TCP フローを含む実行で `--pps` を指定した場合は、従来どおり 10 ms 単位で送信する。
 - 各 worker は約1秒に1回、`BPF_PROG_RUN` を呼び直すために 0.25 ms ほど送信を止める。worker あたりの送信間隔に約 0.4 ms 以上の空きがないと、その間に送る予定のパケットの送信が遅れる。
 - 送信中は `synchronize_rcu()` が返るまでに最大で数秒かかる（プリエンプションが lazy または full のカーネル）。
-- プリエンプションが lazy または full のカーネルでは、送信中にホスト上のほかの処理が XDP dispatcher を書き換えるたびに、worker が1秒ほど止まる（書き換えが続くとさらに長くなることがある）。再開後、worker は遅れた分のパケットを続けて送り出す。XDP プログラムの attach や detach、別の `xdperf` の開始と終了、`BPF_PROG_RUN` を繰り返し呼ぶ別の `xdperf`（`--infinite`、TCP や混合の実行）がこれに当たる。こうしたカーネルでは、スケジュールを使って送信するホストで、送信中にこれらの処理を実行しない。カーネルは dispatcher の mutex を保持したまま `synchronize_rcu()` を待ち、worker は呼び直すたびに同じ mutex を取得するためである。カーネル 7.0 の veth 上で、1,000 pps の送信中に別の XDP プログラムを attach してから detach したところ、4 worker では最大 777 ms、1 worker では最大 22 ms 送信が遅れた。
+- プリエンプションが lazy または full のカーネルでは、送信中にホスト上のほかの処理が XDP dispatcher を書き換えるたびに、worker の送信が 25〜42 ms 止まる（カーネル 7.0 の veth、1,000 pps での測定値）。再開後、worker は遅れた分のパケットを続けて送り出す。XDP プログラムの attach や detach、別の `xdperf` の開始と終了、`BPF_PROG_RUN` を繰り返し呼ぶ別の `xdperf`（`--infinite`、TCP や混合の実行）がこれに当たる。送信間隔が重要な試験では、送信中にこれらの処理を実行しない。影響を受けたかどうかは `pacing.stall_reactions` で分かる。ただし、worker が1つの実行では停止しても数えない。
 - 1つの CPU を2つの worker に割り当てることはできない。
 - `late_sum_ns` が u64 の上限に達すると、サマリーに `late_overflow` が付き、`late_mean_ns` は下限値になる。
 - ピコ秒単位で時刻を表す u64 の値は 213 日で一周する。
