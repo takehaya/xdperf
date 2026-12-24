@@ -703,7 +703,11 @@ func TestGenerateSingleEntry_PacketLength(t *testing.T) {
 }
 
 func TestGenerateSingleEntry_ErrorMessages(t *testing.T) {
-	base := guest.BasePacket{Data: make([]byte, 100), Length: 100}
+	data := make([]byte, 100)
+	for i := range data {
+		data[i] = byte(i + 1)
+	}
+	base := guest.BasePacket{Data: data, Length: 100}
 	pl := func(pattern guest.ValuePatternType, start, end uint64) guest.VariableParams {
 		return guest.VariableParams{ByteStart: guest.ByteStartPacketLength, ByteRange: guest.TemplateRange{Start: start, End: end}, PatternType: pattern}
 	}
@@ -711,29 +715,92 @@ func TestGenerateSingleEntry_ErrorMessages(t *testing.T) {
 		return guest.VariableParams{ByteStart: start, ByteSize: size, ByteRange: guest.TemplateRange{Start: lo, End: hi}, PatternType: pattern}
 	}
 	seq, mixed := guest.ValuePatternTypeSequential, guest.ValuePatternTypeMixed
+	// none is the entry returned when the first param fails.
+	none := DiffEntry{PacketLen: 100, Diffs: []DiffValue{}}
+	port := func(offset uint16, value byte) DiffValue {
+		return DiffValue{Offset: offset, Size: 2, OldValue: [8]byte{byte(offset + 1), byte(offset + 2)}, NewValue: [8]byte{0, value}}
+	}
 	for _, tt := range []struct {
 		name    string
 		params  []guest.VariableParams
 		want    string
 		wrapped bool
+		// entry is returned with the error: params before the failing one are
+		// applied, and LenChanged is not set yet.
+		entry DiffEntry
+		// short runs with a state that holds no values.
+		short bool
 	}{
-		{"packet length over uint16", []guest.VariableParams{pl(guest.ValuePatternTypeUnknown, 65536, 70000)}, "packet length 65536 exceeds max uint16", false},
-		{"packet length sequential range", []guest.VariableParams{pl(seq, 200, 100)}, "packet length: invalid range: start 200 > end 100", false},
-		{"packet length mixed range", []guest.VariableParams{pl(mixed, 5, 4)}, "packet length range error: invalid range: start 5 > end 4", true},
-		{"byte_start", []guest.VariableParams{pl(seq, 60, 61), field(1<<17, 2, seq, 1, 2)}, "param 1: byte_start 131072 exceeds max uint16", false},
-		{"byte_size", []guest.VariableParams{field(34, 3, seq, 1, 2)}, "param 0: byte_size 3 is not allowed (only 1, 2, 4, 6, 8 are supported)", false},
-		{"read", []guest.VariableParams{field(99, 4, seq, 1, 2)}, "failed to read bytes at offset 99: offset 99 + size 4 exceeds data length 100", true},
-		{"field sequential range", []guest.VariableParams{field(34, 2, seq, 1, 2), field(36, 2, seq, 5, 4)}, "param 1: invalid range: start 5 > end 4", false},
-		{"field mixed range", []guest.VariableParams{field(34, 2, mixed, 5, 4)}, "param 0 range error: invalid range: start 5 > end 4", true},
+		{"packet length over uint16", []guest.VariableParams{pl(guest.ValuePatternTypeUnknown, 65536, 70000)}, "packet length 65536 exceeds max uint16", false, none, false},
+		{"packet length sequential range", []guest.VariableParams{pl(seq, 200, 100)}, "packet length: invalid range: start 200 > end 100", false, none, false},
+		{"packet length mixed range", []guest.VariableParams{pl(mixed, 5, 4)}, "packet length range error: invalid range: start 5 > end 4", true, none, false},
+		{"byte_start", []guest.VariableParams{pl(seq, 60, 61), field(1<<17, 2, seq, 1, 2)}, "param 1: byte_start 131072 exceeds max uint16", false,
+			DiffEntry{PacketLen: 60, Diffs: []DiffValue{}}, false},
+		{"byte_size", []guest.VariableParams{field(34, 3, seq, 1, 2)}, "param 0: byte_size 3 is not allowed (only 1, 2, 4, 6, 8 are supported)", false, none, false},
+		{"read", []guest.VariableParams{field(99, 4, seq, 1, 2)}, "failed to read bytes at offset 99: offset 99 + size 4 exceeds data length 100", true, none, false},
+		{"field sequential range", []guest.VariableParams{field(34, 2, seq, 1, 2), field(36, 2, seq, 5, 4)}, "param 1: invalid range: start 5 > end 4", false,
+			DiffEntry{PacketLen: 100, Diffs: []DiffValue{port(34, 1)}}, false},
+		{"field mixed range", []guest.VariableParams{field(34, 2, mixed, 5, 4)}, "param 0 range error: invalid range: start 5 > end 4", true, none, false},
+
+		{"byte_start before byte_size", []guest.VariableParams{field(1<<17, 3, seq, 1, 2)}, "param 0: byte_start 131072 exceeds max uint16", false, none, false},
+		{"byte_size before range", []guest.VariableParams{field(34, 3, seq, 5, 4)}, "param 0: byte_size 3 is not allowed (only 1, 2, 4, 6, 8 are supported)", false, none, false},
+		{"read before range", []guest.VariableParams{field(99, 4, seq, 5, 4)}, "failed to read bytes at offset 99: offset 99 + size 4 exceeds data length 100", true, none, false},
+		{"read before mixed range", []guest.VariableParams{field(99, 4, mixed, 5, 4)}, "failed to read bytes at offset 99: offset 99 + size 4 exceeds data length 100", true, none, false},
+		{"packet length range before uint16", []guest.VariableParams{pl(seq, 70001, 70000)}, "packet length: invalid range: start 70001 > end 70000", false, none, false},
+		{"partial entry", []guest.VariableParams{field(34, 2, seq, 7, 9), pl(seq, 60, 61), field(40, 9, seq, 1, 2)}, "param 2: byte_size 9 is not allowed (only 1, 2, 4, 6, 8 are supported)", false,
+			DiffEntry{PacketLen: 60, Diffs: []DiffValue{port(34, 7)}}, false},
+
+		{"short state, field sequential range", []guest.VariableParams{field(34, 2, seq, 5, 4)}, "param 0: invalid range: start 5 > end 4", false, none, true},
+		{"short state, packet length sequential range", []guest.VariableParams{pl(seq, 200, 100)}, "packet length: invalid range: start 200 > end 100", false, none, true},
+		{"short state, field mixed range", []guest.VariableParams{field(34, 2, mixed, 5, 4)}, "param 0 range error: invalid range: start 5 > end 4", true, none, true},
+		{"short state, packet length over uint16", []guest.VariableParams{pl(guest.ValuePatternTypeUnknown, 65536, 70000)}, "packet length 65536 exceeds max uint16", false, none, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			variant := guest.PacketVariant{Base: base, Params: tt.params}
-			_, err := generateSingleEntry(variant, newVariantState(variant.Params), 0)
+			state := newVariantState(variant.Params)
+			if tt.short {
+				state = &variantState{}
+			}
+			entry, err := generateSingleEntry(variant, state, 0)
 			if err == nil || err.Error() != tt.want {
 				t.Fatalf("error = %v, want %q", err, tt.want)
 			}
 			if (errors.Unwrap(err) != nil) != tt.wrapped {
 				t.Fatalf("wrapped = %v, want %v", errors.Unwrap(err) != nil, tt.wrapped)
+			}
+			if !reflect.DeepEqual(entry, tt.entry) {
+				t.Fatalf("entry = %+v, want %+v", entry, tt.entry)
+			}
+		})
+	}
+}
+
+// Only sequential params read or advance the state.
+func TestGenerateSingleEntry_StateOnlyForSequential(t *testing.T) {
+	data := make([]byte, 64)
+	for i := range data {
+		data[i] = byte(i + 1)
+	}
+	variant := guest.PacketVariant{
+		Base: guest.BasePacket{Data: data, Length: 64},
+		Params: []guest.VariableParams{
+			{ByteStart: 34, ByteSize: 2, ByteRange: guest.TemplateRange{Start: 7, End: 9}, PatternType: guest.ValuePatternTypeUnknown},
+			{ByteStart: 36, ByteSize: 2, ByteRange: guest.TemplateRange{Start: 5, End: 5}, PatternType: guest.ValuePatternTypeMixed},
+			{ByteStart: guest.ByteStartPacketLength, ByteRange: guest.TemplateRange{Start: 60, End: 70}, PatternType: guest.ValuePatternTypeUnknown},
+		},
+	}
+	want := DiffEntry{BaseIdx: 3, PacketLen: 60, LenChanged: true, Diffs: []DiffValue{
+		{Offset: 34, Size: 2, OldValue: [8]byte{35, 36}, NewValue: [8]byte{0, 7}},
+		{Offset: 36, Size: 2, OldValue: [8]byte{37, 38}, NewValue: [8]byte{0, 5}},
+	}}
+	for name, state := range map[string]*variantState{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			entry, err := generateSingleEntry(variant, state, 3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(entry, want) {
+				t.Fatalf("entry = %+v, want %+v", entry, want)
 			}
 		})
 	}
