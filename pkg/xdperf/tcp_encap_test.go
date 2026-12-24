@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -477,6 +478,198 @@ func TestTCPGTPSequenceRejected(t *testing.T) {
 			}
 			if _, err := parseTCPVariant(v); err == nil || !strings.Contains(err.Error(), "GTP-U sequence/N-PDU numbering unsupported") {
 				t.Fatalf("numbering accepted or wrong validation: %v", err)
+			}
+		})
+	}
+}
+
+func tcpEncapEth(proto uint16) []byte {
+	b := append([]byte(nil), tcpTestBase(false, 0).Data[:14]...)
+	binary.BigEndian.PutUint16(b[12:], proto)
+	return b
+}
+
+func tcpEncapIPv4(next byte) []byte {
+	b := append([]byte(nil), tcpTestBase(false, 0).Data[14:34]...)
+	b[9] = next
+	return b
+}
+
+func tcpEncapFrame(e guest.TCPEncapsulation, parts ...[]byte) guest.PacketVariant {
+	var b []byte
+	for _, part := range parts {
+		b = append(b, part...)
+	}
+	return guest.PacketVariant{Base: guest.BasePacket{Data: b, Length: uint16(len(b))}, TCPFlow: &guest.TCPFlowVariant{Encapsulation: &e}}
+}
+
+func TestTCPEncapParseResult(t *testing.T) {
+	type udp = tcpOuterUDP
+	type length = guest.TCPLengthField
+	inner4, inner6 := tcpTestBase(false, 0).Data[14:], tcpTestBase(true, 0).Data[14:]
+	srh := tcpOtherTunnel("srv6").Base.Data[:78]
+	srh[54] = 143
+	vlanVXLAN := guest.TCPEncapsulation{InnerL3Offset: 76, InnerL4Offset: 96, Lengths: []length{{Offset: 24, Kind: "ipv4", Constant: 74}, {Offset: 46, Kind: "udp", Constant: 54}}, IPv4Checksums: []uint16{22}, UDPChecksums: []guest.TCPUDPChecksum{{Offset: 42, IPOffset: 22, Mode: "lco"}}}
+	for _, tc := range []struct {
+		name   string
+		v      guest.PacketVariant
+		l3, l4 uint16
+		ipv    uint8
+		ips    []tcpOuterIP
+		udps   []tcpOuterUDP
+	}{
+		{"vxlan4", tcpTestTunnel("vxlan", false, false, "zero"), 64, 84, 4, []tcpOuterIP{{14, 4}}, []udp{{34, 14, 4}}},
+		{"vxlan4-inner6", tcpTestTunnel("vxlan", false, true, "lco"), 64, 104, 6, []tcpOuterIP{{14, 4}}, []udp{{34, 14, 4}}},
+		{"vxlan6", tcpTestTunnel("vxlan", true, false, "lco"), 84, 104, 4, []tcpOuterIP{{14, 6}}, []udp{{54, 14, 6}}},
+		{"geneve4", tcpTestTunnel("geneve", false, false, "lco"), 68, 88, 4, []tcpOuterIP{{14, 4}}, []udp{{34, 14, 4}}},
+		{"geneve-max", tcpMaxGeneveTemplate(), 216, 236, 4, []tcpOuterIP{{14, 4}}, []udp{{34, 14, 4}}},
+		{"geneve-raw", tcpMaxRawGeneveTemplate(), 214, 234, 4, []tcpOuterIP{{14, 4}}, []udp{{34, 14, 4}}},
+		{"ipip", tcpOtherTunnel("ipip"), 34, 54, 4, []tcpOuterIP{{14, 4}}, nil},
+		{"gre", tcpOtherTunnel("gre"), 42, 62, 4, []tcpOuterIP{{14, 4}}, nil},
+		{"srv6", tcpOtherTunnel("srv6"), 78, 98, 4, []tcpOuterIP{{14, 6}}, nil},
+		{"gtpu", tcpOtherTunnel("gtpu"), 50, 70, 4, []tcpOuterIP{{14, 4}}, []udp{{34, 14, 4}}},
+		{"mpls", tcpOtherTunnel("mpls"), 18, 38, 4, nil, nil},
+		{"nested", tcpOtherTunnel("nested"), 114, 134, 4, []tcpOuterIP{{14, 4}, {64, 4}}, []udp{{34, 14, 4}, {84, 64, 4}}},
+		{"mpls-inner6", tcpEncapFrame(guest.TCPEncapsulation{InnerL3Offset: 18, InnerL4Offset: 58}, tcpEncapEth(0x8847), []byte{0, 1, 1, 64}, inner6), 18, 58, 6, nil, nil},
+		{"ip6-in-ip4", tcpEncapFrame(guest.TCPEncapsulation{InnerL3Offset: 34, InnerL4Offset: 74, Lengths: []length{{Offset: 16, Kind: "ipv4", Constant: 60}}, IPv4Checksums: []uint16{14}}, tcpEncapEth(0x0800), tcpEncapIPv4(41), inner6), 34, 74, 6, []tcpOuterIP{{14, 4}}, nil},
+		{"srv6-ethernet", tcpEncapFrame(guest.TCPEncapsulation{InnerL3Offset: 92, InnerL4Offset: 112, Lengths: []length{{Offset: 18, Kind: "ipv6", Constant: 58}}}, srh, tcpEncapEth(0x0800), inner4), 92, 112, 4, []tcpOuterIP{{14, 6}}, nil},
+		{"gretap", tcpEncapFrame(guest.TCPEncapsulation{InnerL3Offset: 52, InnerL4Offset: 72, Lengths: []length{{Offset: 16, Kind: "ipv4", Constant: 58}}, IPv4Checksums: []uint16{14}}, tcpEncapEth(0x0800), tcpEncapIPv4(47), []byte{0, 0, 0x65, 0x58}, tcpEncapEth(0x0800), inner4), 52, 72, 4, []tcpOuterIP{{14, 4}}, nil},
+		{"vlan-vxlan", tcpEncapFrame(vlanVXLAN, tcpTestBase(false, 2).Data[:22], tcpEncapIPv4(17), []byte{0, 0, 0x12, 0xb5, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 7, 0}, tcpTestBase(false, 1).Data[:18], inner4), 76, 96, 4, []tcpOuterIP{{22, 4}}, []udp{{42, 22, 4}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := tc.v.TCPFlow.Encapsulation
+			p, err := parseTCPEncapsulation(tc.v.Base, e)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := p.target
+			if got.l3Off != tc.l3 || got.l4Off != tc.l4 || got.hdrLen != tc.l4+20 || got.ipVersion != tc.ipv || got.dstPort != 5201 {
+				t.Fatalf("target %+v", got)
+			}
+			if !bytes.Equal(got.srcMAC, tc.v.Base.Data[6:12]) || !bytes.Equal(got.dstMAC, tc.v.Base.Data[:6]) {
+				t.Fatalf("MACs %v %v", got.srcMAC, got.dstMAC)
+			}
+			if !reflect.DeepEqual(p.ips, tc.ips) || !reflect.DeepEqual(p.udps, tc.udps) {
+				t.Fatalf("ips %+v udps %+v", p.ips, p.udps)
+			}
+			if !reflect.DeepEqual(p.lengths, e.Lengths) {
+				t.Fatalf("lengths %+v, want %+v", p.lengths, e.Lengths)
+			}
+		})
+	}
+}
+
+func TestTCPEncapParseErrors(t *testing.T) {
+	inner := tcpTestBase(false, 0).Data[14:]
+	eth, ipv4 := tcpEncapEth, tcpEncapIPv4
+	gtpPort := []byte{0, 0, 0x08, 0x68, 0, 0, 0, 0}
+	gtp := func(flags byte) []byte { return []byte{flags, 0xff, 0, 0, 0, 0, 0, 7} }
+	frame := func(parts ...[]byte) guest.PacketVariant { return tcpEncapFrame(guest.TCPEncapsulation{}, parts...) }
+	set := func(v guest.PacketVariant, off int, b ...byte) guest.PacketVariant {
+		copy(v.Base.Data[off:], b)
+		return v
+	}
+	cut := func(v guest.PacketVariant, n int) guest.PacketVariant {
+		v.Base.Data, v.Base.Length = v.Base.Data[:n], uint16(n)
+		return v
+	}
+	meta := func(v guest.PacketVariant, mutate func(*guest.TCPEncapsulation)) guest.PacketVariant {
+		mutate(v.TCPFlow.Encapsulation)
+		return v
+	}
+	vx4 := func() guest.PacketVariant { return tcpTestTunnel("vxlan", false, false, "zero") }
+	gen4 := func() guest.PacketVariant { return tcpTestTunnel("geneve", false, false, "lco") }
+	gtpu := func() guest.PacketVariant { return tcpOtherTunnel("gtpu") }
+	srv6 := func() guest.PacketVariant { return tcpOtherTunnel("srv6") }
+	mismatch := vx4()
+	mismatch.Base.Length--
+	trailing := vx4()
+	trailing.Base.Data = append(trailing.Base.Data, 0)
+	trailing.Base.Length++
+	oversize := tcpMaxGeneveTemplate()
+	oversize.Base.Data = append(oversize.Base.Data, 0)
+	oversize.Base.Length++
+	plain := frame(tcpTestBase(false, 0).Data)
+	plain.TCPFlow.Encapsulation = &guest.TCPEncapsulation{InnerL3Offset: 14, InnerL4Offset: 34}
+	gtp3 := frame(eth(0x0800), ipv4(17), gtpPort, gtp(0x30), ipv4(17), gtpPort, gtp(0x30), ipv4(17), gtpPort, gtp(0x30), inner)
+	gtp3.TCPFlow.Encapsulation = &guest.TCPEncapsulation{InnerL3Offset: 122, InnerL4Offset: 142}
+	gtpChain := []byte{0, 0, 0, 0x85}
+	for i := 0; i < 8; i++ {
+		gtpChain = append(gtpChain, 1, 0, 0, 0x85)
+	}
+	const (
+		baseLen   = "encapsulated TCP base length must match data and be 54..256"
+		udpSpec   = "invalid outer UDP checksum specification"
+		entropy   = "invalid UDP source port entropy range/offset"
+		srhLength = "invalid SRH length/segments"
+	)
+	for _, tc := range []struct {
+		name string
+		v    guest.PacketVariant
+		want string
+	}{
+		{"length mismatch", mismatch, baseLen},
+		{"short", frame(eth(0x0800), inner[:39]), baseLen},
+		{"oversize", oversize, baseLen},
+		{"inner Ethernet", cut(vx4(), 54), "truncated inner Ethernet"},
+		{"inner VLAN", cut(set(vx4(), 62, 0x81, 0), 66), "truncated VLAN"},
+		{"GTP inner IP missing", cut(set(gtpu(), 42, 0x34), 54), "missing inner IP"},
+		{"MPLS inner version", set(tcpOtherTunnel("mpls"), 18, 0x55), "unknown inner IP version"},
+		{"MPLS truncated", cut(set(tcpOtherTunnel("gre"), 36, 0x88, 0x47), 54), "truncated MPLS"},
+		{"MPLS depth", frame(eth(0x8847), make([]byte, 32), inner), "MPLS stack exceeds 8 labels"},
+		{"IPv4 options", set(vx4(), 14, 0x46), "unsupported outer IPv4 options/version/fragment"},
+		{"IPv4 fragment", set(vx4(), 20, 0x20), "unsupported outer IPv4 options/version/fragment"},
+		{"IPv6 version", set(tcpTestTunnel("vxlan", true, false, "lco"), 14, 0x40), "invalid outer IPv6"},
+		{"EtherType", set(vx4(), 12, 0x08, 0x06), "unsupported encapsulation EtherType 0x806"},
+		{"inner port", set(vx4(), 86, 0, 0), "TCP base requires unicast IP addresses and a nonzero destination port"},
+		{"inner trailing", trailing, "TCP base_packet must end after the fixed TCP header; use syn_options/data_options"},
+		{"IP depth", frame(eth(0x0800), ipv4(4), ipv4(4), ipv4(4), ipv4(4), ipv4(4), inner), "TCP encapsulation exceeds four outer IP layers"},
+		{"SRH type", set(srv6(), 56, 0), "only SRH routing headers are supported"},
+		{"SRH length", set(srv6(), 55, 0), srhLength},
+		{"SRH segments left", set(srv6(), 57, 2), srhLength},
+		{"SRH next", set(srv6(), 54, 17), "SRH requires an inner IP or Ethernet packet"},
+		{"SRH Ethernet truncated", cut(set(srv6(), 54, 143), 80), "truncated inner Ethernet"},
+		{"UDP truncated", frame(eth(0x0800), ipv4(4), ipv4(17)), "truncated outer UDP"},
+		{"VXLAN flags", set(vx4(), 42, 0), "invalid VXLAN header"},
+		{"GENEVE version", set(gen4(), 42, 0x41), "unsupported GENEVE version/flags"},
+		{"GENEVE options", set(gen4(), 42, 63), "truncated GENEVE options"},
+		{"GENEVE critical", set(gen4(), 52, 0x81), "unsupported GENEVE option"},
+		{"GENEVE option length", set(gen4(), 53, 1), "invalid GENEVE option length"},
+		{"GTP type", set(gtpu(), 43, 0xfe), "expected GTPv1-U G-PDU"},
+		{"GTP sequence", set(gtpu(), 42, 0x32), "GTP-U sequence/N-PDU numbering unsupported without per-packet sequencing"},
+		{"GTP optional", frame(eth(0x0800), ipv4(4), ipv4(17), gtpPort, gtp(0x34), []byte{0, 0}), "truncated GTP optional fields"},
+		{"GTP extension missing", cut(set(set(gtpu(), 42, 0x34), 53, 0x85), 54), "truncated GTP extension"},
+		{"GTP extension overrun", set(set(gtpu(), 42, 0x34), 53, 0x85), "invalid GTP extension length"},
+		{"GTP extension zero", set(set(set(gtpu(), 42, 0x34), 53, 0x85), 54, 0), "invalid GTP extension length"},
+		{"GTP extension chain", frame(eth(0x0800), ipv4(17), gtpPort, gtp(0x34), gtpChain, inner), "GTP extension chain exceeds 8"},
+		{"UDP port", set(vx4(), 36, 0x27, 0x0f), "unsupported outer UDP port 9999"},
+		{"GRE truncated", frame(eth(0x0800), ipv4(4), ipv4(47)), "truncated GRE"},
+		{"GRE checksum", set(tcpOtherTunnel("gre"), 34, 0xa0), "GRE supports only version 0 with optional key; checksum/routing/sequence unsupported"},
+		{"GRE key truncated", frame(eth(0x0800), ipv4(4), ipv4(47), []byte{0x20, 0, 8, 0}), "truncated GRE fields"},
+		{"GRE TEB truncated", frame(eth(0x0800), ipv4(4), ipv4(47), []byte{0, 0, 0x65, 0x58}, make([]byte, 10)), "truncated inner Ethernet"},
+		{"IP protocol", set(vx4(), 23, 99), "unsupported encapsulation IP protocol 99"},
+		{"IPv4 routing header", set(vx4(), 23, 43), "unsupported encapsulation IP protocol 43"},
+		{"inner offsets", meta(vx4(), func(e *guest.TCPEncapsulation) { e.InnerL4Offset++ }), "inner offsets disagree with parsed TCP"},
+		{"no tunnel", plain, "encapsulation metadata requires a tunnel or MPLS"},
+		{"patch limits", gtp3, "encapsulation exceeds patch limits"},
+		{"length constant", meta(vx4(), func(e *guest.TCPEncapsulation) { e.Lengths[0].Constant++ }), "length patches disagree with parsed headers (expected [{Offset:16 Kind:ipv4 Constant:70} {Offset:38 Kind:udp Constant:50}])"},
+		{"length missing", meta(vx4(), func(e *guest.TCPEncapsulation) { e.Lengths = e.Lengths[:1] }), "length patches disagree with parsed headers (expected [{Offset:16 Kind:ipv4 Constant:70} {Offset:38 Kind:udp Constant:50}])"},
+		{"IPv4 checksum missing", meta(vx4(), func(e *guest.TCPEncapsulation) { e.IPv4Checksums = nil }), "IPv4 checksum list is incomplete"},
+		{"IPv4 checksum offset", meta(vx4(), func(e *guest.TCPEncapsulation) { e.IPv4Checksums = []uint16{15} }), "IPv4 checksum offsets disagree"},
+		{"UDP checksum missing", meta(vx4(), func(e *guest.TCPEncapsulation) { e.UDPChecksums = nil }), "UDP checksum list is incomplete"},
+		{"UDP checksum offset", meta(vx4(), func(e *guest.TCPEncapsulation) { e.UDPChecksums[0].Offset++ }), udpSpec},
+		{"UDP checksum IP offset", meta(vx4(), func(e *guest.TCPEncapsulation) { e.UDPChecksums[0].IPOffset++ }), udpSpec},
+		{"UDP checksum mode", meta(vx4(), func(e *guest.TCPEncapsulation) { e.UDPChecksums[0].Mode = "full" }), udpSpec},
+		{"UDP checksum IPv6 zero", tcpTestTunnel("vxlan", true, false, "zero"), udpSpec},
+		{"entropy offset", meta(vx4(), func(e *guest.TCPEncapsulation) { e.UDPSourcePort.Offset++ }), entropy},
+		{"entropy base", meta(vx4(), func(e *guest.TCPEncapsulation) { e.UDPSourcePort.Base = 0 }), entropy},
+		{"entropy count", meta(vx4(), func(e *guest.TCPEncapsulation) { e.UDPSourcePort.Count = 0 }), entropy},
+		{"entropy range", meta(vx4(), func(e *guest.TCPEncapsulation) { e.UDPSourcePort.Base++ }), entropy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := parseTCPEncapsulation(tc.v.Base, tc.v.TCPFlow.Encapsulation)
+			if p != nil || err == nil || err.Error() != tc.want {
+				t.Fatalf("got %+v, %v; want %q", p, err, tc.want)
 			}
 		})
 	}
