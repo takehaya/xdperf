@@ -160,4 +160,33 @@ func TestSRv6PluginIntegration(t *testing.T) {
 			t.Errorf("UDP spec IPHeaderOffset = %d, want 78 (inner IPv6)", cs.IPHeaderOffset)
 		}
 	})
+
+	t.Run("default segments", func(t *testing.T) {
+		input := map[string]any{
+			"is_arp_resolve":  false,
+			"dst_mac":         "aa:bb:cc:dd:ee:ff",
+			"src_ip":          "2001:db8::1",
+			"imix_sizes":      []int{256},
+			"count":           1000,
+			"device_mac_addr": []byte{0x02, 0, 0, 0, 0, 0x01},
+			"device_name":     "lo",
+		}
+
+		resp, err := gen.GenerateTemplate(ctx, input)
+		if err != nil {
+			t.Fatalf("GenerateTemplate: %v", err)
+		}
+		d := resp.VariablePacketTemplate.Variants[0].Base.Data
+		segment := net.ParseIP("2001:db8:100::1").To16()
+		if string(d[38:54]) != string(segment) {
+			t.Errorf("outer dst = %v, want %v", net.IP(d[38:54]), net.IP(segment))
+		}
+		// One segment: Segments Left = 0 and slot 0 at offset 62 holds it.
+		if d[57] != 0 {
+			t.Errorf("Segments Left = %d, want 0", d[57])
+		}
+		if string(d[62:78]) != string(segment) {
+			t.Errorf("SRH slot 0 = %v, want %v", net.IP(d[62:78]), net.IP(segment))
+		}
+	})
 }
