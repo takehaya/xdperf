@@ -991,6 +991,138 @@ static __always_inline int tcp_tx_step_any(__u32 idx, struct tcp_mixed_decision 
     return extended ? tcp_tx_step_ext(idx, d) : tcp_tx_step(idx, d);
 }
 
+// Counts a built frame: the flow's ledger, sel->started at its first SYN, and
+// the per-kind counters.
+static __always_inline void tcp_tx_count_sent(struct tcp_flow *sel, const struct tcp_template *tmpl, const struct tcp_cfg *global,
+                                              struct tcp_stats *st, const struct tcp_tx_action *act, const __u32 *zero)
+{
+    int kind = act->kind;
+    __sync_fetch_and_add(&sel->tx_pkts, 1);
+    st->tx_pkts++;
+    if (kind == TXA_DATA)
+        __sync_fetch_and_add(&sel->tx_data, 1);
+    else if (kind == TXA_RTX_TO || kind == TXA_RTX_DUPACK || kind == TXA_RTX_GBN)
+        __sync_fetch_and_add(&sel->tx_rtx, 1);
+
+    switch (kind) {
+    case TXA_SYN:
+        if (!sel->started) {
+            sel->started = 1;
+            st->started++;
+            const struct mixed_cfg *mcfg = bpf_map_lookup_elem(&mixed_cfg_map, zero);
+            const struct tcp_cfg *scfg = (mcfg && mcfg->groups > 1 && tmpl->cfg.flow_count) ? &tmpl->cfg : global;
+            if (scfg->slot_count && sel->connection_id >= scfg->flow_count)
+                st->port_reuses++;
+        }
+        st->syn_sent++;
+        break;
+    case TXA_DATA:
+        st->data_segs++;
+        st->data_bytes += act->len;
+        break;
+    case TXA_FIN:
+        st->fin_sent++;
+        break;
+    case TXA_RTX_TO:
+        st->rtx_segs++;
+        st->rtx_timeouts++;
+        break;
+    case TXA_RTX_DUPACK:
+        st->rtx_segs++;
+        st->rtx_dupack++;
+        break;
+    case TXA_RTX_GBN:
+        st->rtx_segs++;
+        break;
+    case TXA_ACK:
+        st->ack_probes++;
+        break;
+    case TXA_WND_PROBE:
+        st->window_probes++;
+        break;
+    case TXA_RST:
+        st->rst_sent++;
+        break;
+    default:
+        break;
+    }
+}
+
+static __always_inline int tcp_tx_sends(int kind)
+{
+    return kind != TXA_NONE && kind != TXA_CLOSED;
+}
+
+// Returns the kind of the new connection's first frame when a start is
+// permitted and its flow sends, TXA_NONE otherwise, or < 0 when the step's
+// lookups failed, and records a start that sends. Inlined into tcp_tx_run:
+// start and pacing decisions belong in tcp_tx_try_start (see there).
+static __always_inline int tcp_tx_step_start(__u32 selected_group, __u32 first, __u32 count, struct tcp_mixed_decision *decision,
+                                             const int extended, const int exchange)
+{
+    int start = tcp_tx_try_start(selected_group, first, count, decision->now);
+    if (start < 0)
+        return TXA_NONE;
+    decision->allow_start = 1;
+    int kind = tcp_tx_step_any(start, decision, extended, exchange);
+    if (kind < 0)
+        return kind;
+    if (!tcp_tx_sends(kind))
+        return TXA_NONE;
+    tcp_tx_note_start(selected_group);
+    return kind;
+}
+
+// Returns the action kind of the first of up to TCP_TX_SCAN owned flows from
+// *next that has something to send, TXA_NONE when none has, or < 0 when a
+// lookup failed.
+static __always_inline int tcp_tx_scan(const struct tcp_cpu_state *cs, __u32 first, __u32 count, __u32 *next,
+                                       struct tcp_mixed_decision *decision, const int extended, const int exchange)
+{
+    decision->allow_start = 0;
+    int kind = TXA_NONE;
+    for (int i = 0; i < TCP_TX_SCAN; i++) {
+        __u32 idx;
+        __u32 cursor = *next;
+        if (cursor >= count)
+            cursor = 0;
+        *next = cursor + 1;
+        idx = first + cursor * cs->stride;
+        if (idx >= MAX_TCP_FLOWS)
+            continue;
+        // Keep the decision inside the global step: see tcp_tx_step_run.
+        kind = tcp_tx_step_any(idx, decision, extended, exchange);
+        if (kind < 0)
+            return kind;
+        if (tcp_tx_sends(kind))
+            break;
+        kind = TXA_NONE;
+    }
+    return kind;
+}
+
+static __always_inline void tcp_tx_spend_budget(const struct tcp_cfg *global, const __u32 *zero)
+{
+    if (!global->drain && !global->abort) {
+        struct pkt_state *ps = bpf_map_lookup_elem(&pkt_state_map, zero);
+        if (ps && ps->budget)
+            ps->budget--;
+    }
+}
+
+static __always_inline int tcp_tx_build_frame(struct xdp_md *ctx, const struct tcp_template *tmpl, struct tcp_cpu_state *cs,
+                                              struct tcp_mixed_decision *decision, const int extended)
+{
+    int built;
+    if (extended)
+        built = tcp_template_build_ext(ctx, tmpl, cs, &decision->act, &decision->extra);
+    else
+        built = tcp_template_build(ctx, tmpl, cs, &decision->act, &decision->extra.ip_id);
+    if (built >= 0)
+        built = tcp_template_finish(ctx, tmpl, &decision->act, &decision->extra);
+    return built;
+}
+
 // Compile separate entry points for basic and extended TCP templates.
 static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, const int exchange)
 {
@@ -1027,38 +1159,14 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
     }
 
     struct tcp_mixed_decision decision = {.now = bpf_ktime_get_ns()};
-    int kind = TXA_NONE;
-
-    int start = tcp_tx_try_start(selected_group, first, count, decision.now);
-    if (start >= 0) {
-        decision.allow_start = 1;
-        kind = tcp_tx_step_any(start, &decision, extended, exchange);
-        if (kind < 0)
-            return XDP_ABORTED;
-        if (kind != TXA_NONE && kind != TXA_CLOSED) {
-            tcp_tx_note_start(selected_group);
-            goto build;
-        }
-    }
-    decision.allow_start = 0;
-    kind = TXA_NONE;
-    for (int i = 0; i < TCP_TX_SCAN; i++) {
-        __u32 idx;
-        __u32 cursor = *next;
-        if (cursor >= count)
-            cursor = 0;
-        *next = cursor + 1;
-        idx = first + cursor * cs->stride;
-        if (idx >= MAX_TCP_FLOWS)
-            continue;
-        // Keep the decision inside the global step: see tcp_tx_step_run.
-        kind = tcp_tx_step_any(idx, &decision, extended, exchange);
-        if (kind < 0)
-            return XDP_ABORTED;
-        if (kind != TXA_NONE && kind != TXA_CLOSED)
-            break;
-        kind = TXA_NONE;
-    }
+    int kind = tcp_tx_step_start(selected_group, first, count, &decision, extended, exchange);
+    if (kind < 0)
+        return XDP_ABORTED;
+    if (kind != TXA_NONE)
+        goto build;
+    kind = tcp_tx_scan(cs, first, count, next, &decision, extended, exchange);
+    if (kind < 0)
+        return XDP_ABORTED;
     if (kind == TXA_NONE) {
         st->idle_iters++;
         return XDP_DROP;
@@ -1070,13 +1178,7 @@ build:;
     struct tcp_template *tmpl = bpf_map_lookup_elem(&tcp_template_map, &group);
     if (!sel || !tmpl)
         return XDP_ABORTED;
-    int built;
-    if (extended)
-        built = tcp_template_build_ext(ctx, tmpl, cs, &decision.act, &decision.extra);
-    else
-        built = tcp_template_build(ctx, tmpl, cs, &decision.act, &decision.extra.ip_id);
-    if (built >= 0)
-        built = tcp_template_finish(ctx, tmpl, &decision.act, &decision.extra);
+    int built = tcp_tx_build_frame(ctx, tmpl, cs, &decision, extended);
     if (built >= 0 && extended && mixed_has_payload && decision.act.len) {
         __u32 id = tmpl->payload_id;
         const struct tcp_payload *p = bpf_map_lookup_elem(&tcp_payload_map, &id);
@@ -1094,61 +1196,8 @@ build:;
         return XDP_DROP;
     }
 
-    kind = decision.act.kind;
-    __sync_fetch_and_add(&sel->tx_pkts, 1);
-    st->tx_pkts++;
-    if (kind == TXA_DATA)
-        __sync_fetch_and_add(&sel->tx_data, 1);
-    else if (kind == TXA_RTX_TO || kind == TXA_RTX_DUPACK || kind == TXA_RTX_GBN)
-        __sync_fetch_and_add(&sel->tx_rtx, 1);
-
-    switch (kind) {
-    case TXA_SYN:
-        if (!sel->started) {
-            sel->started = 1;
-            st->started++;
-            const struct mixed_cfg *mcfg = bpf_map_lookup_elem(&mixed_cfg_map, &zero);
-            const struct tcp_cfg *scfg = (mcfg && mcfg->groups > 1 && tmpl->cfg.flow_count) ? &tmpl->cfg : global;
-            if (scfg->slot_count && sel->connection_id >= scfg->flow_count)
-                st->port_reuses++;
-        }
-        st->syn_sent++;
-        break;
-    case TXA_DATA:
-        st->data_segs++;
-        st->data_bytes += decision.act.len;
-        break;
-    case TXA_FIN:
-        st->fin_sent++;
-        break;
-    case TXA_RTX_TO:
-        st->rtx_segs++;
-        st->rtx_timeouts++;
-        break;
-    case TXA_RTX_DUPACK:
-        st->rtx_segs++;
-        st->rtx_dupack++;
-        break;
-    case TXA_RTX_GBN:
-        st->rtx_segs++;
-        break;
-    case TXA_ACK:
-        st->ack_probes++;
-        break;
-    case TXA_WND_PROBE:
-        st->window_probes++;
-        break;
-    case TXA_RST:
-        st->rst_sent++;
-        break;
-    default:
-        break;
-    }
-    if (!global->drain && !global->abort) {
-        struct pkt_state *ps = bpf_map_lookup_elem(&pkt_state_map, &zero);
-        if (ps && ps->budget)
-            ps->budget--;
-    }
+    tcp_tx_count_sent(sel, tmpl, global, st, &decision.act, &zero);
+    tcp_tx_spend_budget(global, &zero);
     return XDP_TX;
 }
 
