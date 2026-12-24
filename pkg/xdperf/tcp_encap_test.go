@@ -641,6 +641,8 @@ func TestTCPEncapParseErrors(t *testing.T) {
 		{"GTP extension missing", cut(set(set(gtpu(), 42, 0x34), 53, 0x85), 54), "truncated GTP extension"},
 		{"GTP extension overrun", set(set(gtpu(), 42, 0x34), 53, 0x85), "invalid GTP extension length"},
 		{"GTP extension zero", set(set(set(gtpu(), 42, 0x34), 53, 0x85), 54, 0), "invalid GTP extension length"},
+		{"GENEVE TEB truncated", frame(eth(0x0800), ipv4(17), []byte{0, 0, 0x17, 0xc1, 0, 0, 0, 0}, []byte{0, 0, 0x65, 0x58, 0, 0, 0, 0}, make([]byte, 10)), "truncated inner Ethernet"},
+		{"GTP inner version", set(gtpu(), 50, 0x55), "unknown inner IP version"},
 		{"GTP extension chain", frame(eth(0x0800), ipv4(17), gtpPort, gtp(0x34), gtpChain, inner), "GTP extension chain exceeds 8"},
 		{"UDP port", set(vx4(), 36, 0x27, 0x0f), "unsupported outer UDP port 9999"},
 		{"GRE truncated", frame(eth(0x0800), ipv4(4), ipv4(47)), "truncated GRE"},
