@@ -176,7 +176,11 @@ func TestSRv6PluginIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GenerateTemplate: %v", err)
 		}
-		d := resp.VariablePacketTemplate.Variants[0].Base.Data
+		variants := resp.VariablePacketTemplate.Variants
+		if len(variants) != 1 || len(variants[0].Base.Data) < 78 {
+			t.Fatalf("want one variant of at least 78 bytes, got %d variants", len(variants))
+		}
+		d := variants[0].Base.Data
 		segment := net.ParseIP("2001:db8:100::1").To16()
 		if string(d[38:54]) != string(segment) {
 			t.Errorf("outer dst = %v, want %v", net.IP(d[38:54]), net.IP(segment))
