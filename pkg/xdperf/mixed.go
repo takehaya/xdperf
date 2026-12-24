@@ -160,34 +160,10 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 		return nil
 	}
 	set := resp.VariablePacketTemplate
-	hasTCP := false
-	for _, v := range set.Variants {
-		switch v.Kind {
-		case "", "packet":
-			if v.TCPFlow != nil {
-				return fmt.Errorf("packet variant cannot contain tcp_flow")
-			}
-		case "tcp_flow":
-			hasTCP = true
-		default:
-			return fmt.Errorf("unknown variant kind %q", v.Kind)
-		}
+	hasTCP, err := x.checkMixedSet(set)
+	if err != nil || !hasTCP {
+		return err
 	}
-	if !hasTCP {
-		return nil
-	}
-	if len(set.Variants) > 16 || set.Pattern != guest.VariantSelectionModeMixed {
-		return fmt.Errorf("mixed TCP variants require pattern=mixed and at most 16 variants")
-	}
-	if x.cfg.RxDevice != "" || x.cfg.SwapResp {
-		return fmt.Errorf("mixed variants do not support --rx-device or --swap-resp")
-	}
-	plan := &mixedPlan{packets: guest.GeneratorProcessResponse{TemplateType: guest.GeneratorTemplateTypeVariable}}
-	plan.packets.VariablePacketTemplate.Pattern = set.Pattern
-	var targets []uint64
-	var exchange []tcpExchangeFlow
-	var destination string
-	var total uint64
 	portBase := 10000
 	if set.TCPPortBase != 0 {
 		portBase = int(set.TCPPortBase)
@@ -195,314 +171,463 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 	if portBase < 1 || portBase > 65535 {
 		return fmt.Errorf("TCP flows exceed source port capacity")
 	}
-	totalCap := 65536 - portBase
+	plan, err := x.parseMixedVariants(set)
+	if err != nil {
+		return err
+	}
+	alloc, err := allocMixedPorts(plan.groups, 65536-portBase)
+	if err != nil {
+		return err
+	}
+	grids, err := planMixedGrids(plan.groups, alloc)
+	if err != nil {
+		return err
+	}
+	targets, exchange, err := x.layoutMixedGroups(plan, portBase, alloc, grids)
+	if err != nil {
+		return err
+	}
+	plan.features.FlowReport = plan.reuse && x.cfg.TCPFlowReport != ""
+	if len(plan.groups) == 1 && plan.groups[0].repeat {
+		plan.attempts = plan.groups[0].attempts
+	}
+	plan.portBase = portBase
+	if !x.cfg.Infinite && x.cfg.Count > math.MaxInt64 && (!plan.repeat || !x.cfg.CountFromDuration || plan.packetWeight != 0) {
+		return fmt.Errorf("mixed --count must be <= %d", int64(math.MaxInt64))
+	}
+	if plan.repeat && x.cfg.CountFromDuration && plan.packetWeight == 0 {
+		x.cfg.Count = 0
+	}
+	x.tcpVariantBytes, x.tcpExchange, x.mixed = targets, exchange, plan
+	x.warnMixedWorkers()
+	return nil
+}
+
+func (x *Xdperf) checkMixedSet(set guest.PacketVariantSet) (bool, error) {
+	hasTCP := false
+	for _, v := range set.Variants {
+		switch v.Kind {
+		case "", "packet":
+			if v.TCPFlow != nil {
+				return false, fmt.Errorf("packet variant cannot contain tcp_flow")
+			}
+		case "tcp_flow":
+			hasTCP = true
+		default:
+			return false, fmt.Errorf("unknown variant kind %q", v.Kind)
+		}
+	}
+	if !hasTCP {
+		return false, nil
+	}
+	if len(set.Variants) > 16 || set.Pattern != guest.VariantSelectionModeMixed {
+		return false, fmt.Errorf("mixed TCP variants require pattern=mixed and at most 16 variants")
+	}
+	if x.cfg.RxDevice != "" || x.cfg.SwapResp {
+		return false, fmt.Errorf("mixed variants do not support --rx-device or --swap-resp")
+	}
+	return true, nil
+}
+
+func (x *Xdperf) parseMixedVariants(set guest.PacketVariantSet) (*mixedPlan, error) {
+	plan := &mixedPlan{packets: guest.GeneratorProcessResponse{TemplateType: guest.GeneratorTemplateTypeVariable}}
+	plan.packets.VariablePacketTemplate.Pattern = set.Pattern
+	var total uint64
 	for i, v := range set.Variants {
 		if v.Weight == 0 {
-			return fmt.Errorf("mixed variant %d requires positive weight", i)
+			return nil, fmt.Errorf("mixed variant %d requires positive weight", i)
 		}
 		total += uint64(v.Weight)
 		if total > math.MaxUint32 {
-			return fmt.Errorf("mixed weight sum exceeds uint32")
+			return nil, fmt.Errorf("mixed weight sum exceeds uint32")
 		}
 		if v.Kind != "tcp_flow" {
 			plan.packetWeight += v.Weight
 			plan.packets.VariablePacketTemplate.Variants = append(plan.packets.VariablePacketTemplate.Variants, v)
 			continue
 		}
-		f := v.TCPFlow
-		if f == nil || len(f.Flows) == 0 || len(v.Checksums) != 0 {
-			return fmt.Errorf("TCP variant %d requires flows and cannot contain checksums", i)
-		}
-		if f.CPS > 1000000000 || (f.CPS > 0 && (f.Connections == nil || x.cfg.PPS != 0)) {
-			return fmt.Errorf("cps must be <= 1000000000, requires connections, and cannot be used with --pps")
-		}
-		if f.PortReuseDelayMillis != 0 && (f.PortReuseDelayMillis < 1000 || f.Connections == nil) {
-			return fmt.Errorf("port_reuse_delay_ms requires connections and must be >= 1000 (0 = 60000)")
-		}
-		var groupRepeat bool
-		var groupAttempts uint64
-		var groupReuseDelay time.Duration
-		if f.Connections != nil {
-			groupRepeat = true
-			groupAttempts = uint64(*f.Connections)
-			untilEnd := *f.Connections == 0
-			hasExplicitCount := x.cfg.Count != 0 && !x.cfg.CountFromDuration
-			if untilEnd && x.cfg.Duration <= 0 && !hasExplicitCount && !x.cfg.Infinite {
-				return fmt.Errorf("connections=0 requires --duration, --count, or --infinite")
-			}
-			groupReuseDelay = time.Minute
-			if f.PortReuseDelayMillis != 0 {
-				groupReuseDelay = time.Duration(f.PortReuseDelayMillis) * time.Millisecond
-			}
-		}
-		if err := validateTCPFlowParams(v); err != nil {
-			return fmt.Errorf("TCP variant %d: %w", i, err)
-		}
-		timed := x.cfg.Duration > 0 || x.cfg.Count != 0 || x.cfg.Infinite
-		xchg, hasXchg, err := parseTCPExchange(f, timed)
+		group, destination, err := x.parseMixedTCPGroup(i, v, &plan.features)
 		if err != nil {
-			return fmt.Errorf("TCP variant %d: %w", i, err)
+			return nil, err
 		}
-		plan.features.Exchange = plan.features.Exchange || hasXchg
-		payload, err := tcpPayload(f.PayloadPattern)
-		if err != nil {
-			return err
-		}
-		plan.features.Payload = plan.features.Payload || payload.Period != 0
-		plan.features.Timestamps = plan.features.Timestamps || f.Timestamps
-		if f.Encapsulation != nil && len(v.Base.Data) == 0 {
-			return fmt.Errorf("encapsulation requires base_packet")
-		}
-		if f.Encapsulation != nil {
-			p, err := parseTCPEncapsulation(v.Base, f.Encapsulation)
-			if err != nil {
-				return fmt.Errorf("TCP variant %d: %w", i, err)
-			}
-			plan.features.Lengths = max(plan.features.Lengths, uint32(len(p.lengths)))
-			plan.features.OuterIPs = max(plan.features.OuterIPs, uint32(len(p.ips)))
-			plan.features.UDPs = max(plan.features.UDPs, uint32(len(p.udps)))
-			for j := range p.udps {
-				if f.Encapsulation.UDPChecksums[j].Mode == "lco" {
-					plan.features.LCO = true
-				}
-			}
-		}
-		dest := f.Destination
-		if len(v.Base.Data) != 0 || v.Base.Length != 0 {
-			t, err := parseTCPVariant(v)
-			if err != nil {
-				return fmt.Errorf("TCP variant %d: %w", i, err)
-			}
-			inferred := net.JoinHostPort(t.dstIP.String(), strconv.Itoa(int(t.dstPort)))
-			if dest == "" {
-				dest = inferred
-			} else {
-				h, p, e := net.SplitHostPort(dest)
-				n, pe := strconv.Atoi(p)
-				if e != nil || pe != nil || !net.ParseIP(h).Equal(t.dstIP) || n != int(t.dstPort) {
-					return fmt.Errorf("TCP variant %d destination disagrees with base_packet", i)
-				}
-			}
-		}
-		if _, err := tcpFlowOptions(f, true); err != nil {
-			return err
-		}
-		if _, err := tcpFlowOptions(f, false); err != nil {
-			return err
-		}
-		host, port, err := net.SplitHostPort(dest)
-		n, portErr := strconv.Atoi(port)
-		if err != nil || net.ParseIP(host) == nil || portErr != nil || n < 1 || n > 65535 {
-			return fmt.Errorf("TCP variant %d requires an IP literal and port 1..65535", i)
-		}
-		canonical := net.JoinHostPort(net.ParseIP(host).String(), strconv.Itoa(n))
-		if destination == "" {
-			destination = canonical
-		}
-		if len(f.Flows) > 65536 {
-			return fmt.Errorf("TCP flows exceed source port capacity")
-		}
-		group := mixedGroup{
-			weight: v.Weight, variant: v, window: 32, rto: 200 * time.Millisecond,
-			repeat: groupRepeat, attempts: groupAttempts, cps: f.CPS, portReuseDelay: groupReuseDelay,
-			flowBytes: make([]uint64, 0, len(f.Flows)),
-			exchange:  make([]tcpExchangeFlow, 0, len(f.Flows)),
-		}
-		if f.WindowSegs > 65535 {
-			return fmt.Errorf("TCP variant %d window_segs must be in 1..65535 (0 = default)", i)
-		}
-		if f.WindowSegs != 0 {
-			group.window = int(f.WindowSegs)
-		}
-		if f.MSS != 0 && (f.MSS < tcpMinMSS) {
-			return fmt.Errorf("TCP variant %d mss must be 0 (default) or %d..65535", i, tcpMinMSS)
-		}
-		group.mss = int(f.MSS)
-		if f.RTOMillis != 0 {
-			group.rto = time.Duration(f.RTOMillis) * time.Millisecond
-		}
-		if f.IPID != "" && f.IPID != "flow" && f.IPID != "shared" {
-			return fmt.Errorf("TCP variant %d ip_id must be flow or shared", i)
-		}
-		if f.IPID == "shared" {
-			group.ipIDShared = 1
-		}
-		if hasXchg {
-			if f.Close == "server" {
-				group.closeByServer = 1
-			}
-			if f.ResponseUntilFin {
-				group.untilFin = 1
-			}
-			group.respTimeoutMs = uint32(tcpDefaultResponseTimeout / time.Millisecond)
-			if f.ResponseTimeoutMillis != 0 {
-				group.respTimeoutMs = f.ResponseTimeoutMillis
-			}
-		}
-		for k, flow := range f.Flows {
-			b, err := decimalUint64(flow.Bytes)
-			if err != nil {
-				return fmt.Errorf("TCP variant %d bytes: %w", i, err)
-			}
-			group.exchange = append(group.exchange, xchg[k])
-			if xchg[k].on {
-				// bytes is the request size: 0 is a download, not unlimited.
-				group.flowBytes = append(group.flowBytes, b)
-				continue
-			}
-			if b == 0 && group.repeat {
-				return fmt.Errorf("connections cannot be used with unlimited bytes (0)")
-			}
-			if b == 0 && x.cfg.Duration <= 0 && x.cfg.Count == 0 && !x.cfg.Infinite {
-				return fmt.Errorf("unlimited TCP flow requires --count, --duration, or --infinite")
-			}
-			group.flowBytes = append(group.flowBytes, b)
+		if plan.destination == "" {
+			plan.destination = destination
 		}
 		plan.groups = append(plan.groups, group)
 	}
-	// Partition the contiguous source port space [portBase, 65536) across TCP groups.
-	// Non-repeating groups reserve their exact flow count; repeating groups water-fill
-	// the remaining capacity so finite groups below the fair share keep 1:1 ports.
+	plan.totalWeight = uint32(total)
+	return plan, nil
+}
+
+func (x *Xdperf) parseMixedTCPGroup(i int, v guest.PacketVariant, features *coreelf.MixedProgramFeatures) (mixedGroup, string, error) {
+	f := v.TCPFlow
+	if f == nil || len(f.Flows) == 0 || len(v.Checksums) != 0 {
+		return mixedGroup{}, "", fmt.Errorf("TCP variant %d requires flows and cannot contain checksums", i)
+	}
+	repeat, attempts, reuseDelay, err := x.tcpGroupConnections(f)
+	if err != nil {
+		return mixedGroup{}, "", err
+	}
+	if err := validateTCPFlowParams(v); err != nil {
+		return mixedGroup{}, "", fmt.Errorf("TCP variant %d: %w", i, err)
+	}
+	timed := x.cfg.Duration > 0 || x.cfg.Count != 0 || x.cfg.Infinite
+	xchg, hasXchg, err := parseTCPExchange(f, timed)
+	if err != nil {
+		return mixedGroup{}, "", fmt.Errorf("TCP variant %d: %w", i, err)
+	}
+	features.Exchange = features.Exchange || hasXchg
+	if err := addTCPVariantFeatures(i, v, features); err != nil {
+		return mixedGroup{}, "", err
+	}
+	dest, err := tcpVariantDestination(i, v)
+	if err != nil {
+		return mixedGroup{}, "", err
+	}
+	if _, err := tcpFlowOptions(f, true); err != nil {
+		return mixedGroup{}, "", err
+	}
+	if _, err := tcpFlowOptions(f, false); err != nil {
+		return mixedGroup{}, "", err
+	}
+	canonical, err := canonicalTCPDestination(i, dest)
+	if err != nil {
+		return mixedGroup{}, "", err
+	}
+	if len(f.Flows) > 65536 {
+		return mixedGroup{}, "", fmt.Errorf("TCP flows exceed source port capacity")
+	}
+	group := mixedGroup{
+		weight: v.Weight, variant: v, window: 32, rto: 200 * time.Millisecond,
+		repeat: repeat, attempts: attempts, cps: f.CPS, portReuseDelay: reuseDelay,
+		flowBytes: make([]uint64, 0, len(f.Flows)),
+		exchange:  make([]tcpExchangeFlow, 0, len(f.Flows)),
+	}
+	if err := setTCPGroupKnobs(i, f, hasXchg, &group); err != nil {
+		return mixedGroup{}, "", err
+	}
+	if err := x.appendTCPFlowBytes(i, f, xchg, &group); err != nil {
+		return mixedGroup{}, "", err
+	}
+	return group, canonical, nil
+}
+
+func (x *Xdperf) tcpGroupConnections(f *guest.TCPFlowVariant) (repeat bool, attempts uint64, reuseDelay time.Duration, err error) {
+	if f.CPS > 1000000000 || (f.CPS > 0 && (f.Connections == nil || x.cfg.PPS != 0)) {
+		return false, 0, 0, fmt.Errorf("cps must be <= 1000000000, requires connections, and cannot be used with --pps")
+	}
+	if f.PortReuseDelayMillis != 0 && (f.PortReuseDelayMillis < 1000 || f.Connections == nil) {
+		return false, 0, 0, fmt.Errorf("port_reuse_delay_ms requires connections and must be >= 1000 (0 = 60000)")
+	}
+	if f.Connections == nil {
+		return false, 0, 0, nil
+	}
+	untilEnd := *f.Connections == 0
+	hasExplicitCount := x.cfg.Count != 0 && !x.cfg.CountFromDuration
+	if untilEnd && x.cfg.Duration <= 0 && !hasExplicitCount && !x.cfg.Infinite {
+		return false, 0, 0, fmt.Errorf("connections=0 requires --duration, --count, or --infinite")
+	}
+	reuseDelay = time.Minute
+	if f.PortReuseDelayMillis != 0 {
+		reuseDelay = time.Duration(f.PortReuseDelayMillis) * time.Millisecond
+	}
+	return true, uint64(*f.Connections), reuseDelay, nil
+}
+
+func addTCPVariantFeatures(i int, v guest.PacketVariant, features *coreelf.MixedProgramFeatures) error {
+	f := v.TCPFlow
+	payload, err := tcpPayload(f.PayloadPattern)
+	if err != nil {
+		return err
+	}
+	features.Payload = features.Payload || payload.Period != 0
+	features.Timestamps = features.Timestamps || f.Timestamps
+	if f.Encapsulation == nil {
+		return nil
+	}
+	if len(v.Base.Data) == 0 {
+		return fmt.Errorf("encapsulation requires base_packet")
+	}
+	p, err := parseTCPEncapsulation(v.Base, f.Encapsulation)
+	if err != nil {
+		return fmt.Errorf("TCP variant %d: %w", i, err)
+	}
+	features.Lengths = max(features.Lengths, uint32(len(p.lengths)))
+	features.OuterIPs = max(features.OuterIPs, uint32(len(p.ips)))
+	features.UDPs = max(features.UDPs, uint32(len(p.udps)))
+	for j := range p.udps {
+		if f.Encapsulation.UDPChecksums[j].Mode == "lco" {
+			features.LCO = true
+		}
+	}
+	return nil
+}
+
+func tcpVariantDestination(i int, v guest.PacketVariant) (string, error) {
+	dest := v.TCPFlow.Destination
+	if len(v.Base.Data) == 0 && v.Base.Length == 0 {
+		return dest, nil
+	}
+	t, err := parseTCPVariant(v)
+	if err != nil {
+		return "", fmt.Errorf("TCP variant %d: %w", i, err)
+	}
+	inferred := net.JoinHostPort(t.dstIP.String(), strconv.Itoa(int(t.dstPort)))
+	if dest == "" {
+		return inferred, nil
+	}
+	h, p, e := net.SplitHostPort(dest)
+	n, pe := strconv.Atoi(p)
+	if e != nil || pe != nil || !net.ParseIP(h).Equal(t.dstIP) || n != int(t.dstPort) {
+		return "", fmt.Errorf("TCP variant %d destination disagrees with base_packet", i)
+	}
+	return dest, nil
+}
+
+func canonicalTCPDestination(i int, dest string) (string, error) {
+	host, port, err := net.SplitHostPort(dest)
+	n, portErr := strconv.Atoi(port)
+	if err != nil || net.ParseIP(host) == nil || portErr != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("TCP variant %d requires an IP literal and port 1..65535", i)
+	}
+	return net.JoinHostPort(net.ParseIP(host).String(), strconv.Itoa(n)), nil
+}
+
+func setTCPGroupKnobs(i int, f *guest.TCPFlowVariant, hasXchg bool, group *mixedGroup) error {
+	if f.WindowSegs > 65535 {
+		return fmt.Errorf("TCP variant %d window_segs must be in 1..65535 (0 = default)", i)
+	}
+	if f.WindowSegs != 0 {
+		group.window = int(f.WindowSegs)
+	}
+	if f.MSS != 0 && (f.MSS < tcpMinMSS) {
+		return fmt.Errorf("TCP variant %d mss must be 0 (default) or %d..65535", i, tcpMinMSS)
+	}
+	group.mss = int(f.MSS)
+	if f.RTOMillis != 0 {
+		group.rto = time.Duration(f.RTOMillis) * time.Millisecond
+	}
+	if f.IPID != "" && f.IPID != "flow" && f.IPID != "shared" {
+		return fmt.Errorf("TCP variant %d ip_id must be flow or shared", i)
+	}
+	if f.IPID == "shared" {
+		group.ipIDShared = 1
+	}
+	if !hasXchg {
+		return nil
+	}
+	if f.Close == "server" {
+		group.closeByServer = 1
+	}
+	if f.ResponseUntilFin {
+		group.untilFin = 1
+	}
+	group.respTimeoutMs = uint32(tcpDefaultResponseTimeout / time.Millisecond)
+	if f.ResponseTimeoutMillis != 0 {
+		group.respTimeoutMs = f.ResponseTimeoutMillis
+	}
+	return nil
+}
+
+func (x *Xdperf) appendTCPFlowBytes(i int, f *guest.TCPFlowVariant, xchg []tcpExchangeFlow, group *mixedGroup) error {
+	for k, flow := range f.Flows {
+		b, err := decimalUint64(flow.Bytes)
+		if err != nil {
+			return fmt.Errorf("TCP variant %d bytes: %w", i, err)
+		}
+		group.exchange = append(group.exchange, xchg[k])
+		if xchg[k].on {
+			// bytes is the request size: 0 is a download, not unlimited.
+			group.flowBytes = append(group.flowBytes, b)
+			continue
+		}
+		if b == 0 && group.repeat {
+			return fmt.Errorf("connections cannot be used with unlimited bytes (0)")
+		}
+		if b == 0 && x.cfg.Duration <= 0 && x.cfg.Count == 0 && !x.cfg.Infinite {
+			return fmt.Errorf("unlimited TCP flow requires --count, --duration, or --infinite")
+		}
+		group.flowBytes = append(group.flowBytes, b)
+	}
+	return nil
+}
+
+// allocMixedPorts partitions the totalCap contiguous source ports, from the port
+// base up to 65535, across TCP groups. Non-repeating groups reserve their exact
+// flow count; repeating groups water-fill the remaining capacity so finite
+// groups below the fair share keep 1:1 ports.
+func allocMixedPorts(groups []mixedGroup, totalCap int) ([]int, error) {
 	fixedPorts := 0
 	repCount := 0
-	for i := range plan.groups {
-		if plan.groups[i].repeat {
+	for i := range groups {
+		if groups[i].repeat {
 			repCount++
 		} else {
-			fixedPorts += len(plan.groups[i].flowBytes)
+			fixedPorts += len(groups[i].flowBytes)
 		}
 	}
 	if fixedPorts > totalCap || (repCount > 0 && totalCap-fixedPorts < repCount) {
-		return fmt.Errorf("TCP flows exceed source port capacity")
+		return nil, fmt.Errorf("TCP flows exceed source port capacity")
 	}
-	alloc := make([]int, len(plan.groups))
-	settled := make([]bool, len(plan.groups))
-	for i := range plan.groups {
-		if !plan.groups[i].repeat {
-			alloc[i] = len(plan.groups[i].flowBytes)
+	alloc := make([]int, len(groups))
+	settled := make([]bool, len(groups))
+	for i := range groups {
+		if !groups[i].repeat {
+			alloc[i] = len(groups[i].flowBytes)
 			settled[i] = true
 		}
 	}
 	if repCount > 0 {
-		remCap := totalCap - fixedPorts
-		unset := repCount
-		for unset > 0 {
-			progressed := false
-			share := remCap / unset
-			for i := range plan.groups {
-				g := &plan.groups[i]
-				if !settled[i] && g.attempts > 0 && g.attempts <= uint64(share) {
-					alloc[i] = int(g.attempts)
-					remCap -= alloc[i]
-					settled[i] = true
-					unset--
-					progressed = true
-				}
-			}
-			if !progressed {
-				break
+		fillRepeatingPorts(groups, alloc, settled, totalCap-fixedPorts, repCount)
+	}
+	return alloc, nil
+}
+
+func fillRepeatingPorts(groups []mixedGroup, alloc []int, settled []bool, remCap, unset int) {
+	for unset > 0 {
+		progressed := false
+		share := remCap / unset
+		for i := range groups {
+			g := &groups[i]
+			if !settled[i] && g.attempts > 0 && g.attempts <= uint64(share) {
+				alloc[i] = int(g.attempts)
+				remCap -= alloc[i]
+				settled[i] = true
+				unset--
+				progressed = true
 			}
 		}
-		if unset > 0 {
-			base, extra := remCap/unset, remCap%unset
-			for i := range plan.groups {
-				if !settled[i] {
-					alloc[i] = base
-					if extra > 0 {
-						alloc[i]++
-						extra--
-					}
+		if !progressed {
+			break
+		}
+	}
+	if unset > 0 {
+		base, extra := remCap/unset, remCap%unset
+		for i := range groups {
+			if !settled[i] {
+				alloc[i] = base
+				if extra > 0 {
+					alloc[i]++
+					extra--
 				}
 			}
 		}
 	}
-	// Discover candidate 2D multi-source-IP groups and allocate the global
-	// maxTCPFlows budget fairly: reserve 1D groups' exact port counts first,
-	// then water-fill the remaining flow budget across all 2D groups.
-	gridIPsList := make([][]net.IP, len(plan.groups))
-	wantPorts2D := make([]uint32, len(plan.groups))
-	is2D := make([]bool, len(plan.groups))
+}
+
+// mixedGrid is the 2D source-IP grid of a TCP group; a 1D group has no ips.
+type mixedGrid struct {
+	ips              []net.IP
+	wantPorts, ports uint32
+}
+
+// planMixedGrids discovers candidate 2D multi-source-IP groups and allocates
+// the global maxTCPFlows budget fairly: reserve 1D groups' exact port counts
+// first, then water-fill the remaining flow budget across all 2D groups.
+func planMixedGrids(groups []mixedGroup, alloc []int) ([]mixedGrid, error) {
+	grids := make([]mixedGrid, len(groups))
 	num2D := 0
 	var non2DFlows uint64
-	for i := range plan.groups {
-		g := &plan.groups[i]
-		if g.repeat && len(g.variant.Params) != 0 && (g.attempts == 0 || g.attempts > uint64(alloc[i])) {
-			if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); seq && rawCard > maxGridIPsPerGroup {
-				return fmt.Errorf("TCP variant %d: 2D source IP range (%d) exceeds maximum %d source IPs per group", i, rawCard, maxGridIPsPerGroup)
-			}
-			distinctIPs, err := collectTCPGroupSourceIPs(g.variant, maxGridIPsPerGroup)
-			if err != nil {
-				return fmt.Errorf("TCP variant %d: %w", i, err)
-			}
-			if len(distinctIPs) > 1 {
-				kIPs := uint32(len(distinctIPs))
-				pWant := uint32(alloc[i])
-				if g.attempts > 0 {
-					needPorts := uint32((g.attempts + uint64(kIPs) - 1) / uint64(kIPs))
-					if needPorts < pWant {
-						pWant = needPorts
-					}
-				}
-				if pWant >= 1 {
-					is2D[i] = true
-					gridIPsList[i] = distinctIPs
-					wantPorts2D[i] = pWant
-					num2D++
-					continue
-				}
-			}
+	for i := range groups {
+		ips, wantPorts, err := tcpGroupGrid(i, &groups[i], alloc[i])
+		if err != nil {
+			return nil, err
 		}
-		non2DFlows += uint64(alloc[i])
+		if ips == nil {
+			non2DFlows += uint64(alloc[i])
+			continue
+		}
+		grids[i] = mixedGrid{ips: ips, wantPorts: wantPorts}
+		num2D++
 	}
-	ports2D := make([]uint32, len(plan.groups))
-	if num2D > 0 {
-		if non2DFlows >= maxTCPFlows {
-			return fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
-		}
-		remFlows := uint64(maxTCPFlows) - non2DFlows
-		settled2D := make([]bool, len(plan.groups))
-		unset2D := num2D
-		for unset2D > 0 {
-			progressed := false
-			share := remFlows / uint64(unset2D)
-			for i := range plan.groups {
-				if !is2D[i] || settled2D[i] {
-					continue
-				}
-				want := uint64(len(gridIPsList[i])) * uint64(wantPorts2D[i])
-				if want <= share {
-					ports2D[i] = wantPorts2D[i]
-					remFlows -= want
-					settled2D[i] = true
-					unset2D--
-					progressed = true
-				}
-			}
-			if !progressed {
-				break
-			}
-		}
-		if unset2D > 0 {
-			for i := range plan.groups {
-				if !is2D[i] || settled2D[i] {
-					continue
-				}
-				kIPs := uint64(len(gridIPsList[i]))
-				share := remFlows / uint64(unset2D)
-				p := share / kIPs
-				if p > uint64(wantPorts2D[i]) {
-					p = uint64(wantPorts2D[i])
-				}
-				if p < 1 {
-					return fmt.Errorf("TCP variant %d: insufficient flow budget for %d source IPs", i, kIPs)
-				}
-				ports2D[i] = uint32(p)
-				remFlows -= p * kIPs
-				unset2D--
-			}
-		}
+	if num2D == 0 {
+		return grids, nil
 	}
+	if non2DFlows >= maxTCPFlows {
+		return nil, fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
+	}
+	if err := fillGridPorts(grids, uint64(maxTCPFlows)-non2DFlows, num2D); err != nil {
+		return nil, err
+	}
+	return grids, nil
+}
 
+func tcpGroupGrid(group int, g *mixedGroup, ports int) ([]net.IP, uint32, error) {
+	candidate := g.repeat && len(g.variant.Params) != 0 && (g.attempts == 0 || g.attempts > uint64(ports))
+	if !candidate {
+		return nil, 0, nil
+	}
+	if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); seq && rawCard > maxGridIPsPerGroup {
+		return nil, 0, fmt.Errorf("TCP variant %d: 2D source IP range (%d) exceeds maximum %d source IPs per group", group, rawCard, maxGridIPsPerGroup)
+	}
+	distinctIPs, err := collectTCPGroupSourceIPs(g.variant, maxGridIPsPerGroup)
+	if err != nil {
+		return nil, 0, fmt.Errorf("TCP variant %d: %w", group, err)
+	}
+	if len(distinctIPs) <= 1 {
+		return nil, 0, nil
+	}
+	kIPs := uint32(len(distinctIPs))
+	pWant := uint32(ports)
+	if g.attempts > 0 {
+		needPorts := uint32((g.attempts + uint64(kIPs) - 1) / uint64(kIPs))
+		if needPorts < pWant {
+			pWant = needPorts
+		}
+	}
+	if pWant < 1 {
+		return nil, 0, nil
+	}
+	return distinctIPs, pWant, nil
+}
+
+func fillGridPorts(grids []mixedGrid, remFlows uint64, unset int) error {
+	settled := make([]bool, len(grids))
+	for unset > 0 {
+		progressed := false
+		share := remFlows / uint64(unset)
+		for group := range grids {
+			if grids[group].ips == nil || settled[group] {
+				continue
+			}
+			want := uint64(len(grids[group].ips)) * uint64(grids[group].wantPorts)
+			if want <= share {
+				grids[group].ports = grids[group].wantPorts
+				remFlows -= want
+				settled[group] = true
+				unset--
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	if unset > 0 {
+		for group := range grids {
+			if grids[group].ips == nil || settled[group] {
+				continue
+			}
+			kIPs := uint64(len(grids[group].ips))
+			share := remFlows / uint64(unset)
+			p := share / kIPs
+			if p > uint64(grids[group].wantPorts) {
+				p = uint64(grids[group].wantPorts)
+			}
+			if p < 1 {
+				return fmt.Errorf("TCP variant %d: insufficient flow budget for %d source IPs", group, kIPs)
+			}
+			grids[group].ports = uint32(p)
+			remFlows -= p * kIPs
+			unset--
+		}
+	}
+	return nil
+}
+
+func (x *Xdperf) layoutMixedGroups(plan *mixedPlan, portBase int, alloc []int, grids []mixedGrid) ([]uint64, []tcpExchangeFlow, error) {
+	var targets []uint64
+	var exchange []tcpExchangeFlow
 	var slotCursor, flowCursor uint32
 	portCursor := 0
 	var sumCPS uint64
@@ -510,47 +635,11 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 	for i := range plan.groups {
 		g := &plan.groups[i]
 		g.portFirst = uint16(portBase + portCursor)
-		g.portCount = uint32(alloc[i])
-		g.gridIPs = 1
-		g.gridPorts = uint32(alloc[i])
 		g.flowFirst = flowCursor
-		g.flowCount = uint32(alloc[i])
-		if is2D[i] {
-			kIPs := uint32(len(gridIPsList[i]))
-			g.gridIPs = kIPs
-			g.gridPorts = ports2D[i]
-			g.portCount = ports2D[i]
-			g.flowCount = kIPs * ports2D[i]
-			g.gridSrcIPs = gridIPsList[i]
-			plan.features.Grid2DRX = true
-			if x.Logger != nil {
-				x.Logger.Info("TCP 2D source-IP grid configured",
-					zap.Int("group", i),
-					zap.Uint32("grid_ips", g.gridIPs),
-					zap.Uint32("grid_ports", g.gridPorts),
-					zap.Uint32("flows", g.flowCount),
-				)
-				if ports2D[i] < wantPorts2D[i] {
-					x.Logger.Warn("TCP 2D ports per source IP reduced to fit global flow cap",
-						zap.Int("group", i),
-						zap.Uint32("requested_ports", wantPorts2D[i]),
-						zap.Uint32("allocated_ports", ports2D[i]),
-						zap.Int("max_flows", maxTCPFlows),
-					)
-				}
-			}
-		} else if g.repeat && len(g.variant.Params) != 0 && x.Logger != nil {
-			if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); (seq && rawCard > uint64(len(g.flowBytes))) || (!seq && len(g.flowBytes) < maxGridIPsPerGroup) {
-				x.Logger.Warn("repeating TCP group stays in 1D mode because connections <= allocated ports; only the first slots source IPs are used",
-					zap.Int("group", i),
-					zap.Uint64("connections", g.attempts),
-					zap.Int("allocated_ports", alloc[i]),
-					zap.Int("slots", len(g.flowBytes)),
-				)
-			}
-		}
+		x.placeMixedGroup(i, g, alloc[i], grids[i])
+		plan.features.Grid2DRX = plan.features.Grid2DRX || grids[i].ips != nil
 		if uint64(flowCursor)+uint64(g.flowCount) > maxTCPFlows {
-			return fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
+			return nil, nil, fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
 		}
 		portCursor += int(g.portCount)
 		flowCursor += g.flowCount
@@ -575,26 +664,52 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 		exchange = append(exchange, g.exchange...)
 	}
 	if slotCursor > maxTCPFlows {
-		return fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (%d)", slotCursor, maxTCPFlows)
+		return nil, nil, fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (%d)", slotCursor, maxTCPFlows)
 	}
-	plan.features.FlowReport = plan.reuse && x.cfg.TCPFlowReport != ""
 	plan.cps = uint32(min(sumCPS, math.MaxUint32))
 	plan.portReuseDelay = maxReuseDelay
-	if len(plan.groups) == 1 && plan.groups[0].repeat {
-		plan.attempts = plan.groups[0].attempts
+	plan.flows, plan.connections = int(slotCursor), int(flowCursor)
+	return targets, exchange, nil
+}
+
+func (x *Xdperf) placeMixedGroup(group int, g *mixedGroup, ports int, grid mixedGrid) {
+	g.portCount = uint32(ports)
+	g.gridIPs = 1
+	g.gridPorts = uint32(ports)
+	g.flowCount = uint32(ports)
+	if grid.ips != nil {
+		kIPs := uint32(len(grid.ips))
+		g.gridIPs = kIPs
+		g.gridPorts = grid.ports
+		g.portCount = grid.ports
+		g.flowCount = kIPs * grid.ports
+		g.gridSrcIPs = grid.ips
+		if x.Logger != nil {
+			x.Logger.Info("TCP 2D source-IP grid configured",
+				zap.Int("group", group),
+				zap.Uint32("grid_ips", g.gridIPs),
+				zap.Uint32("grid_ports", g.gridPorts),
+				zap.Uint32("flows", g.flowCount),
+			)
+			if grid.ports < grid.wantPorts {
+				x.Logger.Warn("TCP 2D ports per source IP reduced to fit global flow cap",
+					zap.Int("group", group),
+					zap.Uint32("requested_ports", grid.wantPorts),
+					zap.Uint32("allocated_ports", grid.ports),
+					zap.Int("max_flows", maxTCPFlows),
+				)
+			}
+		}
+	} else if g.repeat && len(g.variant.Params) != 0 && x.Logger != nil {
+		if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); (seq && rawCard > uint64(len(g.flowBytes))) || (!seq && len(g.flowBytes) < maxGridIPsPerGroup) {
+			x.Logger.Warn("repeating TCP group stays in 1D mode because connections <= allocated ports; only the first slots source IPs are used",
+				zap.Int("group", group),
+				zap.Uint64("connections", g.attempts),
+				zap.Int("allocated_ports", ports),
+				zap.Int("slots", len(g.flowBytes)),
+			)
+		}
 	}
-	plan.totalWeight = uint32(total)
-	plan.destination, plan.flows, plan.portBase = destination, int(slotCursor), portBase
-	plan.connections = int(flowCursor)
-	if !x.cfg.Infinite && x.cfg.Count > math.MaxInt64 && (!plan.repeat || !x.cfg.CountFromDuration || plan.packetWeight != 0) {
-		return fmt.Errorf("mixed --count must be <= %d", int64(math.MaxInt64))
-	}
-	if plan.repeat && x.cfg.CountFromDuration && plan.packetWeight == 0 {
-		x.cfg.Count = 0
-	}
-	x.tcpVariantBytes, x.tcpExchange, x.mixed = targets, exchange, plan
-	x.warnMixedWorkers()
-	return nil
 }
 
 // mixedCountLimited reports whether the mixed TX budget enforces x.cfg.Count.
