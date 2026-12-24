@@ -896,6 +896,6 @@ func TestPaceWatchdogReactions(t *testing.T) {
 func TestPaceWatchdogNeedsTwoWorkers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		x := &Xdperf{paceCalls: make([]pacedCall, 1)}
-		x.startPaceWatchdog(t.Context())() // hangs if a watchdog was started
+		x.startPaceWatchdog(t.Context())() // a started watchdog would read the missing BPF maps and panic
 	})
 }
