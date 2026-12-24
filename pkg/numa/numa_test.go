@@ -2,6 +2,7 @@ package numa
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -40,6 +41,15 @@ func TestParseCPUList(t *testing.T) {
 	}
 }
 
+func TestParseCPUModeNamesRepeatedCPU(t *testing.T) {
+	for input, cpu := range map[string]string{"0,0": "CPU 0 twice", "0-2,1": "CPU 1 twice", "3,1-4": "CPU 3 twice"} {
+		_, _, _, err := ParseCPUMode(input)
+		if err == nil || !strings.Contains(err.Error(), cpu) || !strings.Contains(err.Error(), "each worker needs its own CPU") || strings.Contains(err.Error(), "must be auto") {
+			t.Errorf("ParseCPUMode(%q) error = %v, want one naming %q and the reason", input, err, cpu)
+		}
+	}
+}
+
 func TestParseCPUMode(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -57,6 +67,7 @@ func TestParseCPUMode(t *testing.T) {
 		{"node_1", "node:1", "node", 1, nil, false},
 		{"cpu_list", "0,2,4,6", "list", -1, []int{0, 2, 4, 6}, false},
 		{"cpu_range", "0-3", "list", -1, []int{0, 1, 2, 3}, false},
+		{"cpu_list_repeated", "0-3,2", "", -1, nil, true},
 		{"node_negative", "node:-1", "", -1, nil, true},
 		{"node_invalid", "node:abc", "", -1, nil, true},
 		{"invalid_mode", "foobar", "", -1, nil, true},

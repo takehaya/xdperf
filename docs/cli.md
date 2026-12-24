@@ -400,7 +400,7 @@ For every mode **except an explicit CPU list**, the number of CPUs selected is g
 | `local` | Pin **only** to the NIC's local NUMA node. Errors if `--parallelism` exceeds the CPUs on that node. |
 | `balanced` | Distribute threads round-robin across all NUMA nodes. |
 | `node:<N>` | Pin to CPUs on NUMA node `N` (e.g., `node:1`). Errors if the node does not exist or has too few CPUs. |
-| `<cpu list>` | Pin to an explicit set of CPUs in Linux cpulist format (e.g., `0,2,4,6` or `8-15`). **This overrides `--parallelism`** — the thread count becomes the number of CPUs listed. |
+| `<cpu list>` | Pin to an explicit set of CPUs in Linux cpulist format (e.g., `0,2,4,6` or `8-15`). The list must not repeat a CPU: `0,0` and `0-2,1` are rejected. **This overrides `--parallelism`** — the thread count becomes the number of CPUs listed. |
 
 **Note:** On single-node (non-NUMA) systems, or when the NIC reports no NUMA affinity (`numa_node` = `-1`), `auto` and `local` fall back to the first `--parallelism` CPUs.
 
@@ -722,6 +722,7 @@ in [TCP and mixed modes](#tcp-and-mixed-modes).
 | `--parallelism` <= CPU cores | Cannot exceed available CPU cores |
 | `--cpu-mode local`/`node:<N>` fits the node | `--parallelism` must not exceed the CPUs on the target NUMA node |
 | `--cpu-mode <cpu list>` overrides `--parallelism` | Thread count is taken from the listed CPUs |
+| `--cpu-mode <cpu list>` lists each CPU once | A CPU may not appear twice, also not through overlapping ranges (`0-2,1`) |
 | Plugin name format | Must be `<name>.<language>` unless `--plugin-language` is specified |
 | Plugin schedule excludes `--pps` and `--duration` | The schedule sets the rate; bound the run with `--count` or use `--infinite` |
 | `--infinite` requires `--count` | Packet pool size must be specified |
