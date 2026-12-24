@@ -41,49 +41,62 @@ func walkGeneratorJSON(dec *json.Decoder, field string, depth int) error {
 	}
 	switch delim {
 	case '{':
-		var keys []string
-		for dec.More() {
-			if len(keys) == 16 {
-				return fmt.Errorf("generator JSON object exceeds member limit")
-			}
-			token, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			key, ok := token.(string)
-			if !ok {
-				return fmt.Errorf("expected a JSON object key")
-			}
-			for _, previous := range keys {
-				// Match encoding/json's case folding, including Unicode aliases.
-				if strings.EqualFold(previous, key) {
-					return fmt.Errorf("duplicate generator JSON key %q", key)
-				}
-			}
-			keys = append(keys, key)
-			if err := walkGeneratorJSON(dec, key, depth+1); err != nil {
-				return err
-			}
-		}
+		err = walkGeneratorObject(dec, depth)
 	case '[':
-		limit := maxGeneratorEntries
-		switch {
-		case strings.EqualFold(field, "variants"), strings.EqualFold(field, "raw_packet_template"):
-			limit = 16
-		}
-		for count := 0; dec.More(); count++ {
-			if count == limit {
-				return fmt.Errorf("generator array %q exceeds %d entries", field, limit)
-			}
-			if err := walkGeneratorJSON(dec, "", depth+1); err != nil {
-				return err
-			}
-		}
+		err = walkGeneratorArray(dec, field, depth)
 	default:
 		return fmt.Errorf("unexpected JSON delimiter %q", delim)
 	}
+	if err != nil {
+		return err
+	}
 	_, err = dec.Token() // Decoder checks the matching closing delimiter.
 	return err
+}
+
+func walkGeneratorObject(dec *json.Decoder, depth int) error {
+	var keys []string
+	for dec.More() {
+		if len(keys) == 16 {
+			return fmt.Errorf("generator JSON object exceeds member limit")
+		}
+		token, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, ok := token.(string)
+		if !ok {
+			return fmt.Errorf("expected a JSON object key")
+		}
+		for _, previous := range keys {
+			// Match encoding/json's case folding, including Unicode aliases.
+			if strings.EqualFold(previous, key) {
+				return fmt.Errorf("duplicate generator JSON key %q", key)
+			}
+		}
+		keys = append(keys, key)
+		if err := walkGeneratorJSON(dec, key, depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func walkGeneratorArray(dec *json.Decoder, field string, depth int) error {
+	limit := maxGeneratorEntries
+	switch {
+	case strings.EqualFold(field, "variants"), strings.EqualFold(field, "raw_packet_template"):
+		limit = 16
+	}
+	for count := 0; dec.More(); count++ {
+		if count == limit {
+			return fmt.Errorf("generator array %q exceeds %d entries", field, limit)
+		}
+		if err := walkGeneratorJSON(dec, "", depth+1); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // usesTCPVariants recognizes union keys even when escaped or case-folded.
