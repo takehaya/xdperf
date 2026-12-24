@@ -8,8 +8,10 @@
 // Build both objects with the same toolchain, such as make bpf-gen. For each
 // program it compares the type, attach type, attach target, section, license
 // and every instruction's opcode, registers, offset, constant, call target
-// and subprogram name; for each map the type, sizes, flags and contents.
-// Line info and BTF are not compared. It exits 1 when anything differs.
+// and subprogram name, and for each function start its BTF name, linkage
+// (global or static) and prototype; for each map the type, sizes, flags,
+// contents and BTF key and value types. Line info is not compared. It exits
+// 1 when anything differs.
 package main
 
 import (
@@ -20,6 +22,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 )
 
 func main() {
@@ -76,7 +79,8 @@ func compareInstructions(a, b asm.Instructions) string {
 	for i := range min(len(a), len(b)) {
 		x, y := a[i], b[i]
 		if x.OpCode != y.OpCode || x.Dst != y.Dst || x.Src != y.Src || x.Offset != y.Offset ||
-			x.Constant != y.Constant || x.Reference() != y.Reference() || x.Symbol() != y.Symbol() {
+			x.Constant != y.Constant || x.Reference() != y.Reference() || x.Symbol() != y.Symbol() ||
+			funcSignature(x) != funcSignature(y) {
 			if first < 0 {
 				first = i
 			}
@@ -89,8 +93,29 @@ func compareInstructions(a, b asm.Instructions) string {
 	msg := fmt.Sprintf("%d -> %d instructions, %d differ at the same index", len(a), len(b), count)
 	if first >= 0 {
 		msg += fmt.Sprintf("; first at %d: %v -> %v (new source: %v)", first, a[first], b[first], b[first].Source())
+		if fa, fb := funcSignature(a[first]), funcSignature(b[first]); fa != fb {
+			msg += fmt.Sprintf("; function %q -> %q", fa, fb)
+		}
 	}
 	return msg
+}
+
+// funcSignature is empty for an instruction that does not start a function.
+// The verifier checks a global function once, apart from its callers, and a
+// static one again for each call, so a linkage change alters verification
+// even when the instructions are the same.
+func funcSignature(ins asm.Instruction) string {
+	fn := btf.FuncMetadata(&ins)
+	if fn == nil {
+		return ""
+	}
+	sig := fmt.Sprintf("%s %v %v", fn.Name, fn.Linkage, fn.Type)
+	if proto, ok := fn.Type.(*btf.FuncProto); ok {
+		for _, p := range proto.Params {
+			sig += fmt.Sprintf(" %s:%v", p.Name, p.Type)
+		}
+	}
+	return sig
 }
 
 func compareMaps(a, b map[string]*ebpf.MapSpec) int {
@@ -101,7 +126,8 @@ func compareMaps(a, b map[string]*ebpf.MapSpec) int {
 		case ma == nil || mb == nil:
 			fmt.Printf("map %s: only in one object\n", name)
 		case ma.Type != mb.Type || ma.KeySize != mb.KeySize || ma.ValueSize != mb.ValueSize ||
-			ma.MaxEntries != mb.MaxEntries || ma.Flags != mb.Flags || !reflect.DeepEqual(ma.Contents, mb.Contents):
+			ma.MaxEntries != mb.MaxEntries || ma.Flags != mb.Flags || !reflect.DeepEqual(ma.Contents, mb.Contents) ||
+			fmt.Sprint(ma.Key) != fmt.Sprint(mb.Key) || fmt.Sprint(ma.Value) != fmt.Sprint(mb.Value):
 			fmt.Printf("map %s: differs\n", name)
 		default:
 			continue
