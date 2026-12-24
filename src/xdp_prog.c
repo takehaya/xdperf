@@ -329,6 +329,190 @@ static __noinline bool recalc_checksum(struct xdp_md *ctx, struct checksum_meta 
     return true;
 }
 
+// Handle VLAN (single or double).
+// Note: Triple-tagged packets are not supported.
+static __always_inline bool skip_vlan_tags(struct xdp_md *ctx, __u16 *eth_proto, __u16 *l3_offset)
+{
+    if (*eth_proto == bpf_htons(ETH_P_8021Q) || *eth_proto == bpf_htons(ETH_P_8021AD)) {
+        __be16 vlan_proto;
+        if (bpf_xdp_load_bytes(ctx, *l3_offset + 2, &vlan_proto, 2) < 0)
+            return false;
+        *eth_proto = vlan_proto;
+        *l3_offset += 4;
+
+        // Double VLAN (QinQ)
+        if (*eth_proto == bpf_htons(ETH_P_8021Q)) {
+            if (bpf_xdp_load_bytes(ctx, *l3_offset + 2, &vlan_proto, 2) < 0)
+                return false;
+            *eth_proto = vlan_proto;
+            *l3_offset += 4;
+        }
+    }
+    return true;
+}
+
+// Handle MPLS - skip labels until S=1 (bottom of stack)
+// MPLS header: Label(20) | Exp(3) | S(1) | TTL(8) = 4 bytes
+// S bit is at byte offset 2, bit 0 (0x01)
+static __always_inline bool skip_mpls_labels(struct xdp_md *ctx, __u16 *eth_proto, __u16 *l3_offset)
+{
+    if (*eth_proto == bpf_htons(ETH_P_MPLS_UC) || *eth_proto == bpf_htons(ETH_P_MPLS_MC)) {
+#pragma unroll
+        for (int i = 0; i < 8; i++) { // Max 8 MPLS labels
+            __u8 mpls_byte2;
+            if (bpf_xdp_load_bytes(ctx, *l3_offset + 2, &mpls_byte2, 1) < 0)
+                return false;
+            *l3_offset += 4;       // Skip this MPLS label
+            if (mpls_byte2 & 0x01) // S bit set = bottom of stack
+                break;
+        }
+        // After MPLS, detect inner protocol from first nibble (IPv4=4, IPv6=6)
+        __u8 version_byte;
+        if (bpf_xdp_load_bytes(ctx, *l3_offset, &version_byte, 1) < 0)
+            return false;
+        __u8 ip_version = (version_byte >> 4) & 0x0F;
+        if (ip_version == 4)
+            *eth_proto = bpf_htons(ETH_P_IP);
+        else if (ip_version == 6)
+            *eth_proto = bpf_htons(ETH_P_IPV6);
+        else {
+            // L2VPN: inner Ethernet frame after MPLS labels
+            // TODO: PW Control Word (RFC 4385) not supported - if present (first nibble 0),
+            //       4 bytes should be skipped before the inner Ethernet header
+            // Skip inner Ethernet header (14 bytes) and read inner EtherType
+            __be16 inner_eth_proto;
+            if (bpf_xdp_load_bytes(ctx, *l3_offset + 12, &inner_eth_proto, 2) < 0)
+                return false;
+            *l3_offset += 14;
+            *eth_proto = inner_eth_proto;
+        }
+    }
+    return true;
+}
+
+static __always_inline bool update_ipv4_lengths(struct xdp_md *ctx, __u16 l3_offset, __u16 target_len)
+{
+    // IPv4: update tot_len (offset 2 from IP header)
+    __u16 ip_len = target_len - l3_offset;
+    __be16 ip_len_be = bpf_htons(ip_len);
+    if (bpf_xdp_store_bytes(ctx, l3_offset + 2, &ip_len_be, 2) < 0)
+        return false;
+
+    // Get protocol from IP header (offset 9)
+    __u8 proto;
+    if (bpf_xdp_load_bytes(ctx, l3_offset + 9, &proto, 1) < 0)
+        return false;
+
+    // Get IHL (IP Header Length) from first byte
+    __u8 version_ihl;
+    if (bpf_xdp_load_bytes(ctx, l3_offset, &version_ihl, 1) < 0)
+        return false;
+    __u16 ihl = (version_ihl & 0x0F) * 4;
+    __u16 l4_offset = l3_offset + ihl;
+
+    if (proto == IPPROTO_UDP) {
+        // UDP: update len field (offset 4 from UDP header)
+        if (target_len < l4_offset)
+            return false;
+        __u16 udp_len = target_len - l4_offset;
+        __be16 udp_len_be = bpf_htons(udp_len);
+        if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &udp_len_be, 2) < 0)
+            return false;
+    }
+    // TCP doesn't have a length field in header
+    return true;
+}
+
+// The caller checks target_len > inner_l3.
+static __always_inline bool update_inner_ipv4_lengths(struct xdp_md *ctx, __u16 inner_l3, __u16 target_len)
+{
+    // Update inner IPv4 tot_len
+    __u16 inner_ip_len = target_len - inner_l3;
+    __be16 inner_ip_len_be = bpf_htons(inner_ip_len);
+    if (bpf_xdp_store_bytes(ctx, inner_l3 + 2, &inner_ip_len_be, 2) < 0)
+        return false;
+    // Read IHL and protocol from inner IPv4 header
+    __u8 inner_ver_ihl;
+    if (bpf_xdp_load_bytes(ctx, inner_l3, &inner_ver_ihl, 1) < 0)
+        return false;
+    __u16 inner_ihl = (inner_ver_ihl & 0x0F) * 4;
+    __u8 inner_proto;
+    if (bpf_xdp_load_bytes(ctx, inner_l3 + 9, &inner_proto, 1) < 0)
+        return false;
+    __u16 inner_l4 = inner_l3 + inner_ihl;
+    if (inner_proto == IPPROTO_UDP && target_len > inner_l4) {
+        __u16 inner_udp_len = target_len - inner_l4;
+        __be16 inner_udp_len_be = bpf_htons(inner_udp_len);
+        if (bpf_xdp_store_bytes(ctx, inner_l4 + 4, &inner_udp_len_be, 2) < 0)
+            return false;
+    }
+    return true;
+}
+
+// L2VPN over SRv6: inner Ethernet frame after SRH
+static __always_inline bool update_srv6_l2vpn_lengths(struct xdp_md *ctx, __u16 l4_offset, __u16 target_len)
+{
+    // Skip inner Ethernet header (14 bytes) and read inner EtherType
+    __be16 inner_eth_proto;
+    if (bpf_xdp_load_bytes(ctx, l4_offset + 12, &inner_eth_proto, 2) < 0)
+        return true;
+    __u16 inner_l3 = l4_offset + 14;
+
+    if (inner_eth_proto == bpf_htons(ETH_P_IP) && target_len > inner_l3) {
+        if (!update_inner_ipv4_lengths(ctx, inner_l3, target_len))
+            return false;
+    } else if (inner_eth_proto == bpf_htons(ETH_P_IPV6) && target_len > inner_l3 + sizeof(struct ipv6hdr)) {
+        // Update inner IPv6 payload_len
+        __u16 inner_payload_len = target_len - inner_l3 - sizeof(struct ipv6hdr);
+        __be16 inner_payload_len_be = bpf_htons(inner_payload_len);
+        if (bpf_xdp_store_bytes(ctx, inner_l3 + 4, &inner_payload_len_be, 2) < 0)
+            return false;
+    }
+    return true;
+}
+
+static __always_inline bool update_ipv6_lengths(struct xdp_md *ctx, __u16 l3_offset, __u16 target_len)
+{
+    // IPv6: update payload_len (offset 4 from IPv6 header)
+    if (target_len < l3_offset + sizeof(struct ipv6hdr))
+        return false;
+    __u16 payload_len = target_len - l3_offset - sizeof(struct ipv6hdr);
+    __be16 payload_len_be = bpf_htons(payload_len);
+    if (bpf_xdp_store_bytes(ctx, l3_offset + 4, &payload_len_be, 2) < 0)
+        return false;
+
+    // Find transport layer (traversing extension headers like SRH)
+    __u8 proto;
+    __u16 l4_offset;
+    if (!ipv6_find_transport(ctx, l3_offset, &proto, &l4_offset, NULL, NULL))
+        return true; // No transport layer found, but payload_len is updated
+
+    if (proto == IPPROTO_UDP) {
+        // UDP: update len field
+        if (target_len < l4_offset)
+            return false;
+        __u16 udp_len = target_len - l4_offset;
+        __be16 udp_len_be = bpf_htons(udp_len);
+        if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &udp_len_be, 2) < 0)
+            return false;
+    } else if (proto == IPPROTO_ETHERNET) {
+        return update_srv6_l2vpn_lengths(ctx, l4_offset, target_len);
+    } else if (proto == IPPROTO_IPIP) {
+        // L3VPN over SRv6: inner IPv4 after SRH
+        if (target_len > l4_offset)
+            return update_inner_ipv4_lengths(ctx, l4_offset, target_len);
+    } else if (proto == IPPROTO_IPV6) {
+        // L3VPN over SRv6: inner IPv6 after SRH
+        if (target_len > l4_offset + sizeof(struct ipv6hdr)) {
+            __u16 inner_payload_len = target_len - l4_offset - sizeof(struct ipv6hdr);
+            __be16 inner_payload_len_be = bpf_htons(inner_payload_len);
+            if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &inner_payload_len_be, 2) < 0)
+                return false;
+        }
+    }
+    return true;
+}
+
 // Update IP and transport layer length fields when packet length changed
 // Must be called after base packet copy, before checksum recalculation
 // Note: __noinline prevents verifier state explosion
@@ -342,185 +526,19 @@ static __noinline bool update_packet_lengths(struct xdp_md *ctx, __u16 target_le
     __u16 eth_proto = eth.h_proto;
     __u16 l3_offset = sizeof(struct ethhdr);
 
-    // Handle VLAN (single or double).
-    // Note: Triple-tagged packets are not supported.
-    if (eth_proto == bpf_htons(ETH_P_8021Q) || eth_proto == bpf_htons(ETH_P_8021AD)) {
-        __be16 vlan_proto;
-        if (bpf_xdp_load_bytes(ctx, l3_offset + 2, &vlan_proto, 2) < 0)
-            return false;
-        eth_proto = vlan_proto;
-        l3_offset += 4;
-
-        // Double VLAN (QinQ)
-        if (eth_proto == bpf_htons(ETH_P_8021Q)) {
-            if (bpf_xdp_load_bytes(ctx, l3_offset + 2, &vlan_proto, 2) < 0)
-                return false;
-            eth_proto = vlan_proto;
-            l3_offset += 4;
-        }
-    }
-
-    // Handle MPLS - skip labels until S=1 (bottom of stack)
-    // MPLS header: Label(20) | Exp(3) | S(1) | TTL(8) = 4 bytes
-    // S bit is at byte offset 2, bit 0 (0x01)
-    if (eth_proto == bpf_htons(ETH_P_MPLS_UC) || eth_proto == bpf_htons(ETH_P_MPLS_MC)) {
-#pragma unroll
-        for (int i = 0; i < 8; i++) { // Max 8 MPLS labels
-            __u8 mpls_byte2;
-            if (bpf_xdp_load_bytes(ctx, l3_offset + 2, &mpls_byte2, 1) < 0)
-                return false;
-            l3_offset += 4;        // Skip this MPLS label
-            if (mpls_byte2 & 0x01) // S bit set = bottom of stack
-                break;
-        }
-        // After MPLS, detect inner protocol from first nibble (IPv4=4, IPv6=6)
-        __u8 version_byte;
-        if (bpf_xdp_load_bytes(ctx, l3_offset, &version_byte, 1) < 0)
-            return false;
-        __u8 ip_version = (version_byte >> 4) & 0x0F;
-        if (ip_version == 4)
-            eth_proto = bpf_htons(ETH_P_IP);
-        else if (ip_version == 6)
-            eth_proto = bpf_htons(ETH_P_IPV6);
-        else {
-            // L2VPN: inner Ethernet frame after MPLS labels
-            // TODO: PW Control Word (RFC 4385) not supported - if present (first nibble 0),
-            //       4 bytes should be skipped before the inner Ethernet header
-            // Skip inner Ethernet header (14 bytes) and read inner EtherType
-            __be16 inner_eth_proto;
-            if (bpf_xdp_load_bytes(ctx, l3_offset + 12, &inner_eth_proto, 2) < 0)
-                return false;
-            l3_offset += 14;
-            eth_proto = inner_eth_proto;
-        }
-    }
+    if (!skip_vlan_tags(ctx, &eth_proto, &l3_offset))
+        return false;
+    if (!skip_mpls_labels(ctx, &eth_proto, &l3_offset))
+        return false;
 
     // Validate l3_offset after VLAN/MPLS parsing
     if (l3_offset >= target_len)
         return false;
 
-    if (eth_proto == bpf_htons(ETH_P_IP)) {
-        // IPv4: update tot_len (offset 2 from IP header)
-        __u16 ip_len = target_len - l3_offset;
-        __be16 ip_len_be = bpf_htons(ip_len);
-        if (bpf_xdp_store_bytes(ctx, l3_offset + 2, &ip_len_be, 2) < 0)
-            return false;
-
-        // Get protocol from IP header (offset 9)
-        __u8 proto;
-        if (bpf_xdp_load_bytes(ctx, l3_offset + 9, &proto, 1) < 0)
-            return false;
-
-        // Get IHL (IP Header Length) from first byte
-        __u8 version_ihl;
-        if (bpf_xdp_load_bytes(ctx, l3_offset, &version_ihl, 1) < 0)
-            return false;
-        __u16 ihl = (version_ihl & 0x0F) * 4;
-        __u16 l4_offset = l3_offset + ihl;
-
-        if (proto == IPPROTO_UDP) {
-            // UDP: update len field (offset 4 from UDP header)
-            if (target_len < l4_offset)
-                return false;
-            __u16 udp_len = target_len - l4_offset;
-            __be16 udp_len_be = bpf_htons(udp_len);
-            if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &udp_len_be, 2) < 0)
-                return false;
-        }
-        // TCP doesn't have a length field in header
-    } else if (eth_proto == bpf_htons(ETH_P_IPV6)) {
-        // IPv6: update payload_len (offset 4 from IPv6 header)
-        if (target_len < l3_offset + sizeof(struct ipv6hdr))
-            return false;
-        __u16 payload_len = target_len - l3_offset - sizeof(struct ipv6hdr);
-        __be16 payload_len_be = bpf_htons(payload_len);
-        if (bpf_xdp_store_bytes(ctx, l3_offset + 4, &payload_len_be, 2) < 0)
-            return false;
-
-        // Find transport layer (traversing extension headers like SRH)
-        __u8 proto;
-        __u16 l4_offset;
-        if (!ipv6_find_transport(ctx, l3_offset, &proto, &l4_offset, NULL, NULL))
-            return true; // No transport layer found, but payload_len is updated
-
-        if (proto == IPPROTO_UDP) {
-            // UDP: update len field
-            if (target_len < l4_offset)
-                return false;
-            __u16 udp_len = target_len - l4_offset;
-            __be16 udp_len_be = bpf_htons(udp_len);
-            if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &udp_len_be, 2) < 0)
-                return false;
-        } else if (proto == IPPROTO_ETHERNET) {
-            // L2VPN over SRv6: inner Ethernet frame after SRH
-            // Skip inner Ethernet header (14 bytes) and read inner EtherType
-            __be16 inner_eth_proto;
-            if (bpf_xdp_load_bytes(ctx, l4_offset + 12, &inner_eth_proto, 2) < 0)
-                return true;
-            __u16 inner_l3 = l4_offset + 14;
-
-            if (inner_eth_proto == bpf_htons(ETH_P_IP) && target_len > inner_l3) {
-                // Update inner IPv4 tot_len
-                __u16 inner_ip_len = target_len - inner_l3;
-                __be16 inner_ip_len_be = bpf_htons(inner_ip_len);
-                if (bpf_xdp_store_bytes(ctx, inner_l3 + 2, &inner_ip_len_be, 2) < 0)
-                    return false;
-                // Read IHL and protocol from inner IPv4 header
-                __u8 inner_ver_ihl;
-                if (bpf_xdp_load_bytes(ctx, inner_l3, &inner_ver_ihl, 1) < 0)
-                    return false;
-                __u16 inner_ihl = (inner_ver_ihl & 0x0F) * 4;
-                __u8 inner_proto;
-                if (bpf_xdp_load_bytes(ctx, inner_l3 + 9, &inner_proto, 1) < 0)
-                    return false;
-                __u16 inner_l4 = inner_l3 + inner_ihl;
-                if (inner_proto == IPPROTO_UDP && target_len > inner_l4) {
-                    __u16 inner_udp_len = target_len - inner_l4;
-                    __be16 inner_udp_len_be = bpf_htons(inner_udp_len);
-                    if (bpf_xdp_store_bytes(ctx, inner_l4 + 4, &inner_udp_len_be, 2) < 0)
-                        return false;
-                }
-            } else if (inner_eth_proto == bpf_htons(ETH_P_IPV6) && target_len > inner_l3 + sizeof(struct ipv6hdr)) {
-                // Update inner IPv6 payload_len
-                __u16 inner_payload_len = target_len - inner_l3 - sizeof(struct ipv6hdr);
-                __be16 inner_payload_len_be = bpf_htons(inner_payload_len);
-                if (bpf_xdp_store_bytes(ctx, inner_l3 + 4, &inner_payload_len_be, 2) < 0)
-                    return false;
-            }
-        } else if (proto == IPPROTO_IPIP) {
-            // L3VPN over SRv6: inner IPv4 after SRH
-            if (target_len > l4_offset) {
-                __u16 inner_ip_len = target_len - l4_offset;
-                __be16 inner_ip_len_be = bpf_htons(inner_ip_len);
-                if (bpf_xdp_store_bytes(ctx, l4_offset + 2, &inner_ip_len_be, 2) < 0)
-                    return false;
-                // Read IHL and protocol from inner IPv4 header
-                __u8 inner_ver_ihl;
-                if (bpf_xdp_load_bytes(ctx, l4_offset, &inner_ver_ihl, 1) < 0)
-                    return false;
-                __u16 inner_ihl = (inner_ver_ihl & 0x0F) * 4;
-                __u8 inner_proto;
-                if (bpf_xdp_load_bytes(ctx, l4_offset + 9, &inner_proto, 1) < 0)
-                    return false;
-                __u16 inner_l4 = l4_offset + inner_ihl;
-                if (inner_proto == IPPROTO_UDP && target_len > inner_l4) {
-                    __u16 inner_udp_len = target_len - inner_l4;
-                    __be16 inner_udp_len_be = bpf_htons(inner_udp_len);
-                    if (bpf_xdp_store_bytes(ctx, inner_l4 + 4, &inner_udp_len_be, 2) < 0)
-                        return false;
-                }
-            }
-        } else if (proto == IPPROTO_IPV6) {
-            // L3VPN over SRv6: inner IPv6 after SRH
-            if (target_len > l4_offset + sizeof(struct ipv6hdr)) {
-                __u16 inner_payload_len = target_len - l4_offset - sizeof(struct ipv6hdr);
-                __be16 inner_payload_len_be = bpf_htons(inner_payload_len);
-                if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &inner_payload_len_be, 2) < 0)
-                    return false;
-            }
-        }
-    }
-
+    if (eth_proto == bpf_htons(ETH_P_IP))
+        return update_ipv4_lengths(ctx, l3_offset, target_len);
+    if (eth_proto == bpf_htons(ETH_P_IPV6))
+        return update_ipv6_lengths(ctx, l3_offset, target_len);
     return true;
 }
 
