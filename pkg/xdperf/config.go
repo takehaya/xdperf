@@ -59,9 +59,9 @@ type Config struct {
 	TCPFlowReport string
 
 	// TCP responder (--tcp-server): the TCP counterpart of --recv --swap-resp.
-	// Answers SYN / data / FIN from XDP on one listen port; no kernel socket.
+	// Answers SYN / data / FIN from XDP on one or more listen ports; no kernel socket.
 	TCPServer   bool
-	TCPListen   string // "[ip]:port"; empty host = any IPv4, "[::]:port" = any IPv6
+	TCPListen   string // "[ip]:<port|lo-hi>[,<port|lo-hi>...]"; empty host = any IPv4, "[::]:..." = any IPv6
 	TCPMaxConns int    // flow table size (LRU)
 	TCPAckEvery int    // ACK every N in-order data segments
 	// TCPSweepAfter retires LAST_ACK / SYN_RCVD entries idle for this long;
@@ -205,7 +205,7 @@ func (c *Config) validateTCPServer() error {
 	if c.Count != 0 || c.Infinite {
 		return fmt.Errorf("--tcp-server runs until --duration or a signal; --count/--infinite do not apply")
 	}
-	if _, _, err := ParseTCPListen(c.TCPListen); err != nil {
+	if _, _, _, err := ParseTCPListenSpec(c.TCPListen); err != nil {
 		return fmt.Errorf("invalid --tcp-listen: %w", err)
 	}
 	if c.TCPMaxConns <= 0 || c.TCPMaxConns > 1<<24 {

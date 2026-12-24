@@ -110,13 +110,13 @@ Cソースは`src/`に配置:
 - `xdp_gap.c` — `xdperf check timing` 用の独立した受信プログラム。`xdp_prog.c` とは別のオブジェクト（`bpf_gap_*`）になる。
 - `xdp_checksum.h` — IPv4/IPv6/TCP/UDP/ICMPv6チェックサム計算。`bpf_loop`とsafeコールバックでverifier制約を回避。
 - `xdp_utils.h` — ユーティリティマクロ
-- `xdp_tcp.h` — TCP ストリームモードのデータ構造・マップと `xdp_tx_tcp_mixed` プログラムと共有状態機械。フロー状態は `tcp_flow_map` (ARRAY + `bpf_spin_lock`) に置き、TX/RX 間で共有する。受信フレームをその場で応答に書き換える `tcp_reply_inplace` もここ (レスポンダと共有)。
+- `xdp_tcp.h` — TCP ストリームモードのデータ構造・マップと `xdp_tx_tcp_mixed` プログラムと共有状態機械。フロー状態は `tcp_flow_map` (ARRAY + `bpf_spin_lock`) に置き、TX/RX 間で共有する。
 - `xdp_mixed.h`：混合送信の配分テーブルとtail call先マップ。入口の `xdp_tx_mixed` / `xdp_rx_mixed` は `xdp_prog.c` にある。
 - `xdp_tcp_template.h`、`xdp_tcp_template_rx.h`：混合TCPのテンプレート生成とRX照合。`xdp_tcp_encap.h` は外側ヘッダの長さとチェックサムを更新する。
 - `xdp_tcp_decap.h`：VXLAN、GENEVE、SRv6、GTP-U、GRE、IPIP、MPLSの受信解析。
 - `xdp_tcp_template_ext.h`、`xdp_tcp_timestamp.h`、`xdp_tcp_payload.h`：Timestampsと繰り返しペイロードを扱う拡張経路。
 - `xdp_mixed_rx_stats.h`：混合RXの未照合理由と不正TCPを分類する。ロード時の診断ブロック追加は `pkg/coreelf/mixed_rx.go` が担当する。
-- `xdp_tcp_server.h` — XDP TCP レスポンダ `xdp_rx_tcp_server` (`--tcp-server`)。フロー状態は `tcp_srv_flow_map` (LRU_HASH、相手の IP・ポートと自分の IP がキー、エントリ単位の `busy` atomic trylock で直列化)。
+- `xdp_tcp_server.h` — XDP TCP レスポンダ `xdp_rx_tcp_server` (`--tcp-server`) と `tcp_srv_reply_inplace`。複数ポート待ち受けビットマップ・RFC 7323 Timestamps / PAWS を持ち、フロー状態は `tcp_srv_flow_map` (LRU_HASH、相手の IP・ポートと自分の IP・ポートがキー、エントリ単位の `busy` atomic trylock で直列化)。
 
 コンパイルはDocker (`Dockerfile.bpf`) 経由でclang → bpf2go → `pkg/coreelf/bpf_bpf{el,eb}.go`を生成。Cソース変更後: `make bpf-gen`。
 

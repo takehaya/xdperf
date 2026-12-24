@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -46,8 +47,24 @@ type tcpListen struct {
 	ipVersion uint8
 	ip        net.IP // unspecified when any == true
 	any       bool
-	port      uint16
+	ports     [2048]uint32
+	portCount int
+	spec      string
 	mss       uint16
+}
+
+func parseTCPListenHost(host string) (net.IP, error) {
+	if host == "" {
+		return net.IPv4zero.To4(), nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil, fmt.Errorf("not an IP address: %q", host)
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4, nil
+	}
+	return ip, nil
 }
 
 // ParseTCPListen splits "[ip]:port". An empty host means any IPv4 address,
@@ -61,25 +78,76 @@ func ParseTCPListen(s string) (net.IP, uint16, error) {
 	if err != nil || port == 0 {
 		return nil, 0, fmt.Errorf("port must be in 1..65535: %q", portStr)
 	}
-	if host == "" {
-		return net.IPv4zero.To4(), uint16(port), nil
-	}
-	ip := net.ParseIP(host)
-	if ip == nil {
-		return nil, 0, fmt.Errorf("not an IP address: %q", host)
-	}
-	if ip4 := ip.To4(); ip4 != nil {
-		return ip4, uint16(port), nil
+	ip, err := parseTCPListenHost(host)
+	if err != nil {
+		return nil, 0, err
 	}
 	return ip, uint16(port), nil
 }
 
+// ParseTCPListenSpec splits "[ip]:port[,port|lo-hi...]". It populates a
+// 65536-bit port bitmap and returns the distinct port count.
+func ParseTCPListenSpec(s string) (net.IP, [2048]uint32, int, error) {
+	var bitmap [2048]uint32
+	host, portSpec, err := net.SplitHostPort(s)
+	if err != nil {
+		return nil, bitmap, 0, err
+	}
+	ip, err := parseTCPListenHost(host)
+	if err != nil {
+		return nil, bitmap, 0, err
+	}
+	if portSpec == "" {
+		return nil, bitmap, 0, fmt.Errorf("empty port specification")
+	}
+	count := 0
+	setPort := func(p uint64) {
+		word := p >> 5
+		mask := uint32(1) << (p & 31)
+		if bitmap[word]&mask == 0 {
+			bitmap[word] |= mask
+			count++
+		}
+	}
+	for _, tok := range strings.Split(portSpec, ",") {
+		if tok == "" {
+			return nil, bitmap, 0, fmt.Errorf("empty port entry in %q", portSpec)
+		}
+		if loStr, hiStr, ok := strings.Cut(tok, "-"); ok {
+			if strings.Contains(hiStr, "-") {
+				return nil, bitmap, 0, fmt.Errorf("invalid port range %q", tok)
+			}
+			lo, err := strconv.ParseUint(loStr, 10, 16)
+			if err != nil || lo == 0 {
+				return nil, bitmap, 0, fmt.Errorf("port must be in 1..65535 in %q: %q", tok, loStr)
+			}
+			hi, err := strconv.ParseUint(hiStr, 10, 16)
+			if err != nil || hi == 0 {
+				return nil, bitmap, 0, fmt.Errorf("port must be in 1..65535 in %q: %q", tok, hiStr)
+			}
+			if lo > hi {
+				return nil, bitmap, 0, fmt.Errorf("inverted port range %q", tok)
+			}
+			for p := lo; p <= hi; p++ {
+				setPort(p)
+			}
+		} else {
+			p, err := strconv.ParseUint(tok, 10, 16)
+			if err != nil || p == 0 {
+				return nil, bitmap, 0, fmt.Errorf("port must be in 1..65535: %q", tok)
+			}
+			setPort(p)
+		}
+	}
+	return ip, bitmap, count, nil
+}
+
 func (x *Xdperf) resolveTCPListen() (*tcpListen, error) {
-	ip, port, err := ParseTCPListen(x.cfg.TCPListen)
+	ip, ports, portCount, err := ParseTCPListenSpec(x.cfg.TCPListen)
 	if err != nil {
 		return nil, err
 	}
-	l := &tcpListen{ip: ip, port: port, any: ip.IsUnspecified()}
+	l := &tcpListen{ip: ip, ports: ports, portCount: portCount, spec: x.cfg.TCPListen, any: ip.IsUnspecified()}
 	family := netlink.FAMILY_V6
 	if ip.To4() != nil {
 		l.ipVersion = 4
@@ -154,13 +222,13 @@ func (x *Xdperf) resolveTCPListen() (*tcpListen, error) {
 
 func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {
 	cfg := coreelf.BpfTcpSrvCfg{
-		ListenPort: l.port,
-		VlanId:     uint16(x.cfg.TCPVlanID),
-		VlanPcp:    uint8(x.cfg.TCPVlanPCP),
-		IpVersion:  l.ipVersion,
-		AckEvery:   uint8(x.cfg.TCPAckEvery),
-		Mss:        l.mss,
-		ListenIp:   ipTo4Words(l.ip),
+		VlanId:      uint16(x.cfg.TCPVlanID),
+		VlanPcp:     uint8(x.cfg.TCPVlanPCP),
+		IpVersion:   l.ipVersion,
+		AckEvery:    uint8(x.cfg.TCPAckEvery),
+		Mss:         l.mss,
+		ListenIp:    ipTo4Words(l.ip),
+		ListenPorts: l.ports,
 	}
 	if l.any {
 		cfg.AnyAddr = 1
@@ -371,7 +439,8 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	}
 	x.Logger.Info("TCP responder configured",
 		zap.Uint8("ip_version", l.ipVersion),
-		zap.String("listen", net.JoinHostPort(l.ip.String(), fmt.Sprint(l.port))),
+		zap.String("listen", l.spec),
+		zap.Int("listen_ports", l.portCount),
 		zap.Bool("any_addr", l.any),
 		zap.Uint16("mss", l.mss),
 		zap.Int("vlan_id", x.cfg.TCPVlanID),
@@ -479,6 +548,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 			BadLength:           s.BadLen,
 			ChallengeAcks:       s.ChallengeAcks,
 			BusyDrops:           s.BusyDrops,
+			PawsDrops:           s.PawsDrops,
 			BuildErrors:         s.BuildErrors,
 		}
 	}
@@ -508,6 +578,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Uint64("bad_length", s.BadLen),
 		zap.Uint64("challenge_acks", s.ChallengeAcks),
 		zap.Uint64("busy_drops", s.BusyDrops),
+		zap.Uint64("paws_drops", s.PawsDrops),
 		zap.Uint64("build_errors", s.BuildErrors),
 	)
 	return x.writeSummary()

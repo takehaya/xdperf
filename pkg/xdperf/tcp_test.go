@@ -117,7 +117,9 @@ func TestValidateTCPServer(t *testing.T) {
 	}{
 		{"ok", func(*Config) {}, false},
 		{"ipv4 address", func(c *Config) { c.TCPListen = "10.0.0.2:5201" }, false},
+		{"ipv4 multiport", func(c *Config) { c.TCPListen = "10.0.0.2:80,443,5201-5216" }, false},
 		{"ipv6 any", func(c *Config) { c.TCPListen = "[::]:5201" }, false},
+		{"ipv6 multiport", func(c *Config) { c.TCPListen = "[::]:80,443,8080-8083" }, false},
 		{"with duration", func(c *Config) { c.Duration = time.Second }, false},
 		{"swap-resp", func(c *Config) { c.SwapResp = true }, true},
 		{"flow report needs TCP variants", func(c *Config) { c.TCPFlowReport = "flows.csv" }, true},
@@ -127,6 +129,8 @@ func TestValidateTCPServer(t *testing.T) {
 		{"bad listen", func(c *Config) { c.TCPListen = "5201" }, true},
 		{"bad host", func(c *Config) { c.TCPListen = "example.com:5201" }, true},
 		{"port zero", func(c *Config) { c.TCPListen = ":0" }, true},
+		{"inverted range", func(c *Config) { c.TCPListen = ":5216-5201" }, true},
+		{"trailing comma", func(c *Config) { c.TCPListen = ":80," }, true},
 		{"zero max conns", func(c *Config) { c.TCPMaxConns = 0 }, true},
 		{"ack every too large", func(c *Config) { c.TCPAckEvery = 256 }, true},
 		{"zero rto", func(c *Config) { c.TCPRTO = 0 }, true},
@@ -188,6 +192,59 @@ func TestParseTCPListen(t *testing.T) {
 			}
 			if ip.String() != tc.wantIP || port != tc.port || ip.IsUnspecified() != tc.wantAny || (ip.To4() != nil) != tc.wantV4 {
 				t.Fatalf("got ip=%s port=%d any=%v v4=%v", ip, port, ip.IsUnspecified(), ip.To4() != nil)
+			}
+		})
+	}
+}
+
+func TestParseTCPListenSpec(t *testing.T) {
+	hasPort := func(bm [2048]uint32, p uint16) bool {
+		return bm[p>>5]&(1<<(p&31)) != 0
+	}
+	cases := []struct {
+		in        string
+		wantIP    string
+		wantCount int
+		wantHas   []uint16
+		wantNot   []uint16
+		wantErr   bool
+	}{
+		{":5201", "0.0.0.0", 1, []uint16{5201}, []uint16{5200, 5202}, false},
+		{":80,443,5201-5216", "0.0.0.0", 18, []uint16{80, 443, 5201, 5216}, []uint16{81, 5200, 5217}, false},
+		{"10.0.0.2:80,80-82", "10.0.0.2", 3, []uint16{80, 81, 82}, []uint16{79, 83}, false},
+		{"[::]:1-65535", "::", 65535, []uint16{1, 80, 65535}, []uint16{0}, false},
+		{"[fd00::2]:443,8443", "fd00::2", 2, []uint16{443, 8443}, []uint16{80}, false},
+		{":", "", 0, nil, nil, true},
+		{":80,", "", 0, nil, nil, true},
+		{":,80", "", 0, nil, nil, true},
+		{":0-10", "", 0, nil, nil, true},
+		{":5216-5201", "", 0, nil, nil, true},
+		{":80-90-100", "", 0, nil, nil, true},
+		{":80-", "", 0, nil, nil, true},
+		{":65536", "", 0, nil, nil, true},
+		{"host:80,443", "", 0, nil, nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			ip, bm, count, err := ParseTCPListenSpec(tc.in)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if ip.String() != tc.wantIP || count != tc.wantCount {
+				t.Fatalf("got ip=%s count=%d, want ip=%s count=%d", ip, count, tc.wantIP, tc.wantCount)
+			}
+			for _, p := range tc.wantHas {
+				if !hasPort(bm, p) {
+					t.Errorf("expected port %d in bitmap", p)
+				}
+			}
+			for _, p := range tc.wantNot {
+				if hasPort(bm, p) {
+					t.Errorf("did not expect port %d in bitmap", p)
+				}
 			}
 		})
 	}

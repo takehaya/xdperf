@@ -211,7 +211,7 @@ func newApp(version string) *cli.App {
 			Name:   "tcp-listen",
 			EnvVar: "XDPERF_TCP_LISTEN",
 			Value:  ":5201",
-			Usage:  "TCP responder listen address [ip]:port (no ip = any IPv4, [::]:port = any IPv6)",
+			Usage:  "TCP responder listen address [ip]:<port|lo-hi>[,<port|lo-hi>...] (no ip = any IPv4, [::]:... = any IPv6)",
 		},
 		cli.IntFlag{
 			Name:   "tcp-max-conns",
