@@ -97,6 +97,38 @@ func newVariantState(params []guest.VariableParams) *variantState {
 	return state
 }
 
+func paramLabel(p guest.VariableParams, j int) string {
+	if p.ByteStart == guest.ByteStartPacketLength {
+		return "packet length"
+	}
+	return fmt.Sprintf("param %d", j)
+}
+
+// nextParamValue returns the value of param j for the next entry and advances
+// its sequential state.
+func nextParamValue(p guest.VariableParams, j int, state *variantState) (uint64, error) {
+	switch p.PatternType {
+	case guest.ValuePatternTypeSequential:
+		if p.ByteRange.Start > p.ByteRange.End {
+			return 0, fmt.Errorf("%s: invalid range: start %d > end %d", paramLabel(p, j), p.ByteRange.Start, p.ByteRange.End)
+		}
+		value := state.currentValues[j]
+		state.currentValues[j]++
+		if state.currentValues[j] > p.ByteRange.End {
+			state.currentValues[j] = p.ByteRange.Start
+		}
+		return value, nil
+	case guest.ValuePatternTypeMixed:
+		value, err := randomInRange(p.ByteRange.Start, p.ByteRange.End)
+		if err != nil {
+			return 0, fmt.Errorf("%s range error: %w", paramLabel(p, j), err)
+		}
+		return value, nil
+	default:
+		return p.ByteRange.Start, nil
+	}
+}
+
 // generateSingleEntry generates a single diff entry from a variant using the given state
 func generateSingleEntry(variant guest.PacketVariant, state *variantState, baseIdx uint8) (DiffEntry, error) {
 	entry := DiffEntry{
@@ -109,25 +141,9 @@ func generateSingleEntry(variant guest.PacketVariant, state *variantState, baseI
 		// Check if this is a packet length variation
 		if p.ByteStart == guest.ByteStartPacketLength {
 			// Packet length uses uint64 range
-			var value uint64
-			var err error
-			switch p.PatternType {
-			case guest.ValuePatternTypeSequential:
-				if p.ByteRange.Start > p.ByteRange.End {
-					return entry, fmt.Errorf("packet length: invalid range: start %d > end %d", p.ByteRange.Start, p.ByteRange.End)
-				}
-				value = state.currentValues[j]
-				state.currentValues[j]++
-				if state.currentValues[j] > p.ByteRange.End {
-					state.currentValues[j] = p.ByteRange.Start
-				}
-			case guest.ValuePatternTypeMixed:
-				value, err = randomInRange(p.ByteRange.Start, p.ByteRange.End)
-				if err != nil {
-					return entry, fmt.Errorf("packet length range error: %w", err)
-				}
-			default:
-				value = p.ByteRange.Start
+			value, err := nextParamValue(p, j, state)
+			if err != nil {
+				return entry, err
 			}
 			if value > math.MaxUint16 {
 				return entry, fmt.Errorf("packet length %d exceeds max uint16", value)
@@ -150,28 +166,11 @@ func generateSingleEntry(variant guest.PacketVariant, state *variantState, baseI
 			return entry, fmt.Errorf("failed to read bytes at offset %d: %w", p.ByteStart, err)
 		}
 
-		var newValue [8]byte
-		var value uint64
-		switch p.PatternType {
-		case guest.ValuePatternTypeSequential:
-			if p.ByteRange.Start > p.ByteRange.End {
-				return entry, fmt.Errorf("param %d: invalid range: start %d > end %d", j, p.ByteRange.Start, p.ByteRange.End)
-			}
-			value = state.currentValues[j]
-			state.currentValues[j]++
-			if state.currentValues[j] > p.ByteRange.End {
-				state.currentValues[j] = p.ByteRange.Start
-			}
-		case guest.ValuePatternTypeMixed:
-			var rangeErr error
-			value, rangeErr = randomInRange(p.ByteRange.Start, p.ByteRange.End)
-			if rangeErr != nil {
-				return entry, fmt.Errorf("param %d range error: %w", j, rangeErr)
-			}
-		default:
-			value = p.ByteRange.Start
+		value, err := nextParamValue(p, j, state)
+		if err != nil {
+			return entry, err
 		}
-		newValue, err = valueToBytes(value, uint8(p.ByteSize))
+		newValue, err := valueToBytes(value, uint8(p.ByteSize))
 		if err != nil {
 			return entry, fmt.Errorf("failed to convert value to bytes for param %d: %w", j, err)
 		}
