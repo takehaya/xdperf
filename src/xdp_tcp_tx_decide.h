@@ -8,6 +8,367 @@
 #error "define TCP_DECIDE_NAME and TCP_DECIDE_XCHG before including xdp_tcp_tx_decide.h"
 #endif
 
+// TCP_DECIDE_FN(_x) names this expansion's helper: tcp_tx_decide_x or tcp_tx_decide_xchg_x.
+#define TCP_DECIDE_CAT2(a, b) a##b
+#define TCP_DECIDE_CAT(a, b) TCP_DECIDE_CAT2(a, b)
+#define TCP_DECIDE_FN(suffix) TCP_DECIDE_CAT(TCP_DECIDE_NAME, suffix)
+
+// Every helper below runs with f->lock held, taken in TCP_DECIDE_NAME: no BPF
+// helper calls, DEBUG_PRINT included, and keep them __always_inline, because
+// 6.1 and 6.6 reject any call while a spin lock is held. They may set
+// f->state; TCP_DECIDE_NAME counts a close by comparing it with the state it
+// read when it took the lock. A helper has the same parameters in both
+// expansions, so the round logic calls tcp_flow_exchange() where it needs it.
+
+// TF_CLOSED: whether the flow may open now, inside its start window and with a
+// CPS permit when its template has a CPS target.
+static __always_inline int TCP_DECIDE_FN(_may_connect)(const struct tcp_cfg *cfg, __u64 now, int allow_start)
+{
+    return (!cfg->start_ns || now >= cfg->start_ns) && (!cfg->end_ns || now < cfg->end_ns) && (!cfg->target_cps || allow_start);
+}
+
+// TF_CLOSED: open the flow with a SYN. Returns load->in_use after counting it.
+static __always_inline __u32 TCP_DECIDE_FN(_connect)(struct tcp_flow *f, __u64 now, struct tcp_tx_action *a, struct tcp_load *load)
+{
+    f->state = TF_SYN_SENT;
+#if TCP_DECIDE_XCHG
+    // A reused slot (connections mode) starts its rounds again.
+    f->rx_bytes = f->last_rx_ns = f->round_start_ns = 0;
+    f->rtt_sum_ns = f->rtt_max_ns = f->rtt_samples = 0;
+    f->rounds_done = 0;
+#endif
+    __u32 opened = __sync_fetch_and_add(&load->in_use, 1) + 1;
+    f->snd_una = f->iss;
+    f->snd_nxt = f->iss + 1;
+    f->snd_max = f->iss + 1;
+    f->last_send_ns = now;
+    a->seq = f->iss;
+    a->ack = 0;
+    a->flags = TCPF_SYN;
+    a->len = 0;
+    return opened;
+}
+
+// TF_SYN_SENT: resend the SYN when it is due, or give up once the SYN retries
+// run out (TXA_CLOSED). TXA_NONE while it waits.
+static __always_inline int TCP_DECIDE_FN(_syn_sent)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st, __u64 now,
+                                                    struct tcp_tx_action *a, __u64 rto)
+{
+    int kind = TXA_NONE;
+    if (f->syn_rst & 1) {
+        // TCP RX just reset a stale peer connection on this port:
+        // retry once right away, then fall back to the normal backoff
+        // (so a peer that keeps answering with challenge ACKs cannot make
+        // us loop without consuming retries).
+        f->syn_rst = 2;
+        f->last_send_ns = now;
+        a->seq = f->iss;
+        a->ack = 0;
+        a->flags = TCPF_SYN;
+        a->len = 0;
+        kind = TXA_SYN;
+    } else if (now - f->last_send_ns > (rto << f->syn_retries)) {
+        if (f->syn_retries >= cfg->max_syn_retries) {
+            f->state = TF_FAILED;
+            st->failed++;
+            kind = TXA_CLOSED;
+        } else {
+            f->syn_retries++;
+            f->last_send_ns = now;
+            a->seq = f->iss;
+            a->ack = 0;
+            a->flags = TCPF_SYN;
+            a->len = 0;
+            kind = TXA_SYN;
+        }
+    }
+    return kind;
+}
+
+// TF_ESTABLISHED, duplicate ACKs: resend len bytes from snd_una.
+static __always_inline int TCP_DECIDE_FN(_fast_rtx)(struct tcp_flow *f, __u64 now, struct tcp_tx_action *a, __u32 len)
+{
+    // fast retransmit: resend the oldest unacked segment only and
+    // keep snd_nxt (the later in-flight segments are probably fine)
+    f->rtx_pending = 0;
+    f->dup_acks = 0;
+    f->last_send_ns = now;
+    a->seq = f->snd_una;
+    a->ack = f->rcv_nxt;
+    a->flags = TCPF_ACK | TCPF_PSH;
+    a->len = len;
+    return TXA_RTX_DUPACK;
+}
+
+// TF_ESTABLISHED, the RTO expired with data outstanding: resend len bytes from
+// snd_una, or a RST once the data retries run out.
+static __always_inline int TCP_DECIDE_FN(_rto)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st, __u64 now,
+                                               struct tcp_tx_action *a, __u32 len)
+{
+    if (f->rtx_retries >= cfg->max_data_retries) {
+        int kind = tcp_tx_fail(f, st, a);
+        st->rtx_giveups++;
+        return kind;
+    }
+    // RTO: go-back-N from snd_una (snd_max is kept, so ACKs for data
+    // the peer had buffered are still accepted), exponential backoff
+    f->rtx_retries++;
+    f->rtx_pending = 0;
+    f->dup_acks = 0;
+    f->snd_nxt = f->snd_una + len;
+    f->last_send_ns = now;
+    a->seq = f->snd_una;
+    a->ack = f->rcv_nxt;
+    a->flags = TCPF_ACK | TCPF_PSH;
+    a->len = len;
+    return TXA_RTX_TO;
+}
+
+// TF_ESTABLISHED, avail bytes ready at snd_nxt (a go-back-N resend when
+// rexmit): send the segment the window allows; otherwise count a window stall
+// and, with nothing outstanding, probe the peer window every RTO. TXA_NONE when
+// nothing goes out.
+static __always_inline int TCP_DECIDE_FN(_send_in_window)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st,
+                                                          __u64 now, struct tcp_tx_action *a, __u64 rto, __u32 mss, __u32 in_flight,
+                                                          __u32 outstanding, __u64 avail, __u8 rexmit)
+{
+    int kind = TXA_NONE;
+    __u32 wnd = cfg->window_segs * mss;
+    if (wnd > f->snd_wnd)
+        wnd = f->snd_wnd;
+    __u32 len = mss;
+    if ((__u64)len > avail)
+        len = (__u32)avail;
+    // A peer window smaller than one segment (a slow receiver): with
+    // nothing in flight, send what fits instead of waiting for a
+    // window that may never reach a full segment. Only then, so a
+    // partly filled window does not turn into small segments.
+    if (in_flight == 0 && wnd > 0 && len > wnd)
+        len = wnd;
+    if (in_flight + len <= wnd) {
+        // PSH on the last segment and whenever the next one would not
+        // fit the window: a responder that acks every N segments
+        // (--tcp-ack-every) then acks at least once per window.
+        __u8 push = ((__u64)len >= avail) || (in_flight + len + mss > wnd);
+        a->seq = f->snd_nxt;
+        a->ack = f->rcv_nxt;
+        a->flags = TCPF_ACK | (push ? TCPF_PSH : 0);
+        a->len = len;
+        f->snd_nxt += len;
+        if (seq_after(f->snd_nxt, f->snd_max))
+            f->snd_max = f->snd_nxt;
+        f->last_send_ns = now;
+        kind = rexmit ? TXA_RTX_GBN : TXA_DATA;
+#if TCP_DECIDE_XCHG
+        // First byte of a request: RX clears the timer when the response is in.
+        if (tcp_flow_exchange(1, f, cfg->until_fin) && !rexmit && !f->round_start_ns &&
+            (f->bytes_acked + in_flight) % f->bytes_target == 0)
+            f->round_start_ns = now;
+#endif
+    } else {
+        st->window_stalls++;
+        // Window closed with nothing in flight: no ACK will come by
+        // itself, and a lost window update would stall the flow
+        // forever. Persist: every RTO send a pure ACK with an old seq,
+        // which the peer must answer with its current window
+        // (RFC 9293 3.8.6.1). Never gives up, like a persist timer.
+        if (outstanding == 0 && now - f->last_send_ns > rto) {
+            a->seq = f->snd_una - 1;
+            a->ack = f->rcv_nxt;
+            a->flags = TCPF_ACK;
+            a->len = 0;
+            f->last_send_ns = now;
+            kind = TXA_WND_PROBE;
+        }
+    }
+    return kind;
+}
+
+#if TCP_DECIDE_XCHG
+// TF_ESTABLISHED, an exchange flow with nothing outstanding that waits for a
+// response or the peer FIN: a RST once the response timeout passes, TXA_NONE
+// before.
+static __always_inline int TCP_DECIDE_FN(_await_response)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st,
+                                                          __u64 now, struct tcp_tx_action *a)
+{
+    int kind = TXA_NONE;
+    // Waiting for a response (or the peer FIN): no RTO or persist
+    // timer runs with nothing outstanding, so time the silence.
+    __u64 since = f->last_send_ns > f->last_rx_ns ? f->last_send_ns : f->last_rx_ns;
+    if (cfg->resp_timeout_ms && now > since && now - since > (__u64)cfg->resp_timeout_ms * 1000000) {
+        kind = tcp_tx_fail(f, st, a);
+        st->resp_timeouts++;
+    }
+    return kind;
+}
+#endif
+
+// TF_ESTABLISHED, no retransmission due: the next segment at snd_nxt, or, once
+// everything is sent and acked, the FIN (an exchange flow may wait for its
+// response instead). remaining is the payload not yet acked (from snd_una);
+// stop forbids new data.
+static __always_inline int TCP_DECIDE_FN(_next_segment)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st,
+                                                        __u64 now, struct tcp_tx_action *a, __u64 rto, __u32 mss, __u32 in_flight,
+                                                        __u32 outstanding, __u64 remaining, __u8 stop)
+{
+    int kind = TXA_NONE;
+#if TCP_DECIDE_XCHG
+    int xchg = tcp_flow_exchange(1, f, cfg->until_fin);
+#endif
+    // Next segment at snd_nxt: either the rest of a go-back-N region
+    // (allowed even while draining, otherwise the flow could never reach
+    // FIN) or new data.
+    __u64 avail = 0;
+    __u8 rexmit = 0;
+    if (seq_after(f->snd_max, f->snd_nxt)) {
+        avail = f->snd_max - f->snd_nxt;
+        rexmit = 1;
+    } else if (!stop && remaining > (__u64)in_flight) {
+        avail = remaining - in_flight;
+#if TCP_DECIDE_XCHG
+        // A segment never spans two requests: the payload pattern and the
+        // round timer restart at each request.
+        if (xchg && f->bytes_target) {
+            __u64 left = f->bytes_target - (f->bytes_acked + in_flight) % f->bytes_target;
+            if (avail > left)
+                avail = left;
+        }
+#endif
+    }
+    if (avail > 0) {
+        kind = TCP_DECIDE_FN(_send_in_window)(f, cfg, st, now, a, rto, mss, in_flight, outstanding, avail, rexmit);
+    } else if (outstanding == 0) {
+#if TCP_DECIDE_XCHG
+        if (xchg && !stop && (cfg->close_by_server || cfg->until_fin || !tcp_xchg_all_rounds(f)))
+            return TCP_DECIDE_FN(_await_response)(f, cfg, st, now, a);
+#endif
+        a->seq = f->snd_nxt;
+        a->ack = f->rcv_nxt;
+        a->flags = TCPF_FIN | TCPF_ACK;
+        a->len = 0;
+        f->snd_nxt += 1;
+        f->snd_max = f->snd_nxt;
+        f->state = TF_FIN_WAIT_1;
+        f->fin_retries = 0;
+        f->last_send_ns = now;
+        kind = TXA_FIN;
+    }
+    return kind;
+}
+
+// TF_ESTABLISHED: a retransmission when one is due, otherwise the next segment.
+static __always_inline int TCP_DECIDE_FN(_established)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st,
+                                                       __u64 now, struct tcp_tx_action *a, __u64 rto, __u8 drain)
+{
+    __u32 mss = f->mss ? f->mss : cfg->mss;
+    __u32 in_flight = f->snd_nxt - f->snd_una;
+    __u32 outstanding = f->snd_max - f->snd_una;
+    __u64 remaining = ~0ULL; // payload bytes not yet acked (from snd_una)
+    __u8 stop = drain;
+#if TCP_DECIDE_XCHG
+    int xchg = tcp_flow_exchange(1, f, cfg->until_fin);
+    if (xchg) {
+        // One request (Q = bytes_target, 0 = none) per received response.
+        __u64 target = f->bytes_target * tcp_xchg_rounds_allowed(f, cfg->until_fin);
+        remaining = target > f->bytes_acked ? target - f->bytes_acked : 0;
+        // The peer closed: no new request, only what is in flight.
+        if (f->peer_fin)
+            stop = 1;
+    } else // ... if (f->bytes_target): one statement either way
+#endif
+        if (f->bytes_target)
+        remaining = f->bytes_target > f->bytes_acked ? f->bytes_target - f->bytes_acked : 0;
+
+    if (outstanding && f->rtx_pending)
+        return TCP_DECIDE_FN(_fast_rtx)(f, now, a, mss < outstanding ? mss : outstanding);
+    __u8 shift = f->rtx_retries < 6 ? f->rtx_retries : 6;
+    if (outstanding && now - f->last_send_ns > (rto << shift))
+        return TCP_DECIDE_FN(_rto)(f, cfg, st, now, a, mss < outstanding ? mss : outstanding);
+    return TCP_DECIDE_FN(_next_segment)(f, cfg, st, now, a, rto, mss, in_flight, outstanding, remaining, stop);
+}
+
+// TF_FIN_WAIT_1: resend the FIN when it is due, or a RST once the FIN retries
+// run out. TXA_NONE while it waits.
+static __always_inline int TCP_DECIDE_FN(_fin_wait_1)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st,
+                                                      __u64 now, struct tcp_tx_action *a, __u64 rto)
+{
+    int kind = TXA_NONE;
+    if (now - f->last_send_ns > (rto << f->fin_retries)) {
+        if (f->fin_retries >= cfg->max_fin_retries) {
+            kind = tcp_tx_fail(f, st, a);
+        } else {
+            f->fin_retries++;
+            f->last_send_ns = now;
+            a->seq = f->snd_max - 1;
+            a->ack = f->rcv_nxt;
+            a->flags = TCPF_FIN | TCPF_ACK;
+            a->len = 0;
+            kind = TXA_FIN;
+        }
+    }
+    return kind;
+}
+
+// TF_FIN_WAIT_2: a pure ACK probe when it is due, or a RST once the FIN retries
+// run out. TXA_NONE while it waits.
+static __always_inline int TCP_DECIDE_FN(_fin_wait_2)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st,
+                                                      __u64 now, struct tcp_tx_action *a, __u64 rto)
+{
+    int kind = TXA_NONE;
+    // Our FIN is acked, the peer's FIN has not arrived. A reactive peer
+    // (--tcp-server) whose FIN+ACK was lost resends it when it sees an
+    // ACK that does not cover its FIN, so probe with pure ACKs.
+#if TCP_DECIDE_XCHG
+    // A response still arriving after our FIN (drain) restarts the probe
+    // timer. last_rx_ns comes from the RX CPU's clock: never go backwards.
+    if (tcp_flow_exchange(1, f, cfg->until_fin) && f->last_rx_ns > f->last_send_ns &&
+        (now < f->last_rx_ns || now - f->last_rx_ns <= (rto << f->fin_retries)))
+        return kind;
+#endif
+    if (now - f->last_send_ns > (rto << f->fin_retries)) {
+        if (f->fin_retries >= cfg->max_fin_retries) {
+            kind = tcp_tx_fail(f, st, a);
+            st->fin_wait2_timeouts++;
+        } else {
+            f->fin_retries++;
+            f->last_send_ns = now;
+            a->seq = f->snd_max;
+            a->ack = f->rcv_nxt;
+            a->flags = TCPF_ACK;
+            a->len = 0;
+            kind = TXA_ACK;
+        }
+    }
+    return kind;
+}
+
+// The fields of the frame that follow from the decided action: the IP ID, the
+// payload stream offset and the TCP timestamps. state is the flow state read
+// when the lock was taken.
+static __always_inline void TCP_DECIDE_FN(_frame_fields)(struct tcp_flow *f, const struct tcp_cfg *cfg, __u64 now,
+                                                         struct tcp_tx_action *a, struct tcp_tx_extra *extra, const int mixed_mode,
+                                                         const int timestamps, __u8 state, int kind)
+{
+    if (kind != TXA_NONE && kind != TXA_CLOSED)
+        a->ip_id = f->ip_id++;
+    if (mixed_mode && mixed_has_payload && a->len)
+        extra->stream_offset = f->bytes_acked + (__u32)(a->seq - f->snd_una);
+#if TCP_DECIDE_XCHG
+    // Every request starts at the beginning of the pattern.
+    if (mixed_mode && mixed_has_payload && a->len && tcp_flow_exchange(1, f, cfg->until_fin) && f->bytes_target)
+        extra->stream_offset %= f->bytes_target;
+#endif
+    if (mixed_mode && mixed_has_timestamps && timestamps) {
+        __u32 clock = now / 1000000;
+        if ((state != TF_CLOSED || (cfg->slot_count && f->connection_id >= cfg->flow_count)) && (__s32)(clock - f->ts_clock) < 0)
+            clock = f->ts_clock;
+        f->ts_clock = clock;
+        extra->timestamps = (a->flags & TCPF_SYN) || f->ts_enabled;
+        extra->tsval = clock;
+        extra->tsecr = (a->flags & TCPF_ACK) ? f->ts_recent : 0;
+    }
+}
+
 // Returns the action kind; fills *a. No helper calls inside the lock region.
 static __always_inline int TCP_DECIDE_NAME(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st, __u64 now,
                                            struct tcp_tx_action *a, struct tcp_tx_extra *extra, const int mixed_mode,
@@ -37,24 +398,8 @@ static __always_inline int TCP_DECIDE_NAME(struct tcp_flow *f, const struct tcp_
             f->state = TF_SKIPPED;
             st->skipped++;
             kind = TXA_CLOSED;
-        } else if ((!cfg->start_ns || now >= cfg->start_ns) && (!cfg->end_ns || now < cfg->end_ns) &&
-                   (!cfg->target_cps || allow_start)) {
-            f->state = TF_SYN_SENT;
-#if TCP_DECIDE_XCHG
-            // A reused slot (connections mode) starts its rounds again.
-            f->rx_bytes = f->last_rx_ns = f->round_start_ns = 0;
-            f->rtt_sum_ns = f->rtt_max_ns = f->rtt_samples = 0;
-            f->rounds_done = 0;
-#endif
-            opened = __sync_fetch_and_add(&load->in_use, 1) + 1;
-            f->snd_una = f->iss;
-            f->snd_nxt = f->iss + 1;
-            f->snd_max = f->iss + 1;
-            f->last_send_ns = now;
-            a->seq = f->iss;
-            a->ack = 0;
-            a->flags = TCPF_SYN;
-            a->len = 0;
+        } else if (TCP_DECIDE_FN(_may_connect)(cfg, now, allow_start)) {
+            opened = TCP_DECIDE_FN(_connect)(f, now, a, load);
             kind = TXA_SYN;
         }
         goto out;
@@ -67,256 +412,22 @@ static __always_inline int TCP_DECIDE_NAME(struct tcp_flow *f, const struct tcp_
 
     switch (state) {
     case TF_SYN_SENT:
-        if (f->syn_rst & 1) {
-            // TCP RX just reset a stale peer connection on this port:
-            // retry once right away, then fall back to the normal backoff
-            // (so a peer that keeps answering with challenge ACKs cannot make
-            // us loop without consuming retries).
-            f->syn_rst = 2;
-            f->last_send_ns = now;
-            a->seq = f->iss;
-            a->ack = 0;
-            a->flags = TCPF_SYN;
-            a->len = 0;
-            kind = TXA_SYN;
-        } else if (now - f->last_send_ns > (rto << f->syn_retries)) {
-            if (f->syn_retries >= cfg->max_syn_retries) {
-                f->state = TF_FAILED;
-                st->failed++;
-                kind = TXA_CLOSED;
-            } else {
-                f->syn_retries++;
-                f->last_send_ns = now;
-                a->seq = f->iss;
-                a->ack = 0;
-                a->flags = TCPF_SYN;
-                a->len = 0;
-                kind = TXA_SYN;
-            }
-        }
+        kind = TCP_DECIDE_FN(_syn_sent)(f, cfg, st, now, a, rto);
         break;
-
-    case TF_ESTABLISHED: {
-        __u32 mss = f->mss ? f->mss : cfg->mss;
-        __u32 in_flight = f->snd_nxt - f->snd_una;
-        __u32 outstanding = f->snd_max - f->snd_una;
-        __u64 remaining = ~0ULL; // payload bytes not yet acked (from snd_una)
-#if TCP_DECIDE_XCHG
-        int xchg = tcp_flow_exchange(1, f, cfg->until_fin);
-        __u8 stop = drain;
-        if (xchg) {
-            // One request (Q = bytes_target, 0 = none) per received response.
-            __u64 target = f->bytes_target * tcp_xchg_rounds_allowed(f, cfg->until_fin);
-            remaining = target > f->bytes_acked ? target - f->bytes_acked : 0;
-            // The peer closed: no new request, only what is in flight.
-            if (f->peer_fin)
-                stop = 1;
-        } else // ... if (f->bytes_target): one statement either way
-#endif
-            if (f->bytes_target)
-            remaining = f->bytes_target > f->bytes_acked ? f->bytes_target - f->bytes_acked : 0;
-
-        if (outstanding && f->rtx_pending) {
-            // fast retransmit: resend the oldest unacked segment only and
-            // keep snd_nxt (the later in-flight segments are probably fine)
-            __u32 len = mss < outstanding ? mss : outstanding;
-            kind = TXA_RTX_DUPACK;
-            f->rtx_pending = 0;
-            f->dup_acks = 0;
-            f->last_send_ns = now;
-            a->seq = f->snd_una;
-            a->ack = f->rcv_nxt;
-            a->flags = TCPF_ACK | TCPF_PSH;
-            a->len = len;
-            break;
-        }
-        __u8 shift = f->rtx_retries < 6 ? f->rtx_retries : 6;
-        if (outstanding && now - f->last_send_ns > (rto << shift)) {
-            if (f->rtx_retries >= cfg->max_data_retries) {
-                kind = tcp_tx_fail(f, st, a);
-                st->rtx_giveups++;
-                break;
-            }
-            // RTO: go-back-N from snd_una (snd_max is kept, so ACKs for data
-            // the peer had buffered are still accepted), exponential backoff
-            __u32 len = mss < outstanding ? mss : outstanding;
-            kind = TXA_RTX_TO;
-            f->rtx_retries++;
-            f->rtx_pending = 0;
-            f->dup_acks = 0;
-            f->snd_nxt = f->snd_una + len;
-            f->last_send_ns = now;
-            a->seq = f->snd_una;
-            a->ack = f->rcv_nxt;
-            a->flags = TCPF_ACK | TCPF_PSH;
-            a->len = len;
-            break;
-        }
-
-        // Next segment at snd_nxt: either the rest of a go-back-N region
-        // (allowed even while draining, otherwise the flow could never reach
-        // FIN) or new data.
-        __u64 avail = 0;
-        __u8 rexmit = 0;
-        if (seq_after(f->snd_max, f->snd_nxt)) {
-            avail = f->snd_max - f->snd_nxt;
-            rexmit = 1;
-#if TCP_DECIDE_XCHG
-        } else if (!stop && remaining > (__u64)in_flight) {
-            avail = remaining - in_flight;
-            // A segment never spans two requests: the payload pattern and the
-            // round timer restart at each request.
-            if (xchg && f->bytes_target) {
-                __u64 left = f->bytes_target - (f->bytes_acked + in_flight) % f->bytes_target;
-                if (avail > left)
-                    avail = left;
-            }
-        }
-#else
-        } else if (!drain && remaining > (__u64)in_flight) {
-            avail = remaining - in_flight;
-        }
-#endif
-        if (avail > 0) {
-            __u32 wnd = cfg->window_segs * mss;
-            if (wnd > f->snd_wnd)
-                wnd = f->snd_wnd;
-            __u32 len = mss;
-            if ((__u64)len > avail)
-                len = (__u32)avail;
-            // A peer window smaller than one segment (a slow receiver): with
-            // nothing in flight, send what fits instead of waiting for a
-            // window that may never reach a full segment. Only then, so a
-            // partly filled window does not turn into small segments.
-            if (in_flight == 0 && wnd > 0 && len > wnd)
-                len = wnd;
-            if (in_flight + len <= wnd) {
-                // PSH on the last segment and whenever the next one would not
-                // fit the window: a responder that acks every N segments
-                // (--tcp-ack-every) then acks at least once per window.
-                __u8 push = ((__u64)len >= avail) || (in_flight + len + mss > wnd);
-                a->seq = f->snd_nxt;
-                a->ack = f->rcv_nxt;
-                a->flags = TCPF_ACK | (push ? TCPF_PSH : 0);
-                a->len = len;
-                f->snd_nxt += len;
-                if (seq_after(f->snd_nxt, f->snd_max))
-                    f->snd_max = f->snd_nxt;
-                f->last_send_ns = now;
-                kind = rexmit ? TXA_RTX_GBN : TXA_DATA;
-#if TCP_DECIDE_XCHG
-                // First byte of a request: RX clears the timer when the response is in.
-                if (xchg && !rexmit && !f->round_start_ns && (f->bytes_acked + in_flight) % f->bytes_target == 0)
-                    f->round_start_ns = now;
-#endif
-            } else {
-                st->window_stalls++;
-                // Window closed with nothing in flight: no ACK will come by
-                // itself, and a lost window update would stall the flow
-                // forever. Persist: every RTO send a pure ACK with an old seq,
-                // which the peer must answer with its current window
-                // (RFC 9293 3.8.6.1). Never gives up, like a persist timer.
-                if (outstanding == 0 && now - f->last_send_ns > rto) {
-                    a->seq = f->snd_una - 1;
-                    a->ack = f->rcv_nxt;
-                    a->flags = TCPF_ACK;
-                    a->len = 0;
-                    f->last_send_ns = now;
-                    kind = TXA_WND_PROBE;
-                }
-            }
-        } else if (outstanding == 0) {
-#if TCP_DECIDE_XCHG
-            if (xchg && !stop && (cfg->close_by_server || cfg->until_fin || !tcp_xchg_all_rounds(f))) {
-                // Waiting for a response (or the peer FIN): no RTO or persist
-                // timer runs with nothing outstanding, so time the silence.
-                __u64 since = f->last_send_ns > f->last_rx_ns ? f->last_send_ns : f->last_rx_ns;
-                if (cfg->resp_timeout_ms && now > since && now - since > (__u64)cfg->resp_timeout_ms * 1000000) {
-                    kind = tcp_tx_fail(f, st, a);
-                    st->resp_timeouts++;
-                }
-                break;
-            }
-#endif
-            a->seq = f->snd_nxt;
-            a->ack = f->rcv_nxt;
-            a->flags = TCPF_FIN | TCPF_ACK;
-            a->len = 0;
-            f->snd_nxt += 1;
-            f->snd_max = f->snd_nxt;
-            f->state = TF_FIN_WAIT_1;
-            f->fin_retries = 0;
-            f->last_send_ns = now;
-            kind = TXA_FIN;
-        }
+    case TF_ESTABLISHED:
+        kind = TCP_DECIDE_FN(_established)(f, cfg, st, now, a, rto, drain);
         break;
-    }
-
     case TF_FIN_WAIT_1:
-        if (now - f->last_send_ns > (rto << f->fin_retries)) {
-            if (f->fin_retries >= cfg->max_fin_retries) {
-                kind = tcp_tx_fail(f, st, a);
-            } else {
-                f->fin_retries++;
-                f->last_send_ns = now;
-                a->seq = f->snd_max - 1;
-                a->ack = f->rcv_nxt;
-                a->flags = TCPF_FIN | TCPF_ACK;
-                a->len = 0;
-                kind = TXA_FIN;
-            }
-        }
+        kind = TCP_DECIDE_FN(_fin_wait_1)(f, cfg, st, now, a, rto);
         break;
-
     case TF_FIN_WAIT_2:
-        // Our FIN is acked, the peer's FIN has not arrived. A reactive peer
-        // (--tcp-server) whose FIN+ACK was lost resends it when it sees an
-        // ACK that does not cover its FIN, so probe with pure ACKs.
-#if TCP_DECIDE_XCHG
-        // A response still arriving after our FIN (drain) restarts the probe
-        // timer. last_rx_ns comes from the RX CPU's clock: never go backwards.
-        if (tcp_flow_exchange(1, f, cfg->until_fin) && f->last_rx_ns > f->last_send_ns &&
-            (now < f->last_rx_ns || now - f->last_rx_ns <= (rto << f->fin_retries)))
-            break;
-#endif
-        if (now - f->last_send_ns > (rto << f->fin_retries)) {
-            if (f->fin_retries >= cfg->max_fin_retries) {
-                kind = tcp_tx_fail(f, st, a);
-                st->fin_wait2_timeouts++;
-            } else {
-                f->fin_retries++;
-                f->last_send_ns = now;
-                a->seq = f->snd_max;
-                a->ack = f->rcv_nxt;
-                a->flags = TCPF_ACK;
-                a->len = 0;
-                kind = TXA_ACK;
-            }
-        }
+        kind = TCP_DECIDE_FN(_fin_wait_2)(f, cfg, st, now, a, rto);
         break;
-
     default:
         break;
     }
 out:
-    if (kind != TXA_NONE && kind != TXA_CLOSED)
-        a->ip_id = f->ip_id++;
-    if (mixed_mode && mixed_has_payload && a->len)
-        extra->stream_offset = f->bytes_acked + (__u32)(a->seq - f->snd_una);
-#if TCP_DECIDE_XCHG
-    // Every request starts at the beginning of the pattern.
-    if (mixed_mode && mixed_has_payload && a->len && tcp_flow_exchange(1, f, cfg->until_fin) && f->bytes_target)
-        extra->stream_offset %= f->bytes_target;
-#endif
-    if (mixed_mode && mixed_has_timestamps && timestamps) {
-        __u32 clock = now / 1000000;
-        if ((state != TF_CLOSED || (cfg->slot_count && f->connection_id >= cfg->flow_count)) && (__s32)(clock - f->ts_clock) < 0)
-            clock = f->ts_clock;
-        f->ts_clock = clock;
-        extra->timestamps = (a->flags & TCPF_SYN) || f->ts_enabled;
-        extra->tsval = clock;
-        extra->tsecr = (a->flags & TCPF_ACK) ? f->ts_recent : 0;
-    }
+    TCP_DECIDE_FN(_frame_fields)(f, cfg, now, a, extra, mixed_mode, timestamps, state, kind);
     if (!mixed_flow_closed(state) && mixed_flow_closed(f->state)) {
         f->closed_ns = now;
         if (state != TF_CLOSED && load && load->in_use)
@@ -331,3 +442,7 @@ out:
     a->kind = kind;
     return kind;
 }
+
+#undef TCP_DECIDE_FN
+#undef TCP_DECIDE_CAT
+#undef TCP_DECIDE_CAT2
