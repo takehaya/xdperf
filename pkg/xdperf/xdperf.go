@@ -248,6 +248,10 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	if cfg.TCPServer {
 		tcpSrvFlows = uint32(cfg.TCPMaxConns)
 	}
+	tcpFlowRB := uint32(65536)
+	if cfg.Sender && cfg.TCPFlowReport != "" {
+		tcpFlowRB = 16 * 1024 * 1024
+	}
 	tcpFlows, tcpSlots, tcpSrcIPs, tcpRxIPs := calculateTCPMapSizes(cfg, resp)
 	obj, bpfSpec, err := coreelf.ReadBaseCollectionWithSizes(consts, map[string]uint32{
 		"diff_map":         diffMapSize,
@@ -256,6 +260,7 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 		"tcp_slot_map":     tcpSlots,
 		"tcp_src_ip_map":   tcpSrcIPs,
 		"tcp_rx_ip_map":    tcpRxIPs,
+		"tcp_flow_rb":      tcpFlowRB,
 	}, cfg.DebugMode > 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load eBPF objects: %w", err)

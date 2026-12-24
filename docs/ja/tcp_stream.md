@@ -259,13 +259,13 @@ FAILED も隔離し、DONE への有効な再送 FIN には ACK を返して隔�
 `started` は初回 SYN の構築に成功した接続数で、再送を含む `syn_sent` とは別の値です。
 周期表示の CPS は、開始・確立・正常完了の各カウンタ差分を実測経過秒で割ります。
 最終ログの `started_cps`、`established_cps`、`done_cps` は負荷投入期間だけの値で、`load_seconds` と `drain_linger_seconds` を分けて表示します。
-`--tcp-flow-report` は開始済み接続ごとに1行を出力し、`flow` は `src_port - port_base` です (単一バリアント時は接続番号 j と一致します)。
+`--tcp-flow-report` は開始済み接続ごとに 1 行を出力します。ポート再利用を伴う設定 (`connections: 0` または総試行数が展開済みポート空間を超える場合) では、隔離後に再利用されるエントリを BPF ringbuf (`tcp_flow_rb`、16 MiB) 経由で実行中に CSV へ逐次書き出し、終了時に残存エントリを回収します。1D 非再利用時の `flow` 列は `src_port - port_base`、ポート再利用または 2D 展開時は単一 TCP グループで接続番号 `j`、複数グループで `<group>:<j>` です。ringbuf が溢れてレコードを落とした場合は `ringbuf_drops` に記録し、CSV と summary JSON を出力した後に非 0 で終了します。
 
 `cps` に目標接続開始数/秒を指定できます。
 省略または0は従来の閉ループで、完了を待って接続を補充します。
 正数は `connections` が必須で、`--pps` と併用できません。
 送信元 IP の `variable_params` (`tcpflow.go` では `src_ip` / `src_ip_count` / `dst_mac`) は `cps` やポート再利用と併用できます。`connections: 0` またはグループの割当ポート数を超える `connections` のときに、最大 256 個/グループの送信元 IP (K 個) と割当ポート P の 2 次元空間 (`K×P`、全グループ合計で最大 2,097,152 フロー) へ展開し、60 秒隔離のまま 1 IP のポート上限を超える高 CPS を持続できます (割当ポート数以下の有限 `connections` は 1D のままで各枠の送信元 IP を使います)。2D 展開時にグループあたりの連番 IP 数が 256 を超える場合は設定エラーになります。
-`connections: 0`、または `connections` がグループの割当ポート数を超える場合 (ポート再利用や 2 次元展開を含む) では、`--tcp-flow-report` を設定エラーで拒否します。
+`--tcp-flow-report` はポート再利用や 2 次元展開と併用できます (再利用時は BPF ringbuf 経由で逐次書き出します)。
 
 ```bash
 sudo out/bin/xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin \

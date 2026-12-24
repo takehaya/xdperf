@@ -236,6 +236,27 @@ const volatile __u32 mixed_has_payload SEC(".rodata.mixed") = 0;
 const volatile __u32 mixed_has_exchange SEC(".rodata.mixed") = 0;
 // 2D (src_ip, src_port) RX lookup when any repeating group expands across multiple source IPs.
 const volatile __u32 mixed_has_2d_rx SEC(".rodata.mixed") = 0;
+// Stream evicted flow ledgers to userspace via tcp_flow_rb when --tcp-flow-report is used with port reuse.
+const volatile __u32 mixed_has_flow_report SEC(".rodata.mixed") = 0;
+
+// 64-byte record emitted to tcp_flow_rb before recycling a started flow entry.
+struct tcp_flow_record {
+    __u64 connection_id;
+    __u64 tx_pkts;
+    __u64 tx_data;
+    __u64 tx_rtx;
+    __u64 rx_pkts;
+    __u64 rx_replies;
+    __u64 bytes_acked;
+    __u32 flow_idx;
+    __u16 src_port;
+    __u8 state;
+    __u8 template_id;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 65536); // >= 64 KiB for ARM64 64K-page kernels; resized to 16 MiB when active
+} tcp_flow_rb SEC(".maps");
 
 // Port -> (group + 1) table for 2D RX dispatch (0 = port outside all TCP groups).
 struct tcp_port_groups {
@@ -379,6 +400,7 @@ struct tcp_stats {
     __u64 resp_timeouts;     // flows reset while waiting for a response
     __u64 short_responses;   // peer FIN in the middle of a response
     __u64 peer_closed_early; // peer FIN at a round boundary before the last round
+    __u64 ringbuf_drops;     // --tcp-flow-report records dropped when tcp_flow_rb was full
 };
 
 struct {
@@ -599,12 +621,28 @@ __noinline int tcp_slot_resolve(__u32 slot, __u64 now)
             struct tcp_flow *n = bpf_map_lookup_elem(&tcp_flow_map, &next);
             if (!n)
                 return -1;
+            struct tcp_flow_record rec = {0};
+            int emit = 0;
             __u32 iss = bpf_get_prandom_u32();
             bpf_spin_lock(&n->lock);
             if (mixed_flow_closed(n->state)) {
                 if (now < n->closed_ns || now - n->closed_ns < cfg->reuse_delay_ns) {
                     bpf_spin_unlock(&n->lock);
                     return -2;
+                }
+                if (mixed_has_flow_report && n->started) {
+                    rec.connection_id = n->connection_id;
+                    rec.tx_pkts = n->tx_pkts;
+                    rec.tx_data = n->tx_data;
+                    rec.tx_rtx = n->tx_rtx;
+                    rec.rx_pkts = n->rx_pkts;
+                    rec.rx_replies = n->rx_replies;
+                    rec.bytes_acked = n->bytes_acked;
+                    rec.flow_idx = next;
+                    rec.src_port = n->src_port;
+                    rec.state = n->state;
+                    rec.template_id = (__u8)n->template_id;
+                    emit = 1;
                 }
                 // shortcut: quarantine >= 1s outlasts microsecond frame construction outside
                 // the lock; revisit with reference protection if sub-second reuse is added.
@@ -624,6 +662,11 @@ __noinline int tcp_slot_resolve(__u32 slot, __u64 now)
             }
             n->connection_id = id;
             bpf_spin_unlock(&n->lock);
+            if (emit && bpf_ringbuf_output(&tcp_flow_rb, &rec, sizeof(rec), 0) < 0) {
+                struct tcp_stats *st = bpf_map_lookup_elem(&tcp_stats_map, &zero);
+                if (st)
+                    st->ringbuf_drops++;
+            }
             *current = next;
             return next;
         }

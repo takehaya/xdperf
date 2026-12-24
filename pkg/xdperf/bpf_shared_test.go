@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/ringbuf"
 	"github.com/takehaya/xdperf/pkg/coreelf"
 )
 
@@ -93,6 +94,27 @@ func resetMixedTestMaps(t *testing.T, objs *coreelf.BpfObjects) {
 				if err := m.Delete(next); err != nil {
 					t.Fatalf("clear %s: %v", m, err)
 				}
+			}
+		case ebpf.RingBuf:
+			rd, err := ringbuf.NewReader(m)
+			if err != nil {
+				t.Fatalf("open ringbuf %s: %v", m, err)
+			}
+			if err := rd.Flush(); err != nil {
+				_ = rd.Close()
+				t.Fatalf("flush ringbuf %s: %v", m, err)
+			}
+			for {
+				if _, err := rd.Read(); err != nil {
+					if errors.Is(err, ringbuf.ErrFlushed) {
+						break
+					}
+					_ = rd.Close()
+					t.Fatalf("drain ringbuf %s: %v", m, err)
+				}
+			}
+			if err := rd.Close(); err != nil {
+				t.Fatalf("close ringbuf %s: %v", m, err)
 			}
 		default:
 			t.Fatalf("unhandled shared map type: %s", m)
