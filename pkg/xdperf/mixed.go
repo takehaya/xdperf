@@ -85,50 +85,58 @@ func parseTCPExchange(f *guest.TCPFlowVariant, timed bool) ([]tcpExchangeFlow, b
 	out := make([]tcpExchangeFlow, len(f.Flows))
 	hasRounds := f.ResponseUntilFin
 	for i, flow := range f.Flows {
-		if f.ResponseUntilFin {
-			// One request; the peer's FIN ends the response.
-			if flow.ResponseBytes != "" || flow.Rounds != nil {
-				return nil, false, fmt.Errorf("flow %d: response_until_fin sends one request and ends the response at the peer FIN; leave response_bytes and rounds unset", i)
-			}
-			out[i] = tcpExchangeFlow{on: true, rounds: 1}
-			continue
-		}
-		if flow.ResponseBytes == "" {
-			if flow.Rounds != nil {
-				return nil, false, fmt.Errorf("flow %d: rounds requires response_bytes", i)
-			}
-			continue
-		}
-		r, err := decimalUint64(flow.ResponseBytes)
+		xchg, err := parseTCPExchangeFlow(f, i, flow, timed)
 		if err != nil {
-			return nil, false, fmt.Errorf("flow %d response_bytes: %w", i, err)
+			return nil, false, err
 		}
-		if r == 0 {
-			return nil, false, fmt.Errorf("flow %d: response_bytes must be above 0", i)
-		}
-		out[i] = tcpExchangeFlow{on: true, resp: r, rounds: 1}
-		if flow.Rounds != nil {
-			out[i].rounds = *flow.Rounds
-		}
-		// Without a request nothing marks where the next response starts.
-		if q, err := decimalUint64(flow.Bytes); err == nil && q == 0 && out[i].rounds != 1 {
-			return nil, false, fmt.Errorf("flow %d: a download (bytes 0) has one response; rounds must be 1", i)
-		}
-		if out[i].rounds == 0 && !timed {
-			return nil, false, fmt.Errorf("flow %d: rounds 0 runs until --duration, --count, or --infinite", i)
-		}
-		if out[i].rounds == 0 && f.Close == "server" {
-			return nil, false, fmt.Errorf("flow %d: rounds 0 has no last round, so close server would always count the peer FIN as early", i)
-		}
-		if out[i].rounds == 0 && f.Connections != nil {
-			return nil, false, fmt.Errorf("flow %d: rounds 0 never closes, so it cannot be used with connections", i)
-		}
-		hasRounds = true
+		out[i] = xchg
+		hasRounds = hasRounds || xchg.on
 	}
 	if !hasRounds && (f.Close != "" || f.ResponseTimeoutMillis != 0) {
 		return nil, false, fmt.Errorf("close and response_timeout_ms require response_bytes or response_until_fin")
 	}
 	return out, hasRounds, nil
+}
+
+func parseTCPExchangeFlow(f *guest.TCPFlowVariant, i int, flow guest.TCPFlow, timed bool) (tcpExchangeFlow, error) {
+	if f.ResponseUntilFin {
+		// One request; the peer's FIN ends the response.
+		if flow.ResponseBytes != "" || flow.Rounds != nil {
+			return tcpExchangeFlow{}, fmt.Errorf("flow %d: response_until_fin sends one request and ends the response at the peer FIN; leave response_bytes and rounds unset", i)
+		}
+		return tcpExchangeFlow{on: true, rounds: 1}, nil
+	}
+	if flow.ResponseBytes == "" {
+		if flow.Rounds != nil {
+			return tcpExchangeFlow{}, fmt.Errorf("flow %d: rounds requires response_bytes", i)
+		}
+		return tcpExchangeFlow{}, nil
+	}
+	r, err := decimalUint64(flow.ResponseBytes)
+	if err != nil {
+		return tcpExchangeFlow{}, fmt.Errorf("flow %d response_bytes: %w", i, err)
+	}
+	if r == 0 {
+		return tcpExchangeFlow{}, fmt.Errorf("flow %d: response_bytes must be above 0", i)
+	}
+	out := tcpExchangeFlow{on: true, resp: r, rounds: 1}
+	if flow.Rounds != nil {
+		out.rounds = *flow.Rounds
+	}
+	// Without a request nothing marks where the next response starts.
+	if q, err := decimalUint64(flow.Bytes); err == nil && q == 0 && out.rounds != 1 {
+		return tcpExchangeFlow{}, fmt.Errorf("flow %d: a download (bytes 0) has one response; rounds must be 1", i)
+	}
+	if out.rounds == 0 && !timed {
+		return tcpExchangeFlow{}, fmt.Errorf("flow %d: rounds 0 runs until --duration, --count, or --infinite", i)
+	}
+	if out.rounds == 0 && f.Close == "server" {
+		return tcpExchangeFlow{}, fmt.Errorf("flow %d: rounds 0 has no last round, so close server would always count the peer FIN as early", i)
+	}
+	if out.rounds == 0 && f.Connections != nil {
+		return tcpExchangeFlow{}, fmt.Errorf("flow %d: rounds 0 never closes, so it cannot be used with connections", i)
+	}
+	return out, nil
 }
 
 type mixedPlan struct {
