@@ -137,6 +137,9 @@ static __noinline int tcp_decap_gtpu(struct xdp_md *ctx, struct tcp_decap_cursor
     return c->proto != 0;
 }
 
+// The layer helpers advance c, the caller's copy of the cursor, and may leave
+// it half advanced when they return 0; the caller then drops it. h is the
+// caller's 40-byte buffer.
 static __always_inline int tcp_parse_link(struct xdp_md *ctx, struct tcp_inner_packet *out, __u8 *h, struct tcp_decap_cursor *c,
                                           __u8 outer)
 {
@@ -247,6 +250,8 @@ static __always_inline int tcp_parse_udp_tunnel(struct xdp_md *ctx, __u8 *h, str
 // across nested, variable-size envelopes on older verifiers.
 // Global subprograms are verified once, independently of their callers. Keep
 // a single layer here instead of multiplying tunnel branches across five copies.
+// Returns 1 when out holds the inner TCP segment, 2 after one tunnel layer, and
+// 0 otherwise. *cursor is written only when it returns 2.
 __noinline int tcp_parse_layer(struct xdp_md *ctx, struct tcp_inner_packet *out, struct tcp_decap_cursor *cursor)
 {
     if (!out || !cursor)
@@ -263,6 +268,8 @@ __noinline int tcp_parse_layer(struct xdp_md *ctx, struct tcp_inner_packet *out,
         c.off = mpls_end;
         c.proto = tcp_raw_ip_proto(ctx, c.off, c.limit);
     }
+    // The IP depth limit applies after MPLS too, so it stays here and not in
+    // tcp_parse_ip.
     if (c.off > 216)
         return 0;
     __u32 ip_end;

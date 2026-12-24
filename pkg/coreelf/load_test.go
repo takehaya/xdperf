@@ -255,7 +255,7 @@ const txTCPVerifierBudget = 80_000
 // TCP RX verifies the GENEVE option walk (tcp_geneve_options in
 // src/xdp_tcp_decap.h) and the outer header fixups (tcp_encap_patch in
 // src/xdp_tcp_encap.h) once, as global functions: 73k-108k on 6.1 and under
-// 90k on 7.0. As static functions they are verified once per decap layer or
+// 95k on 7.0. As static functions they are verified once per decap layer or
 // caller state: the GENEVE walk alone took RX to 206k-241k on 6.1, and the
 // fixups alone to 146k with nested outer headers. 125k catches both on 6.1.
 const rxTCPVerifierBudget = 125_000
