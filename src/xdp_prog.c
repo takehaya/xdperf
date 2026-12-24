@@ -329,6 +329,190 @@ static __noinline bool recalc_checksum(struct xdp_md *ctx, struct checksum_meta 
     return true;
 }
 
+// Handle VLAN (single or double).
+// Note: Triple-tagged packets are not supported.
+static __always_inline bool skip_vlan_tags(struct xdp_md *ctx, __u16 *eth_proto, __u16 *l3_offset)
+{
+    if (*eth_proto == bpf_htons(ETH_P_8021Q) || *eth_proto == bpf_htons(ETH_P_8021AD)) {
+        __be16 vlan_proto;
+        if (bpf_xdp_load_bytes(ctx, *l3_offset + 2, &vlan_proto, 2) < 0)
+            return false;
+        *eth_proto = vlan_proto;
+        *l3_offset += 4;
+
+        // Double VLAN (QinQ)
+        if (*eth_proto == bpf_htons(ETH_P_8021Q)) {
+            if (bpf_xdp_load_bytes(ctx, *l3_offset + 2, &vlan_proto, 2) < 0)
+                return false;
+            *eth_proto = vlan_proto;
+            *l3_offset += 4;
+        }
+    }
+    return true;
+}
+
+// Handle MPLS - skip labels until S=1 (bottom of stack)
+// MPLS header: Label(20) | Exp(3) | S(1) | TTL(8) = 4 bytes
+// S bit is at byte offset 2, bit 0 (0x01)
+static __always_inline bool skip_mpls_labels(struct xdp_md *ctx, __u16 *eth_proto, __u16 *l3_offset)
+{
+    if (*eth_proto == bpf_htons(ETH_P_MPLS_UC) || *eth_proto == bpf_htons(ETH_P_MPLS_MC)) {
+#pragma unroll
+        for (int i = 0; i < 8; i++) { // Max 8 MPLS labels
+            __u8 mpls_byte2;
+            if (bpf_xdp_load_bytes(ctx, *l3_offset + 2, &mpls_byte2, 1) < 0)
+                return false;
+            *l3_offset += 4;       // Skip this MPLS label
+            if (mpls_byte2 & 0x01) // S bit set = bottom of stack
+                break;
+        }
+        // After MPLS, detect inner protocol from first nibble (IPv4=4, IPv6=6)
+        __u8 version_byte;
+        if (bpf_xdp_load_bytes(ctx, *l3_offset, &version_byte, 1) < 0)
+            return false;
+        __u8 ip_version = (version_byte >> 4) & 0x0F;
+        if (ip_version == 4)
+            *eth_proto = bpf_htons(ETH_P_IP);
+        else if (ip_version == 6)
+            *eth_proto = bpf_htons(ETH_P_IPV6);
+        else {
+            // L2VPN: inner Ethernet frame after MPLS labels
+            // TODO: PW Control Word (RFC 4385) not supported - if present (first nibble 0),
+            //       4 bytes should be skipped before the inner Ethernet header
+            // Skip inner Ethernet header (14 bytes) and read inner EtherType
+            __be16 inner_eth_proto;
+            if (bpf_xdp_load_bytes(ctx, *l3_offset + 12, &inner_eth_proto, 2) < 0)
+                return false;
+            *l3_offset += 14;
+            *eth_proto = inner_eth_proto;
+        }
+    }
+    return true;
+}
+
+static __always_inline bool update_ipv4_lengths(struct xdp_md *ctx, __u16 l3_offset, __u16 target_len)
+{
+    // IPv4: update tot_len (offset 2 from IP header)
+    __u16 ip_len = target_len - l3_offset;
+    __be16 ip_len_be = bpf_htons(ip_len);
+    if (bpf_xdp_store_bytes(ctx, l3_offset + 2, &ip_len_be, 2) < 0)
+        return false;
+
+    // Get protocol from IP header (offset 9)
+    __u8 proto;
+    if (bpf_xdp_load_bytes(ctx, l3_offset + 9, &proto, 1) < 0)
+        return false;
+
+    // Get IHL (IP Header Length) from first byte
+    __u8 version_ihl;
+    if (bpf_xdp_load_bytes(ctx, l3_offset, &version_ihl, 1) < 0)
+        return false;
+    __u16 ihl = (version_ihl & 0x0F) * 4;
+    __u16 l4_offset = l3_offset + ihl;
+
+    if (proto == IPPROTO_UDP) {
+        // UDP: update len field (offset 4 from UDP header)
+        if (target_len < l4_offset)
+            return false;
+        __u16 udp_len = target_len - l4_offset;
+        __be16 udp_len_be = bpf_htons(udp_len);
+        if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &udp_len_be, 2) < 0)
+            return false;
+    }
+    // TCP doesn't have a length field in header
+    return true;
+}
+
+// The caller checks target_len > inner_l3.
+static __always_inline bool update_inner_ipv4_lengths(struct xdp_md *ctx, __u16 inner_l3, __u16 target_len)
+{
+    // Update inner IPv4 tot_len
+    __u16 inner_ip_len = target_len - inner_l3;
+    __be16 inner_ip_len_be = bpf_htons(inner_ip_len);
+    if (bpf_xdp_store_bytes(ctx, inner_l3 + 2, &inner_ip_len_be, 2) < 0)
+        return false;
+    // Read IHL and protocol from inner IPv4 header
+    __u8 inner_ver_ihl;
+    if (bpf_xdp_load_bytes(ctx, inner_l3, &inner_ver_ihl, 1) < 0)
+        return false;
+    __u16 inner_ihl = (inner_ver_ihl & 0x0F) * 4;
+    __u8 inner_proto;
+    if (bpf_xdp_load_bytes(ctx, inner_l3 + 9, &inner_proto, 1) < 0)
+        return false;
+    __u16 inner_l4 = inner_l3 + inner_ihl;
+    if (inner_proto == IPPROTO_UDP && target_len > inner_l4) {
+        __u16 inner_udp_len = target_len - inner_l4;
+        __be16 inner_udp_len_be = bpf_htons(inner_udp_len);
+        if (bpf_xdp_store_bytes(ctx, inner_l4 + 4, &inner_udp_len_be, 2) < 0)
+            return false;
+    }
+    return true;
+}
+
+// L2VPN over SRv6: inner Ethernet frame after SRH
+static __always_inline bool update_srv6_l2vpn_lengths(struct xdp_md *ctx, __u16 l4_offset, __u16 target_len)
+{
+    // Skip inner Ethernet header (14 bytes) and read inner EtherType
+    __be16 inner_eth_proto;
+    if (bpf_xdp_load_bytes(ctx, l4_offset + 12, &inner_eth_proto, 2) < 0)
+        return true;
+    __u16 inner_l3 = l4_offset + 14;
+
+    if (inner_eth_proto == bpf_htons(ETH_P_IP) && target_len > inner_l3) {
+        if (!update_inner_ipv4_lengths(ctx, inner_l3, target_len))
+            return false;
+    } else if (inner_eth_proto == bpf_htons(ETH_P_IPV6) && target_len > inner_l3 + sizeof(struct ipv6hdr)) {
+        // Update inner IPv6 payload_len
+        __u16 inner_payload_len = target_len - inner_l3 - sizeof(struct ipv6hdr);
+        __be16 inner_payload_len_be = bpf_htons(inner_payload_len);
+        if (bpf_xdp_store_bytes(ctx, inner_l3 + 4, &inner_payload_len_be, 2) < 0)
+            return false;
+    }
+    return true;
+}
+
+static __always_inline bool update_ipv6_lengths(struct xdp_md *ctx, __u16 l3_offset, __u16 target_len)
+{
+    // IPv6: update payload_len (offset 4 from IPv6 header)
+    if (target_len < l3_offset + sizeof(struct ipv6hdr))
+        return false;
+    __u16 payload_len = target_len - l3_offset - sizeof(struct ipv6hdr);
+    __be16 payload_len_be = bpf_htons(payload_len);
+    if (bpf_xdp_store_bytes(ctx, l3_offset + 4, &payload_len_be, 2) < 0)
+        return false;
+
+    // Find transport layer (traversing extension headers like SRH)
+    __u8 proto;
+    __u16 l4_offset;
+    if (!ipv6_find_transport(ctx, l3_offset, &proto, &l4_offset, NULL, NULL))
+        return true; // No transport layer found, but payload_len is updated
+
+    if (proto == IPPROTO_UDP) {
+        // UDP: update len field
+        if (target_len < l4_offset)
+            return false;
+        __u16 udp_len = target_len - l4_offset;
+        __be16 udp_len_be = bpf_htons(udp_len);
+        if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &udp_len_be, 2) < 0)
+            return false;
+    } else if (proto == IPPROTO_ETHERNET) {
+        return update_srv6_l2vpn_lengths(ctx, l4_offset, target_len);
+    } else if (proto == IPPROTO_IPIP) {
+        // L3VPN over SRv6: inner IPv4 after SRH
+        if (target_len > l4_offset)
+            return update_inner_ipv4_lengths(ctx, l4_offset, target_len);
+    } else if (proto == IPPROTO_IPV6) {
+        // L3VPN over SRv6: inner IPv6 after SRH
+        if (target_len > l4_offset + sizeof(struct ipv6hdr)) {
+            __u16 inner_payload_len = target_len - l4_offset - sizeof(struct ipv6hdr);
+            __be16 inner_payload_len_be = bpf_htons(inner_payload_len);
+            if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &inner_payload_len_be, 2) < 0)
+                return false;
+        }
+    }
+    return true;
+}
+
 // Update IP and transport layer length fields when packet length changed
 // Must be called after base packet copy, before checksum recalculation
 // Note: __noinline prevents verifier state explosion
@@ -342,185 +526,19 @@ static __noinline bool update_packet_lengths(struct xdp_md *ctx, __u16 target_le
     __u16 eth_proto = eth.h_proto;
     __u16 l3_offset = sizeof(struct ethhdr);
 
-    // Handle VLAN (single or double).
-    // Note: Triple-tagged packets are not supported.
-    if (eth_proto == bpf_htons(ETH_P_8021Q) || eth_proto == bpf_htons(ETH_P_8021AD)) {
-        __be16 vlan_proto;
-        if (bpf_xdp_load_bytes(ctx, l3_offset + 2, &vlan_proto, 2) < 0)
-            return false;
-        eth_proto = vlan_proto;
-        l3_offset += 4;
-
-        // Double VLAN (QinQ)
-        if (eth_proto == bpf_htons(ETH_P_8021Q)) {
-            if (bpf_xdp_load_bytes(ctx, l3_offset + 2, &vlan_proto, 2) < 0)
-                return false;
-            eth_proto = vlan_proto;
-            l3_offset += 4;
-        }
-    }
-
-    // Handle MPLS - skip labels until S=1 (bottom of stack)
-    // MPLS header: Label(20) | Exp(3) | S(1) | TTL(8) = 4 bytes
-    // S bit is at byte offset 2, bit 0 (0x01)
-    if (eth_proto == bpf_htons(ETH_P_MPLS_UC) || eth_proto == bpf_htons(ETH_P_MPLS_MC)) {
-#pragma unroll
-        for (int i = 0; i < 8; i++) { // Max 8 MPLS labels
-            __u8 mpls_byte2;
-            if (bpf_xdp_load_bytes(ctx, l3_offset + 2, &mpls_byte2, 1) < 0)
-                return false;
-            l3_offset += 4;        // Skip this MPLS label
-            if (mpls_byte2 & 0x01) // S bit set = bottom of stack
-                break;
-        }
-        // After MPLS, detect inner protocol from first nibble (IPv4=4, IPv6=6)
-        __u8 version_byte;
-        if (bpf_xdp_load_bytes(ctx, l3_offset, &version_byte, 1) < 0)
-            return false;
-        __u8 ip_version = (version_byte >> 4) & 0x0F;
-        if (ip_version == 4)
-            eth_proto = bpf_htons(ETH_P_IP);
-        else if (ip_version == 6)
-            eth_proto = bpf_htons(ETH_P_IPV6);
-        else {
-            // L2VPN: inner Ethernet frame after MPLS labels
-            // TODO: PW Control Word (RFC 4385) not supported - if present (first nibble 0),
-            //       4 bytes should be skipped before the inner Ethernet header
-            // Skip inner Ethernet header (14 bytes) and read inner EtherType
-            __be16 inner_eth_proto;
-            if (bpf_xdp_load_bytes(ctx, l3_offset + 12, &inner_eth_proto, 2) < 0)
-                return false;
-            l3_offset += 14;
-            eth_proto = inner_eth_proto;
-        }
-    }
+    if (!skip_vlan_tags(ctx, &eth_proto, &l3_offset))
+        return false;
+    if (!skip_mpls_labels(ctx, &eth_proto, &l3_offset))
+        return false;
 
     // Validate l3_offset after VLAN/MPLS parsing
     if (l3_offset >= target_len)
         return false;
 
-    if (eth_proto == bpf_htons(ETH_P_IP)) {
-        // IPv4: update tot_len (offset 2 from IP header)
-        __u16 ip_len = target_len - l3_offset;
-        __be16 ip_len_be = bpf_htons(ip_len);
-        if (bpf_xdp_store_bytes(ctx, l3_offset + 2, &ip_len_be, 2) < 0)
-            return false;
-
-        // Get protocol from IP header (offset 9)
-        __u8 proto;
-        if (bpf_xdp_load_bytes(ctx, l3_offset + 9, &proto, 1) < 0)
-            return false;
-
-        // Get IHL (IP Header Length) from first byte
-        __u8 version_ihl;
-        if (bpf_xdp_load_bytes(ctx, l3_offset, &version_ihl, 1) < 0)
-            return false;
-        __u16 ihl = (version_ihl & 0x0F) * 4;
-        __u16 l4_offset = l3_offset + ihl;
-
-        if (proto == IPPROTO_UDP) {
-            // UDP: update len field (offset 4 from UDP header)
-            if (target_len < l4_offset)
-                return false;
-            __u16 udp_len = target_len - l4_offset;
-            __be16 udp_len_be = bpf_htons(udp_len);
-            if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &udp_len_be, 2) < 0)
-                return false;
-        }
-        // TCP doesn't have a length field in header
-    } else if (eth_proto == bpf_htons(ETH_P_IPV6)) {
-        // IPv6: update payload_len (offset 4 from IPv6 header)
-        if (target_len < l3_offset + sizeof(struct ipv6hdr))
-            return false;
-        __u16 payload_len = target_len - l3_offset - sizeof(struct ipv6hdr);
-        __be16 payload_len_be = bpf_htons(payload_len);
-        if (bpf_xdp_store_bytes(ctx, l3_offset + 4, &payload_len_be, 2) < 0)
-            return false;
-
-        // Find transport layer (traversing extension headers like SRH)
-        __u8 proto;
-        __u16 l4_offset;
-        if (!ipv6_find_transport(ctx, l3_offset, &proto, &l4_offset, NULL, NULL))
-            return true; // No transport layer found, but payload_len is updated
-
-        if (proto == IPPROTO_UDP) {
-            // UDP: update len field
-            if (target_len < l4_offset)
-                return false;
-            __u16 udp_len = target_len - l4_offset;
-            __be16 udp_len_be = bpf_htons(udp_len);
-            if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &udp_len_be, 2) < 0)
-                return false;
-        } else if (proto == IPPROTO_ETHERNET) {
-            // L2VPN over SRv6: inner Ethernet frame after SRH
-            // Skip inner Ethernet header (14 bytes) and read inner EtherType
-            __be16 inner_eth_proto;
-            if (bpf_xdp_load_bytes(ctx, l4_offset + 12, &inner_eth_proto, 2) < 0)
-                return true;
-            __u16 inner_l3 = l4_offset + 14;
-
-            if (inner_eth_proto == bpf_htons(ETH_P_IP) && target_len > inner_l3) {
-                // Update inner IPv4 tot_len
-                __u16 inner_ip_len = target_len - inner_l3;
-                __be16 inner_ip_len_be = bpf_htons(inner_ip_len);
-                if (bpf_xdp_store_bytes(ctx, inner_l3 + 2, &inner_ip_len_be, 2) < 0)
-                    return false;
-                // Read IHL and protocol from inner IPv4 header
-                __u8 inner_ver_ihl;
-                if (bpf_xdp_load_bytes(ctx, inner_l3, &inner_ver_ihl, 1) < 0)
-                    return false;
-                __u16 inner_ihl = (inner_ver_ihl & 0x0F) * 4;
-                __u8 inner_proto;
-                if (bpf_xdp_load_bytes(ctx, inner_l3 + 9, &inner_proto, 1) < 0)
-                    return false;
-                __u16 inner_l4 = inner_l3 + inner_ihl;
-                if (inner_proto == IPPROTO_UDP && target_len > inner_l4) {
-                    __u16 inner_udp_len = target_len - inner_l4;
-                    __be16 inner_udp_len_be = bpf_htons(inner_udp_len);
-                    if (bpf_xdp_store_bytes(ctx, inner_l4 + 4, &inner_udp_len_be, 2) < 0)
-                        return false;
-                }
-            } else if (inner_eth_proto == bpf_htons(ETH_P_IPV6) && target_len > inner_l3 + sizeof(struct ipv6hdr)) {
-                // Update inner IPv6 payload_len
-                __u16 inner_payload_len = target_len - inner_l3 - sizeof(struct ipv6hdr);
-                __be16 inner_payload_len_be = bpf_htons(inner_payload_len);
-                if (bpf_xdp_store_bytes(ctx, inner_l3 + 4, &inner_payload_len_be, 2) < 0)
-                    return false;
-            }
-        } else if (proto == IPPROTO_IPIP) {
-            // L3VPN over SRv6: inner IPv4 after SRH
-            if (target_len > l4_offset) {
-                __u16 inner_ip_len = target_len - l4_offset;
-                __be16 inner_ip_len_be = bpf_htons(inner_ip_len);
-                if (bpf_xdp_store_bytes(ctx, l4_offset + 2, &inner_ip_len_be, 2) < 0)
-                    return false;
-                // Read IHL and protocol from inner IPv4 header
-                __u8 inner_ver_ihl;
-                if (bpf_xdp_load_bytes(ctx, l4_offset, &inner_ver_ihl, 1) < 0)
-                    return false;
-                __u16 inner_ihl = (inner_ver_ihl & 0x0F) * 4;
-                __u8 inner_proto;
-                if (bpf_xdp_load_bytes(ctx, l4_offset + 9, &inner_proto, 1) < 0)
-                    return false;
-                __u16 inner_l4 = l4_offset + inner_ihl;
-                if (inner_proto == IPPROTO_UDP && target_len > inner_l4) {
-                    __u16 inner_udp_len = target_len - inner_l4;
-                    __be16 inner_udp_len_be = bpf_htons(inner_udp_len);
-                    if (bpf_xdp_store_bytes(ctx, inner_l4 + 4, &inner_udp_len_be, 2) < 0)
-                        return false;
-                }
-            }
-        } else if (proto == IPPROTO_IPV6) {
-            // L3VPN over SRv6: inner IPv6 after SRH
-            if (target_len > l4_offset + sizeof(struct ipv6hdr)) {
-                __u16 inner_payload_len = target_len - l4_offset - sizeof(struct ipv6hdr);
-                __be16 inner_payload_len_be = bpf_htons(inner_payload_len);
-                if (bpf_xdp_store_bytes(ctx, l4_offset + 4, &inner_payload_len_be, 2) < 0)
-                    return false;
-            }
-        }
-    }
-
+    if (eth_proto == bpf_htons(ETH_P_IP))
+        return update_ipv4_lengths(ctx, l3_offset, target_len);
+    if (eth_proto == bpf_htons(ETH_P_IPV6))
+        return update_ipv6_lengths(ctx, l3_offset, target_len);
     return true;
 }
 
@@ -762,6 +780,55 @@ static __noinline bool apply_csum_with_bpf_diff(struct xdp_md *ctx, struct check
     return true;
 }
 
+static __always_inline __u16 target_packet_len(struct diff_entry *diff, struct base_packet *base)
+{
+    __u16 target_len = diff->pkt_len;
+    if (target_len == 0)
+        target_len = base->len;
+    if (target_len > MAX_PACKET_SIZE)
+        target_len = MAX_PACKET_SIZE;
+    return target_len;
+}
+
+// __builtin_memcpy emits 64 byte-sized copies for a packet pointer.
+// Both sides are unaligned (base->data is at offset 4), so this only
+// loads on arches with efficient unaligned access (x86, arm64).
+static __always_inline void copy_min_packet(void *data, struct base_packet *base)
+{
+    __u64 *dst = data;
+    const __u64 *src = (const __u64 *)base->data;
+#pragma unroll
+    for (int i = 0; i < COPY_CHUNK_SIZE / 8; i++)
+        dst[i] = src[i];
+}
+
+// Intentionally continue on failures
+// Individual diff failures should not abort entire packet transmission.
+// NOTE: Do NOT use #pragma unroll - bounded loop is fine and reduces verifier states
+static __always_inline __u8 apply_diffs(struct xdp_md *ctx, struct diff_entry *diff, __u8 diff_count)
+{
+    __u8 diff_errors = 0;
+    for (int i = 0; i < MAX_DIFFS_PER_PACKET; i++) {
+        if (i >= diff_count)
+            break;
+        struct diff_value *dv = &diff->diffs[i];
+        if (dv->size == 2 && dv->offset != 0xFFFF) {
+            __u32 offset = dv->offset;
+            void *data = (void *)(long)ctx->data;
+            void *data_end = (void *)(long)ctx->data_end;
+            if (offset > MAX_PACKET_SIZE - 2 || data + offset + 2 > data_end) {
+                diff_errors++;
+                continue;
+            }
+            __builtin_memcpy(data + offset, dv->new_value, 2);
+        } else if (!apply_diff(ctx, dv)) {
+            DEBUG_PRINT("apply_diff failed at %d\n", i);
+            diff_errors++;
+        }
+    }
+    return diff_errors;
+}
+
 SEC("xdp")
 int xdp_tx(struct xdp_md *ctx)
 {
@@ -806,11 +873,7 @@ int xdp_tx(struct xdp_md *ctx)
     }
 
     // 4. Determine target packet length
-    __u16 target_len = diff->pkt_len;
-    if (target_len == 0)
-        target_len = base->len;
-    if (target_len > MAX_PACKET_SIZE)
-        target_len = MAX_PACKET_SIZE;
+    __u16 target_len = target_packet_len(diff, base);
     if (target_len < sizeof(struct ethhdr)) {
         DEBUG_PRINT("packet too small: %u\n", target_len);
         return XDP_ABORTED;
@@ -844,14 +907,7 @@ int xdp_tx(struct xdp_md *ctx)
     if (target_len == COPY_CHUNK_SIZE) {
         if (data + COPY_CHUNK_SIZE > data_end)
             return XDP_ABORTED;
-        // __builtin_memcpy emits 64 byte-sized copies for a packet pointer.
-        // Both sides are unaligned (base->data is at offset 4), so this only
-        // loads on arches with efficient unaligned access (x86, arm64).
-        __u64 *dst = data;
-        const __u64 *src = (const __u64 *)base->data;
-#pragma unroll
-        for (int i = 0; i < COPY_CHUNK_SIZE / 8; i++)
-            dst[i] = src[i];
+        copy_min_packet(data, base);
     } else if (copy_base_packet(ctx, base, target_len) < 0) {
         DEBUG_PRINT("copy_base_packet failed\n");
         return XDP_ABORTED;
@@ -884,29 +940,7 @@ int xdp_tx(struct xdp_md *ctx)
         diff_count = MAX_DIFFS_PER_PACKET;
 
     // Track diff errors for debugging (looked up later for stats)
-    __u8 diff_errors = 0;
-
-    // Intentionally continue on failures
-    // Individual diff failures should not abort entire packet transmission.
-    // NOTE: Do NOT use #pragma unroll - bounded loop is fine and reduces verifier states
-    for (int i = 0; i < MAX_DIFFS_PER_PACKET; i++) {
-        if (i >= diff_count)
-            break;
-        struct diff_value *dv = &diff->diffs[i];
-        if (dv->size == 2 && dv->offset != 0xFFFF) {
-            __u32 offset = dv->offset;
-            data = (void *)(long)ctx->data;
-            data_end = (void *)(long)ctx->data_end;
-            if (offset > MAX_PACKET_SIZE - 2 || data + offset + 2 > data_end) {
-                diff_errors++;
-                continue;
-            }
-            __builtin_memcpy(data + offset, dv->new_value, 2);
-        } else if (!apply_diff(ctx, dv)) {
-            DEBUG_PRINT("apply_diff failed at %d\n", i);
-            diff_errors++;
-        }
-    }
+    __u8 diff_errors = apply_diffs(ctx, diff, diff_count);
 
     // Refresh pointers after apply_diff calls (bpf_xdp_store_bytes may invalidate them)
     data = (void *)(long)ctx->data;
@@ -985,126 +1019,107 @@ static __noinline bool cache_one_diff(struct diff_entry *diff, __u8 dc, __u16 of
 
 #undef CACHE_DIFF_CASE
 
-// Cache computed length field values and checksum values into diff_entry as additional diffs.
-// After the first pass (update_packet_lengths + recalc_checksum), all values in the packet are
-// correct. We read them back and store as diffs so subsequent passes skip the tail call chain.
-// Sets csum_cached=1 ONLY if ALL required values were successfully stored.
-// For encapsulated packets (SRv6/MPLS with inner IPs), safely bails out if the packet structure
-// is too complex to enumerate length fields from checksum_meta alone.
-// Keep this at <=5 parameters: BPF subprogs with >5 args get stack-passed
-// arguments (BTF keeps the full prototype even when clang's dead-argument
-// elimination drops one), which kernels with stack-argument support but
-// without the static-subprog fallback fix reject at load time with
-// "callee expects N args, stack arg1 is not initialized".
-static __noinline void cache_csum_to_diffs(struct xdp_md *ctx, __u32 local_idx, __u32 base_idx, __u8 checksum_count,
-                                           __u8 len_changed)
+// Parse Ethernet/VLAN to find outermost L3 offset
+static __always_inline bool outer_l3_offset(struct xdp_md *ctx, __u16 *l3_offset)
 {
-    struct diff_entry *diff = bpf_map_lookup_elem(&diff_map, &local_idx);
-    if (!diff || diff->csum_cached)
-        return;
-
-    __u8 dc = diff->diff_count;
-    __u32 csum_base_offset = base_idx * MAX_CHECKSUM_ENTRIES;
-
-    // When len_changed, also cache length field values written by update_packet_lengths.
-    // Enumerate offsets from checksum_meta (ip_header_offset, header_start).
-    // Safety: verify all metas reference the outermost IP (no encapsulation).
-    if (len_changed) {
-        // Parse Ethernet/VLAN to find outermost L3 offset
-        struct ethhdr eth;
-        if (bpf_xdp_load_bytes(ctx, 0, &eth, sizeof(eth)) < 0)
-            return;
-        __u16 l3_offset = sizeof(struct ethhdr);
-        __u16 proto = eth.h_proto;
-        if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
-            __be16 vlan_proto;
-            if (bpf_xdp_load_bytes(ctx, l3_offset + 2, &vlan_proto, 2) < 0)
-                return;
-            proto = vlan_proto;
-            l3_offset += 4;
-            if (proto == bpf_htons(ETH_P_8021Q)) {
-                if (bpf_xdp_load_bytes(ctx, l3_offset + 2, &vlan_proto, 2) < 0)
-                    return;
-                l3_offset += 4;
-            }
+    struct ethhdr eth;
+    if (bpf_xdp_load_bytes(ctx, 0, &eth, sizeof(eth)) < 0)
+        return false;
+    __u16 offset = sizeof(struct ethhdr);
+    __u16 proto = eth.h_proto;
+    if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
+        __be16 vlan_proto;
+        if (bpf_xdp_load_bytes(ctx, offset + 2, &vlan_proto, 2) < 0)
+            return false;
+        proto = vlan_proto;
+        offset += 4;
+        if (proto == bpf_htons(ETH_P_8021Q)) {
+            if (bpf_xdp_load_bytes(ctx, offset + 2, &vlan_proto, 2) < 0)
+                return false;
+            offset += 4;
         }
-        // MPLS: bail out — inner IP offsets are too complex to derive
-        if (proto == bpf_htons(ETH_P_MPLS_UC) || proto == bpf_htons(ETH_P_MPLS_MC))
-            return;
+    }
+    // MPLS: bail out — inner IP offsets are too complex to derive
+    if (proto == bpf_htons(ETH_P_MPLS_UC) || proto == bpf_htons(ETH_P_MPLS_MC))
+        return false;
+    *l3_offset = offset;
+    return true;
+}
 
-        // Collect unique length field offsets from checksum_meta entries.
-        // Dedup: track offsets we've already seen (max 2*MAX_CHECKSUM_ENTRIES entries).
-        __u16 len_offsets[MAX_CHECKSUM_ENTRIES * 2];
-        __u8 len_count = 0;
-
-        for (int i = 0; i < MAX_CHECKSUM_ENTRIES; i++) {
-            if (i >= checksum_count)
-                break;
-            __u32 csum_idx = csum_base_offset + i;
-            struct checksum_meta *meta = bpf_map_lookup_elem(&checksum_meta_map, &csum_idx);
-            if (!meta)
-                return;
-
-            // Safety: verify this meta references the outermost IP header.
-            // If not, there's encapsulation (SRv6 inner IP) we can't fully cache.
-            if (meta->ip_header_offset != l3_offset)
-                return;
-
-            // IP length field offset
-            __u16 ip_len_off = (meta->ip_version == 4) ? l3_offset + 2 : l3_offset + 4;
-
-            // Dedup check before adding
-            bool dup = false;
-            for (int j = 0; j < MAX_CHECKSUM_ENTRIES * 2; j++) {
-                if (j >= len_count)
-                    break;
-                if (len_offsets[j] == ip_len_off) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup && len_count < MAX_CHECKSUM_ENTRIES * 2)
-                len_offsets[len_count++] = ip_len_off;
-
-            // UDP length field offset
-            if (meta->ip_protocol == IPPROTO_UDP) {
-                __u16 udp_len_off = meta->header_start + 4;
-                dup = false;
-                for (int j = 0; j < MAX_CHECKSUM_ENTRIES * 2; j++) {
-                    if (j >= len_count)
-                        break;
-                    if (len_offsets[j] == udp_len_off) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup && len_count < MAX_CHECKSUM_ENTRIES * 2)
-                    len_offsets[len_count++] = udp_len_off;
-            }
+// Dedup: track offsets we've already seen (max 2*MAX_CHECKSUM_ENTRIES entries).
+static __always_inline void add_len_offset(__u16 *len_offsets, __u8 *len_count, __u16 off)
+{
+    bool dup = false;
+    for (int j = 0; j < MAX_CHECKSUM_ENTRIES * 2; j++) {
+        if (j >= *len_count)
+            break;
+        if (len_offsets[j] == off) {
+            dup = true;
+            break;
         }
+    }
+    if (!dup && *len_count < MAX_CHECKSUM_ENTRIES * 2)
+        len_offsets[(*len_count)++] = off;
+}
 
-        // Slot budget: need len_count (lengths) + checksum_count (checksums)
-        if (dc + len_count + checksum_count > MAX_DIFFS_PER_PACKET)
-            return;
+// When len_changed, also cache length field values written by update_packet_lengths.
+// Enumerate offsets from checksum_meta (ip_header_offset, header_start).
+// Safety: verify all metas reference the outermost IP (no encapsulation).
+static __always_inline bool cache_len_diffs(struct xdp_md *ctx, struct diff_entry *diff, __u8 *dc, __u32 csum_base_offset,
+                                            __u8 checksum_count)
+{
+    __u16 l3_offset;
+    if (!outer_l3_offset(ctx, &l3_offset))
+        return false;
 
-        // Cache length field values (already correct from update_packet_lengths)
-        for (int i = 0; i < MAX_CHECKSUM_ENTRIES * 2; i++) {
-            if (i >= len_count)
-                break;
-            __u8 buf[2];
-            if (bpf_xdp_load_bytes(ctx, len_offsets[i], buf, 2) < 0)
-                return;
-            if (!cache_one_diff(diff, dc, len_offsets[i], buf))
-                return;
-            dc++;
-        }
-    } else {
-        // No length changes: just verify slot budget for checksums
-        if (dc + checksum_count > MAX_DIFFS_PER_PACKET)
-            return;
+    // Collect unique length field offsets from checksum_meta entries.
+    __u16 len_offsets[MAX_CHECKSUM_ENTRIES * 2];
+    __u8 len_count = 0;
+
+    for (int i = 0; i < MAX_CHECKSUM_ENTRIES; i++) {
+        if (i >= checksum_count)
+            break;
+        __u32 csum_idx = csum_base_offset + i;
+        struct checksum_meta *meta = bpf_map_lookup_elem(&checksum_meta_map, &csum_idx);
+        if (!meta)
+            return false;
+
+        // Safety: verify this meta references the outermost IP header.
+        // If not, there's encapsulation (SRv6 inner IP) we can't fully cache.
+        if (meta->ip_header_offset != l3_offset)
+            return false;
+
+        // IP length field offset
+        __u16 ip_len_off = (meta->ip_version == 4) ? l3_offset + 2 : l3_offset + 4;
+        add_len_offset(len_offsets, &len_count, ip_len_off);
+
+        // UDP length field offset
+        if (meta->ip_protocol == IPPROTO_UDP)
+            add_len_offset(len_offsets, &len_count, meta->header_start + 4);
     }
 
-    // Cache checksum values
+    // Slot budget: need len_count (lengths) + checksum_count (checksums)
+    if (*dc + len_count + checksum_count > MAX_DIFFS_PER_PACKET)
+        return false;
+
+    // Cache length field values (already correct from update_packet_lengths)
+    for (int i = 0; i < MAX_CHECKSUM_ENTRIES * 2; i++) {
+        if (i >= len_count)
+            break;
+        __u8 buf[2];
+        if (bpf_xdp_load_bytes(ctx, len_offsets[i], buf, 2) < 0)
+            return false;
+        if (!cache_one_diff(diff, *dc, len_offsets[i], buf))
+            return false;
+        (*dc)++;
+    }
+    return true;
+}
+
+// Cache checksum values
+static __always_inline void cache_csum_values(struct xdp_md *ctx, struct diff_entry *diff, __u8 dc, __u32 csum_base_offset,
+                                              __u8 checksum_count)
+{
     __u8 cached = 0;
     for (int i = 0; i < MAX_CHECKSUM_ENTRIES; i++) {
         if (i >= checksum_count)
@@ -1129,6 +1144,38 @@ static __noinline void cache_csum_to_diffs(struct xdp_md *ctx, __u32 local_idx, 
         diff->diff_count = dc;
         diff->csum_cached = 1;
     }
+}
+
+// Cache computed length field values and checksum values into diff_entry as additional diffs.
+// After the first pass (update_packet_lengths + recalc_checksum), all values in the packet are
+// correct. We read them back and store as diffs so subsequent passes skip the tail call chain.
+// Sets csum_cached=1 ONLY if ALL required values were successfully stored.
+// For encapsulated packets (SRv6/MPLS with inner IPs), safely bails out if the packet structure
+// is too complex to enumerate length fields from checksum_meta alone.
+// Keep this at <=5 parameters: BPF subprogs with >5 args get stack-passed
+// arguments (BTF keeps the full prototype even when clang's dead-argument
+// elimination drops one), which kernels with stack-argument support but
+// without the static-subprog fallback fix reject at load time with
+// "callee expects N args, stack arg1 is not initialized".
+static __noinline void cache_csum_to_diffs(struct xdp_md *ctx, __u32 local_idx, __u32 base_idx, __u8 checksum_count,
+                                           __u8 len_changed)
+{
+    struct diff_entry *diff = bpf_map_lookup_elem(&diff_map, &local_idx);
+    if (!diff || diff->csum_cached)
+        return;
+
+    __u8 dc = diff->diff_count;
+    __u32 csum_base_offset = base_idx * MAX_CHECKSUM_ENTRIES;
+
+    if (len_changed) {
+        if (!cache_len_diffs(ctx, diff, &dc, csum_base_offset, checksum_count))
+            return;
+    } else if (dc + checksum_count > MAX_DIFFS_PER_PACKET) {
+        // No length changes: just verify slot budget for checksums
+        return;
+    }
+
+    cache_csum_values(ctx, diff, dc, csum_base_offset, checksum_count);
 }
 
 // Helper: update round-robin index and stats (shared by checksum programs)
@@ -1332,6 +1379,28 @@ int xdp_tx_csum_diff(struct xdp_md *ctx)
     return XDP_TX;
 }
 
+static __always_inline void return_budget(struct pkt_state *ps, __s64 *remaining)
+{
+    if (ps->budget) {
+        __sync_fetch_and_add(remaining, (__s64)ps->budget);
+        ps->budget = 0;
+    }
+}
+
+static __always_inline __s64 reserve_budget(struct mixed_cfg *cfg, __s64 *remaining)
+{
+    __s64 estimate = *remaining;
+    __s64 chunk = estimate > 0 ? estimate / ((__s64)cfg->workers * 16) : 1;
+    if (chunk < 1)
+        chunk = 1;
+    __s64 old = __sync_fetch_and_add(remaining, -chunk);
+    __s64 got = old > 0 ? (old < chunk ? old : chunk) : 0;
+    // Undo the unfilled reservation so returned chunks cannot cancel debt.
+    if (got < chunk)
+        __sync_fetch_and_add(remaining, chunk - got);
+    return got;
+}
+
 SEC("xdp")
 int xdp_tx_mixed(struct xdp_md *ctx)
 {
@@ -1362,23 +1431,12 @@ int xdp_tx_mixed(struct xdp_md *ctx)
         __u32 slot = cs->first % cfg->workers;
         __u32 *closed = bpf_map_lookup_elem(&mixed_closed_map, &slot);
         if (closed && *closed >= cs->count) {
-            if (ps->budget) {
-                __sync_fetch_and_add(remaining, (__s64)ps->budget);
-                ps->budget = 0;
-            }
+            return_budget(ps, remaining);
             return XDP_DROP;
         }
     }
     if (cfg->count_limited && !ps->budget) {
-        __s64 estimate = *remaining;
-        __s64 chunk = estimate > 0 ? estimate / ((__s64)cfg->workers * 16) : 1;
-        if (chunk < 1)
-            chunk = 1;
-        __s64 old = __sync_fetch_and_add(remaining, -chunk);
-        __s64 got = old > 0 ? (old < chunk ? old : chunk) : 0;
-        // Undo the unfilled reservation so returned chunks cannot cancel debt.
-        if (got < chunk)
-            __sync_fetch_and_add(remaining, chunk - got);
+        __s64 got = reserve_budget(cfg, remaining);
         ps->budget = got;
         if (!got)
             return XDP_DROP;
