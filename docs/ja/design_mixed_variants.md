@@ -11,7 +11,7 @@
 `template_type: "variable"` の `PacketVariantSet` に種類を追加する。
 `kind` の省略または `packet` は既存の base_packet / variable_params / checksums を使う。
 `kind: "tcp_flow"` は `tcp_flow: {"destination":"192.0.2.2:5201","flows":[{"bytes":"65536"},{"bytes":"67108864"}]}` を持つ。
-bytes は uint64 の十進文字列で、0 は count または duration を指定した無制限フローである。
+bytes は uint64 の十進文字列で、0 は count、duration、または infinite を指定した無制限フローである。
 フローの配列順が送信記録の flow 番号に対応する。
 TCP バリアントを複数指定した場合はバリアント順に連結する。
 
@@ -47,7 +47,7 @@ TCP バリアントは 1 種類以上とし、パケットバリアントは省�
 
 count 到達時は drain をせず 2×RTO の linger 後に終了し、未完了フローは Warn、既存の失敗フローがなければ exit 0 とする。
 RX 側の ACK/RST、idle、build 失敗は予算に含めない。
---infinite、--rx-device、--swap-resp は拒否する。
+--rx-device、--swap-resp は拒否する (--infinite は packet を含む集合で --count をプール長として指定、TCP のみは --count 不可)。
 --recv を指定するとパケット側の応答も統計に含める。
 
 ## BPF の送信構成

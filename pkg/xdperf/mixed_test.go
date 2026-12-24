@@ -158,15 +158,60 @@ func TestMixedUnlimitedRunBounds(t *testing.T) {
 	for _, bounds := range []struct {
 		count    uint64
 		duration time.Duration
+		pps      uint64
+		infinite bool
 		wantErr  bool
-	}{{0, 0, true}, {100, 0, false}, {0, time.Second, false}} {
+	}{
+		{0, 0, 0, false, true},
+		{100, 0, 0, false, false},
+		{0, time.Second, 100, false, false},
+		{100, 0, 0, true, false},
+	} {
 		r := mixedResponse()
 		r.VariablePacketTemplate.Variants[1].TCPFlow.Flows[0].Bytes = "0"
 		x := &Xdperf{cfg: mixedConfig()}
-		x.cfg.Count, x.cfg.Duration = bounds.count, bounds.duration
-		if err := x.prepareMixed(r); (err != nil) != bounds.wantErr {
-			t.Fatalf("bounds %+v: %v", bounds, err)
+		x.cfg.Count, x.cfg.Duration, x.cfg.PPS, x.cfg.Infinite = bounds.count, bounds.duration, bounds.pps, bounds.infinite
+		err := x.prepareMixed(r)
+		if err == nil {
+			err = x.cfg.validateRunBounds(x.mixed)
 		}
+		if (err != nil) != bounds.wantErr {
+			t.Fatalf("mixed bounds %+v: %v", bounds, err)
+		}
+	}
+	// TCP-only bytes="0" without count/duration/infinite must be rejected by prepareMixed itself.
+	t.Run("tcp-only/bytes 0 unbounded", func(t *testing.T) {
+		r := mixedResponse()
+		r.VariablePacketTemplate.Variants = r.VariablePacketTemplate.Variants[1:]
+		r.VariablePacketTemplate.Variants[0].TCPFlow.Flows[0].Bytes = "0"
+		x := &Xdperf{cfg: mixedConfig()}
+		x.cfg.Count, x.cfg.Duration, x.cfg.Infinite = 0, 0, false
+		err := x.prepareMixed(r)
+		if err == nil || !strings.Contains(err.Error(), "unlimited TCP flow requires --count, --duration, or --infinite") {
+			t.Fatalf("got %v, want unlimited TCP flow error", err)
+		}
+	})
+	// TCP-only unlimited flow and connections=0 accept --infinite without --count.
+	for _, tc := range []struct {
+		name   string
+		mutate func(*guest.TCPFlowVariant)
+	}{
+		{"bytes 0", func(f *guest.TCPFlowVariant) { f.Flows[0].Bytes = "0" }},
+		{"connections 0", func(f *guest.TCPFlowVariant) { zero := uint32(0); f.Connections = &zero }},
+	} {
+		t.Run("tcp-only/"+tc.name, func(t *testing.T) {
+			r := mixedResponse()
+			r.VariablePacketTemplate.Variants = r.VariablePacketTemplate.Variants[1:]
+			tc.mutate(r.VariablePacketTemplate.Variants[0].TCPFlow)
+			x := &Xdperf{cfg: mixedConfig()}
+			x.cfg.Count, x.cfg.Duration, x.cfg.Infinite = 0, 0, true
+			if err := x.prepareMixed(r); err != nil {
+				t.Fatalf("prepareMixed: %v", err)
+			}
+			if err := x.cfg.validateRunBounds(x.mixed); err != nil {
+				t.Fatalf("validateRunBounds: %v", err)
+			}
+		})
 	}
 }
 
@@ -183,6 +228,11 @@ func TestMixedCountReached(t *testing.T) {
 	if !x.mixedCountReached(0, states) {
 		t.Fatal("did not stop after all selected workers exhausted their budgets")
 	}
+	x.cfg.Infinite = true
+	if x.mixedCountReached(0, states) {
+		t.Fatal("infinite run stopped on count")
+	}
+	x.cfg.Infinite = false
 	x.cfg.Count = 0
 	if x.mixedCountReached(0, states) {
 		t.Fatal("unbounded run stopped")

@@ -247,10 +247,11 @@ Closing frames sent during duration/signal drain or abort are outside this count
 All TCP flows completing first ends the run below count.
 At count, the sender skips drain, lingers for 2×RTO, and warns about unfinished flows; the exit status is 0 unless a flow failed or a peer closed before the last round.
 Finite TCP-only sets need neither count nor duration, and TCP-only duration needs no PPS.
-A zero-byte (unlimited) flow requires count or duration.
-Sets containing packets require count or duration, and PPS with duration.
+A zero-byte (unlimited) flow requires count, duration, or `--infinite`.
+Sets containing packets require count, duration, or `--infinite` (with `--count` as the packet Diff pool size); duration with packets requires PPS.
+`--infinite` runs at maximum speed (ignoring `--pps`, except when `cps` is set which rejects `--pps`) until SIGINT/SIGTERM or all TCP flows complete, draining open TCP flows cleanly; TCP-only sets reject `--count`.
 PPS limits TX iterations, including TCP iterations that send nothing.
-Mixed mode rejects `--infinite`, `--rx-device`, and `--swap-resp`.
+Mixed mode rejects `--rx-device` and `--swap-resp`.
 The packet Diff pool remains `min(count, 131072 × parallelism)` and count must be at least parallelism when specified.
 The plugin supplies destinations, flow counts, byte targets and TCP tuning settings.
 Use `--recv` to count packet replies; TCP replies are always processed.
@@ -586,12 +587,17 @@ sudo xdperf run --device eth0 --count 100 --debugmode 1
 #### `--infinite`
 
 Enable infinite mode. In this mode, packets are sent continuously, at maximum speed or at the times of the plugin's schedule when it returns one, until Ctrl-C (SIGINT) or SIGTERM stops the run at once.
+With TCP flow variants (TCP-only or mixed), the first signal starts a drain instead: packet variants, new TCP connections and new TCP data stop, and each open TCP flow is closed with FIN once its outstanding data is acknowledged.
+The run then ends by itself 2×RTO after the last flow closes.
+If flows are still open after 127 × RTO + 1 s (RTO is the largest `rto_ms`, 200 ms by default, so about 26 s), or a second signal arrives, the open flows are reset with RST and the run ends about 0.5 s later; a third signal ends it at once.
+Flows reset this way count as failed, so the run then exits with status 1.
 
 **Constraints:**
 - Requires `--send` mode (enabled by default)
-- Requires `--count` to specify the packet pool size
+- Requires `--count` to specify the packet pool size when packet variants are present; rejected for TCP-only sets
 - Cannot be used with `--duration`
-- `--pps` is ignored when the plugin sets no schedule; a plugin schedule still applies and paces the run (and rejects `--pps`)
+- `--pps` is ignored when the plugin sets no schedule; a plugin schedule still applies and paces the run (and rejects `--pps`), but sets with TCP flow variants reject a schedule. TCP variants with `cps` still reject `--pps`
+- In TCP/mixed modes, exits early once all finite TCP flows complete; include an unlimited TCP flow (`bytes: "0"`, `rounds: 0`, or `connections: 0`) to run until SIGINT/SIGTERM
 
 ```shell
 # Infinite mode with 10k packet pool and 4 parallel threads
@@ -727,5 +733,5 @@ in [TCP and mixed modes](#tcp-and-mixed-modes).
 | `--cpu-mode <cpu list>` lists each CPU once | A CPU may not appear twice, also not through overlapping ranges (`0-2,1`) |
 | Plugin name format | Must be `<name>.<language>` unless `--plugin-language` is specified |
 | Plugin schedule excludes `--pps` and `--duration` | The schedule sets the rate; bound the run with `--count` or use `--infinite` |
-| `--infinite` requires `--count` | Packet pool size must be specified |
+| `--infinite` and `--count` | Packet-bearing sets require `--count` as the packet pool size; TCP-only sets reject `--count` |
 | `--infinite` cannot use `--duration` | Duration is not applicable in infinite mode |

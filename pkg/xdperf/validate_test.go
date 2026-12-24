@@ -283,17 +283,36 @@ func TestValidateRunBounds(t *testing.T) {
 			name       string
 			count, pps uint64
 			duration   time.Duration
-		}{{"no bounds", 0, 0, 0}, {"count", 10, 0, 0}, {"duration without PPS", 0, 0, time.Second}, {"derived count and duration", 10, 10, time.Second}} {
+			infinite   bool
+		}{
+			{"no bounds", 0, 0, 0, false},
+			{"count", 10, 0, 0, false},
+			{"duration without PPS", 0, 0, time.Second, false},
+			{"derived count and duration", 10, 10, time.Second, false},
+			{"infinite without count", 0, 0, 0, true},
+			{"infinite with count", 10, 0, 0, true},
+		} {
 			t.Run(mode.name+"/"+bounds.name, func(t *testing.T) {
-				cfg := Config{Count: bounds.count, PPS: bounds.pps, Duration: bounds.duration}
-				wantErr := mode.packets && (bounds.duration > 0 && bounds.pps == 0 || bounds.count == 0 && bounds.duration == 0)
+				cfg := Config{Count: bounds.count, PPS: bounds.pps, Duration: bounds.duration, Infinite: bounds.infinite}
+				var wantErr bool
+				if bounds.infinite {
+					if mode.packets {
+						wantErr = bounds.count == 0
+					} else {
+						wantErr = bounds.count > 0
+					}
+				} else {
+					wantErr = mode.packets && (bounds.duration > 0 && bounds.pps == 0 || bounds.count == 0 && bounds.duration == 0)
+				}
 				if err := cfg.validateRunBounds(mode.plan); (err != nil) != wantErr {
 					t.Fatalf("error %v, want error %v", err, wantErr)
 				}
 			})
 		}
 	}
-	// Pre-plugin validation must defer run bounds, but retain count and infinite constraints.
+	// Pre-plugin validation defers --count requirement under --infinite to
+	// validateRunBounds (TCP-only sets need no packet pool), while still
+	// rejecting count < parallelism, --count+--duration, and --infinite+--duration.
 	for _, bounds := range []struct {
 		count    uint64
 		duration time.Duration
@@ -301,7 +320,8 @@ func TestValidateRunBounds(t *testing.T) {
 		wantErr  bool
 	}{
 		{0, 0, false, false}, {0, time.Second, false, false}, {1, 0, false, true},
-		{2, 0, false, false}, {0, 0, true, true}, {2, 0, true, false}, {2, time.Second, false, true},
+		{2, 0, false, false}, {0, 0, true, false}, {2, 0, true, false},
+		{0, time.Second, true, true}, {2, time.Second, true, true}, {2, time.Second, false, true},
 	} {
 		cfg := Config{Device: "eth0", Sender: true, PluginName: "mixed.go", Parallelism: 2, Count: bounds.count, Duration: bounds.duration, Infinite: bounds.infinite}
 		if ebpf.MustPossibleCPU() < 2 {

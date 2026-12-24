@@ -14,10 +14,10 @@ Pass these fields as JSON with `--cfg`:
 | `dst_ip` | `192.168.110.2` | Destination IP literal (IPv4 or IPv6) |
 | `tcp_port` | `5201` | Destination TCP port |
 | `flows` | `4` | Number of flows, or concurrent slots with `connections` |
-| `connections` | omitted | Total connection attempts; `0` requires `--duration` |
+| `connections` | omitted | Total connection attempts; `0` requires `--duration` or `--infinite` |
 | `cps` | `0` | Target initial connection attempts/second; zero uses closed-loop replenishment |
 | `port_reuse_delay_ms` | `60000` | Quarantine after DONE/FAILED; zero uses the default, explicit values must be at least `1000` |
-| `bytes` | `"65536"` | Bytes per connection as a uint64 decimal string; `"0"` requires `--count` or `--duration`, except for a download (`response_bytes` set) |
+| `bytes` | `"65536"` | Bytes per connection as a uint64 decimal string; `"0"` requires `--count`, `--duration`, or `--infinite`, except for a download (`response_bytes` set) |
 
 Zero or omitted tuning fields use the defaults below.
 
@@ -34,7 +34,7 @@ Request/response fields are off by default; see [Request/response rounds](#reque
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `response_bytes` | omitted | Bytes the peer sends back per request, a decimal string above `"0"`; `bytes` then sizes each request |
-| `rounds` | `1` | Request/response rounds per connection; `0` repeats until `--duration` or `--count`. Requires `response_bytes` |
+| `rounds` | `1` | Request/response rounds per connection; `0` repeats until `--duration`, `--count`, or `--infinite`. Requires `response_bytes` |
 | `close` | `client` | `client` sends FIN after the last response; `server` waits for the peer's FIN |
 | `response_until_fin` | `false` | One request; the response is everything up to the peer's FIN |
 | `response_timeout_ms` | 10000 | Reset a flow that receives no data or FIN for this long while it waits for a response or, with `close: "server"`, for the peer's FIN |
@@ -90,7 +90,7 @@ sudo out/bin/xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin 
 ```
 
 Omitting `connections` preserves one connection per flow.
-A positive value includes failed attempts; `0` requires `--duration` and keeps starting connections until it expires.
+A positive value includes failed attempts; `0` requires `--duration` or `--infinite` and keeps starting connections until duration expires or a signal arrives.
 Each slot repeats its byte target and template after the previous connection finishes or fails.
 Duration and signals stop new starts and drain existing connections.
 Repetition requires a single TCP variant and rejects packet mixtures, multiple TCP variants, unlimited bytes (`"0"`), and `--count`.
