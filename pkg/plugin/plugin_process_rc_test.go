@@ -158,10 +158,7 @@ func TestSRv6PluginProcessResult(t *testing.T) {
 		}
 		return out
 	}
-	// segments is always set: the struct-tag default reaches the plugin with
-	// its JSON quotes and is rejected as not an IPv6 address.
-	base := map[string]any{"segments": []string{"2001:db8:100::1"}}
-	runProcessCases(t, "srv6.go", base, []processCase{
+	runProcessCases(t, "srv6.go", nil, []processCase{
 		{"defaults", map[string]any{}, 3, ""},
 		{"empty imix", map[string]any{"imix_sizes": []int{}}, -6, "imix_sizes must not be empty"},
 		{"unknown mode", map[string]any{"mode": "bogus"}, -6, "mode must be"},
