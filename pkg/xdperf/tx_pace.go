@@ -63,7 +63,8 @@ const (
 
 	// A worker with an overdue packet that has released nothing for
 	// paceStallAfter is stuck, and the others end their calls (see
-	// paceWatchdog), at most once per paceStallEvery.
+	// paceWatchdog): once per stuck worker, and at most once per
+	// paceStallEvery.
 	paceStallPoll  = 5 * time.Millisecond
 	paceStallAfter = 20 * time.Millisecond
 	paceStallEvery = 100 * time.Millisecond
@@ -288,11 +289,15 @@ type pacedCall struct {
 
 func (c *pacedCall) active() bool { return c.end.Load() != nil }
 
-// evict ends the call at once, without waiting for a departure or a cover.
-func (c *pacedCall) evict() {
-	if end := c.end.Load(); end != nil {
-		(*end)()
+// evict ends the call at once, without waiting for a departure or a cover. It
+// reports whether there was a call to end; each call can be ended only once.
+func (c *pacedCall) evict() bool {
+	end := c.end.Swap(nil)
+	if end == nil {
+		return false
 	}
+	(*end)()
+	return true
 }
 
 // pacedWorker keeps the BPF gate running until its packets are sent.
@@ -480,72 +485,96 @@ type paceSample struct {
 //
 // It asks for the keeper first. The mutex serves its waiters roughly in order,
 // so the keeper joins the dispatcher before the workers leave it, and the
-// program is not dropped and added again (two more grace periods). A false
-// alarm then costs one early renewal per worker.
+// program is not dropped and added again (two more grace periods).
+//
+// Nothing more can be done for a worker that stays stuck, so it causes one
+// reaction until it is released: it sends a packet, or it gets out of its call
+// and may then be stuck behind the next update while it enters a new one. A
+// false alarm (a worker that lost its CPU) costs one early renewal per worker.
 type paceWatchdog struct {
 	sample func([]paceSample) error
 	calls  []pacedCall // per worker
 	cover  func()      // nil without a keeper
 	fired  func(worker int, stalled time.Duration)
+	failed func(error) // the first error of sample
 }
 
-func (d *paceWatchdog) loop(ctx context.Context) error {
+func (d *paceWatchdog) loop(ctx context.Context) {
 	tick := time.NewTicker(paceStallPoll)
 	defer tick.Stop()
 	samples := make([]paceSample, len(d.calls))
 	sent := make([]uint64, len(d.calls))
 	stalled := make([]time.Duration, len(d.calls))
+	// Workers that caused a reaction and are still stuck, and their calls then.
+	served := make([]bool, len(d.calls))
+	servedIn := make([]*context.CancelFunc, len(d.calls))
 	prev := time.Now()
 	var last time.Time // of the last reaction
+	failed := false
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-tick.C:
 		}
 		if err := d.sample(samples); err != nil {
-			return err
+			if !failed {
+				d.failed(err)
+			}
+			failed = true
+			continue
 		}
 		// When the whole host stalls, so does this loop: the time it missed says
 		// nothing about a worker.
 		now := time.Now()
 		step := min(now.Sub(prev), 2*paceStallPoll)
 		prev = now
-		worst, others := 0, false
+		worst, others := -1, false
 		for i, s := range samples {
 			// An overloaded worker is always late but keeps releasing packets.
 			if s.pending && s.wait < 0 && s.sent == sent[i] {
 				stalled[i] += step
 			} else {
-				stalled[i] = 0
+				stalled[i], served[i] = 0, false
 				others = others || d.calls[i].active()
 			}
 			sent[i] = s.sent
-			if stalled[i] > stalled[worst] {
+			if d.calls[i].end.Load() != servedIn[i] {
+				served[i] = false
+			}
+			if stalled[i] >= paceStallAfter && !served[i] && (worst < 0 || stalled[i] > stalled[worst]) {
 				worst = i
 			}
 		}
-		if stalled[worst] < paceStallAfter || !others || (!last.IsZero() && now.Sub(last) < paceStallEvery) {
+		if worst < 0 || !others || (!last.IsZero() && now.Sub(last) < paceStallEvery) {
 			continue
 		}
-		last = now
+		stuckIn := d.calls[worst].end.Load() // it may enter a new call during cover
 		if d.cover != nil {
 			d.cover()
 		}
 		// A stuck worker holds no RCU read lock. A signal would only end the
 		// call it is about to enter.
+		ended := false
 		for i := range d.calls {
-			if stalled[i] == 0 {
-				d.calls[i].evict()
+			if stalled[i] == 0 && d.calls[i].evict() {
+				ended = true
 			}
 		}
-		d.fired(worst, stalled[worst])
+		// The others may have left by themselves during cover.
+		if ended {
+			last, served[worst], servedIn[worst] = now, true, stuckIn
+			d.fired(worst, stalled[worst])
+		}
 	}
 }
 
-// startPaceWatchdog starts the watchdog. The returned function waits for it
-// after ctx ends.
+// startPaceWatchdog starts the watchdog if there are other workers whose calls
+// it could end. The returned function waits for it after ctx ends.
 func (x *Xdperf) startPaceWatchdog(ctx context.Context) (wait func()) {
+	if len(x.paceCalls) < 2 {
+		return func() {}
+	}
 	states := make([]coreelf.BpfPaceState, ebpf.MustPossibleCPU())
 	d := paceWatchdog{
 		calls: x.paceCalls,
@@ -572,6 +601,9 @@ func (x *Xdperf) startPaceWatchdog(ctx context.Context) (wait func()) {
 			x.Logger.Warn("a worker of the TX schedule is stuck, probably behind an XDP attach, detach or another xdperf on this host; ended the other workers' calls to release it",
 				zap.Int("cpu", x.cpus[slot]), zap.Duration("stalled", stalled))
 		},
+		failed: func(err error) {
+			x.Logger.Warn("the TX schedule watchdog could not check the workers; it keeps trying", zap.Error(err))
+		},
 	}
 	if x.paceKeeper != nil {
 		d.cover = x.paceKeeper.cover
@@ -579,9 +611,7 @@ func (x *Xdperf) startPaceWatchdog(ctx context.Context) (wait func()) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := d.loop(ctx); err != nil {
-			x.Logger.Warn("TX schedule watchdog stopped", zap.Error(err))
-		}
+		d.loop(ctx)
 	}()
 	return func() { <-done }
 }

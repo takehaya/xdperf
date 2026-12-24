@@ -513,6 +513,9 @@ func (d *fakeDispatcher) call(stop *atomic.Bool, iterate func()) error {
 type fakeFlow struct {
 	gap   time.Duration
 	count uint64
+	enter time.Duration // user space time before each call
+
+	lostAt, lostFor time.Duration // the CPU is taken away once, inside a call
 }
 
 type fakeRunResult struct {
@@ -532,6 +535,7 @@ func runFakeWorkers(t *testing.T, flows []fakeFlow, watchdog bool, disturb func(
 	var keeperStop atomic.Bool
 	helpers.Go(func() {
 		_ = k.loop(ctx, func() error {
+			time.Sleep(time.Millisecond) // waking up
 			return d.call(&keeperStop, func() { time.Sleep(fakeIteration) })
 		}, func() { keeperStop.Store(true) })
 	})
@@ -545,7 +549,16 @@ func runFakeWorkers(t *testing.T, flows []fakeFlow, watchdog bool, disturb func(
 		g := &fakeGate{start: start, next: f.gap * time.Duration(i) / time.Duration(len(flows)), gap: f.gap, remaining: f.count}
 		gates[i] = g
 		w := g.worker()
-		w.run = func() error { return d.call(&g.stop, g.iterate) }
+		w.run = func() error {
+			time.Sleep(f.enter)
+			return d.call(&g.stop, func() {
+				if f.lostFor > 0 && time.Since(epoch) >= f.lostAt {
+					time.Sleep(f.lostFor)
+					f.lostFor = 0
+				}
+				g.iterate()
+			})
+		}
 		w.renewEvery, w.epoch, w.phase = time.Second, epoch, time.Second*time.Duration(i)/time.Duration(len(flows))
 		w.live, w.cover, w.call = &live, k.cover, &calls[i]
 		workers.Go(func() {
@@ -569,15 +582,17 @@ func runFakeWorkers(t *testing.T, flows []fakeFlow, watchdog bool, disturb func(
 			},
 			fired: func(int, time.Duration) { res.reactions++ },
 		}
-		helpers.Go(func() { _ = wd.loop(ctx) })
+		helpers.Go(func() { wd.loop(ctx) })
 	}
 	if disturb != nil {
 		workers.Go(func() { disturb(d) })
 	}
 	workers.Wait()
-	res.emptied = d.emptied // by the end of the run at the latest
 	cancel()
 	helpers.Wait()
+	d.mu.Lock()
+	res.emptied = d.emptied // the end of the run counts once
+	d.mu.Unlock()
 	for i, g := range gates {
 		if uint64(len(g.sent)) != flows[i].count {
 			t.Errorf("worker %d sent %d packets, want %d", i, len(g.sent), flows[i].count)
@@ -591,19 +606,26 @@ func runFakeWorkers(t *testing.T, flows []fakeFlow, watchdog bool, disturb func(
 // others renews its call.
 func TestPaceWatchdogBoundsForeignUpdate(t *testing.T) {
 	flows := slices.Repeat([]fakeFlow{{gap: 4 * time.Millisecond, count: 550}}, 4) // 2.2 s
-	limit := paceStallAfter + 3*paceStallPoll + paceCoverLead + 2*fakeGrace
+	// A second update that is queued before the others are back inside: worker 1
+	// has caused the reaction, and is stuck again while it enters its next call.
+	// The next reaction has to wait for the rate limit and for the keeper, which
+	// is itself stuck behind the update.
+	slowEntry := slices.Repeat([]fakeFlow{{gap: 4 * time.Millisecond, count: 550, enter: 10 * time.Microsecond}}, 2)
+	slowEntry[1].enter = 150 * time.Microsecond
 	for _, tt := range []struct {
 		name      string
+		flows     []fakeFlow
 		pauses    []time.Duration // before each update
 		limit     time.Duration
 		reactions int
 	}{
-		{"one update", []time.Duration{0}, limit, 1},
+		{"one update", flows, []time.Duration{0}, 30 * time.Millisecond, 1},
 		// The second update is next in line for the mutex: it waits for the
 		// keeper's call, and the workers wait outside.
-		{"detach at once", []time.Duration{0, 0}, limit + paceCoverHold, 1},
+		{"detach at once", flows, []time.Duration{0, 0}, 70 * time.Millisecond, 1},
 		// The workers are back in their calls: one of them gets stuck again.
-		{"detach a little later", []time.Duration{0, 50 * time.Millisecond}, limit, 2},
+		{"detach a little later", flows, []time.Duration{0, 50 * time.Millisecond}, 30 * time.Millisecond, 2},
+		{"detach during the entry", slowEntry, []time.Duration{0, 80 * time.Microsecond}, 180 * time.Millisecond, 2},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -617,12 +639,12 @@ func TestPaceWatchdogBoundsForeignUpdate(t *testing.T) {
 				}
 			}
 			synctest.Test(t, func(t *testing.T) {
-				if res := runFakeWorkers(t, flows, false, disturb); res.maxLate < 700*time.Millisecond {
+				if res := runFakeWorkers(t, tt.flows, false, disturb); res.maxLate < 400*time.Millisecond {
 					t.Errorf("without the watchdog the longest delay is %v; the model does not show the problem", res.maxLate)
 				}
 			})
 			synctest.Test(t, func(t *testing.T) {
-				res := runFakeWorkers(t, flows, true, disturb)
+				res := runFakeWorkers(t, tt.flows, true, disturb)
 				if res.maxLate > tt.limit {
 					t.Errorf("a packet was %v late, want at most %v", res.maxLate, tt.limit)
 				}
@@ -636,6 +658,18 @@ func TestPaceWatchdogBoundsForeignUpdate(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A worker that loses its CPU inside its call looks stuck until it runs again.
+// Nothing blocks the others, so one early renewal of each is all it may cost.
+func TestPaceWatchdogReactsOnceToLostCPU(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		flows := slices.Repeat([]fakeFlow{{gap: 4 * time.Millisecond, count: 550}}, 4)
+		flows[0].lostAt, flows[0].lostFor = 1100*time.Millisecond, 500*time.Millisecond
+		if res := runFakeWorkers(t, flows, true, nil); res.reactions != 1 || res.emptied != 1 {
+			t.Errorf("%d reactions, the dispatcher was emptied %d times, want 1 and 1", res.reactions, res.emptied)
+		}
+	})
 }
 
 func TestPaceWatchdogStaysQuiet(t *testing.T) {
@@ -660,46 +694,166 @@ func TestPaceWatchdogStaysQuiet(t *testing.T) {
 	}
 }
 
-// watchFake runs the watchdog on given samples and returns the reactions and
-// how often each of two calls was ended.
-func watchFake(t *testing.T, d time.Duration, sample func([]paceSample) error, inside [2]bool) (reactions int, ended [2]int) {
+// fakeWatch runs the watchdog on given samples of two workers.
+type fakeWatch struct {
+	sample func([]paceSample) error
+	inside [2]bool // workers inside a call
+	stays  bool    // an ended call does not return; otherwise the worker enters a new one
+	cover  func(calls []pacedCall)
+}
+
+type fakeWatchResult struct {
+	reactions []time.Duration // since the start
+	ended     [2]int          // calls ended, per worker
+	failed    []error
+}
+
+func (f fakeWatch) run(t *testing.T, d time.Duration) (res fakeWatchResult) {
 	ctx, cancel := context.WithTimeout(t.Context(), d)
 	defer cancel()
+	start := time.Now()
 	calls := make([]pacedCall, 2)
 	for i := range calls {
-		if inside[i] {
-			end := context.CancelFunc(func() { ended[i]++ })
+		if f.inside[i] {
+			var end context.CancelFunc
+			end = func() {
+				res.ended[i]++
+				if !f.stays {
+					calls[i].end.Store(&end)
+				}
+			}
 			calls[i].end.Store(&end)
 		}
 	}
-	wd := paceWatchdog{calls: calls, sample: sample, fired: func(int, time.Duration) { reactions++ }}
-	if err := wd.loop(ctx); err != nil {
-		t.Fatal(err)
+	wd := paceWatchdog{
+		calls: calls, sample: f.sample,
+		fired:  func(int, time.Duration) { res.reactions = append(res.reactions, time.Since(start)) },
+		failed: func(err error) { res.failed = append(res.failed, err) },
 	}
-	return reactions, ended
+	if f.cover != nil {
+		wd.cover = func() { f.cover(calls) }
+	}
+	wd.loop(ctx)
+	return res
 }
 
 func TestPaceWatchdogReactions(t *testing.T) {
 	stuck := paceSample{wait: -time.Millisecond, pending: true}
 	idle := paceSample{wait: time.Millisecond, pending: true}
 	oneStuck := func(s []paceSample) error { s[0], s[1] = stuck, idle; return nil }
+	// stuckDuring has worker 0 stuck from 102 ms on, between two samples.
+	stuckDuring := func(d time.Duration) func([]paceSample) error {
+		start := time.Now()
+		return func(s []paceSample) error {
+			s[0], s[1] = idle, idle
+			if at := time.Since(start) - 102*time.Millisecond; at >= 0 && at < d {
+				s[0] = stuck
+			}
+			return nil
+		}
+	}
+	both := [2]bool{true, true}
 
+	t.Run("15 ms", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			if res := (fakeWatch{sample: stuckDuring(15 * time.Millisecond), inside: both}).run(t, time.Second); len(res.reactions) != 0 {
+				t.Errorf("reactions at %v, want none", res.reactions)
+			}
+		})
+	})
+	t.Run("30 ms", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			res := fakeWatch{sample: stuckDuring(30 * time.Millisecond), inside: both}.run(t, time.Second)
+			if len(res.reactions) != 1 || res.reactions[0] > 122*time.Millisecond {
+				t.Errorf("reactions at %v, want one within 20 ms from 102 ms", res.reactions)
+			}
+		})
+	})
+	t.Run("once per episode", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			res := fakeWatch{sample: stuckDuring(500 * time.Millisecond), inside: both}.run(t, time.Second)
+			// The stuck worker is not signalled: it would leave the call it enters.
+			if len(res.reactions) != 1 || res.ended != [2]int{0, 1} {
+				t.Errorf("reactions at %v ended the calls %v times, want one and [0 1]", res.reactions, res.ended)
+			}
+		})
+	})
+	t.Run("already ended", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// The ended call cannot return, and the stuck worker is released and
+			// stuck again: there is nothing more to end.
+			start := time.Now()
+			res := fakeWatch{inside: both, stays: true, sample: func(s []paceSample) error {
+				s[0], s[1] = stuck, idle
+				if time.Since(start) == 200*time.Millisecond {
+					s[0] = idle
+				}
+				return nil
+			}}.run(t, time.Second)
+			if len(res.reactions) != 1 || res.ended != [2]int{0, 1} {
+				t.Errorf("reactions at %v ended the calls %v times, want one and [0 1]", res.reactions, res.ended)
+			}
+		})
+	})
 	t.Run("rate limit", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			reactions, ended := watchFake(t, time.Second, oneStuck, [2]bool{true, true})
-			if limit := int(time.Second / paceStallEvery); reactions < 2 || reactions > limit {
-				t.Errorf("%d reactions in a second, want 2 to %d", reactions, limit)
+			// Stuck for 30 ms, then released for 10 ms, over and over.
+			start := time.Now()
+			res := fakeWatch{inside: both, sample: func(s []paceSample) error {
+				s[0], s[1] = stuck, idle
+				if time.Since(start)%(40*time.Millisecond) >= 30*time.Millisecond {
+					s[0] = idle
+				}
+				return nil
+			}}.run(t, time.Second)
+			if n := len(res.reactions); n < 5 || n > 10 {
+				t.Errorf("%d reactions in a second, want 5 to 10", n)
 			}
-			// The stuck worker is not signalled: it would leave the call it enters.
-			if ended[0] != 0 || ended[1] != reactions {
-				t.Errorf("ended the calls %v times in %d reactions", ended, reactions)
+			for i := 1; i < len(res.reactions); i++ {
+				if apart := res.reactions[i] - res.reactions[i-1]; apart < 100*time.Millisecond {
+					t.Errorf("reactions %v apart, want at least 100 ms", apart)
+				}
 			}
 		})
 	})
 	t.Run("nobody to end", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			if reactions, _ := watchFake(t, time.Second, oneStuck, [2]bool{true, false}); reactions != 0 {
-				t.Errorf("%d reactions without another call, want none", reactions)
+			covers := 0
+			res := fakeWatch{sample: oneStuck, inside: [2]bool{true, false}, cover: func([]pacedCall) { covers++ }}.run(t, time.Second)
+			if len(res.reactions) != 0 || covers != 0 {
+				t.Errorf("reactions at %v, keeper asked %d times without another call, want none", res.reactions, covers)
+			}
+		})
+	})
+	t.Run("left during cover", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// The other worker leaves by itself while the keeper is asked for, and
+			// is back 50 ms later. Only the attempt that ends its call counts.
+			covers := 0
+			res := fakeWatch{sample: oneStuck, inside: both, cover: func(calls []pacedCall) {
+				if covers++; covers == 1 {
+					end := calls[1].end.Swap(nil)
+					time.AfterFunc(50*time.Millisecond, func() { calls[1].end.Store(end) })
+				}
+			}}.run(t, time.Second)
+			if len(res.reactions) != 1 || res.ended != [2]int{0, 1} || res.reactions[0] > 80*time.Millisecond {
+				t.Errorf("reactions at %v ended the calls %v times, want one by 80 ms and [0 1]", res.reactions, res.ended)
+			}
+		})
+	})
+	t.Run("new call during cover", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// The stuck worker gets out of its call while the keeper is asked for,
+			// and is stuck again in the next one.
+			covers := 0
+			res := fakeWatch{sample: oneStuck, inside: both, cover: func(calls []pacedCall) {
+				if covers++; covers == 1 {
+					next := context.CancelFunc(func() {})
+					calls[0].end.Store(&next)
+				}
+			}}.run(t, time.Second)
+			if len(res.reactions) != 2 {
+				t.Errorf("reactions at %v, want one per call", res.reactions)
 			}
 		})
 	})
@@ -708,26 +862,40 @@ func TestPaceWatchdogReactions(t *testing.T) {
 			// The watchdog itself stands still for 200 ms, and the first thing it
 			// sees is a worker that has not caught up yet.
 			polls := 0
-			reactions, _ := watchFake(t, time.Second, func(s []paceSample) error {
+			res := fakeWatch{inside: both, sample: func(s []paceSample) error {
 				s[0], s[1] = idle, idle
 				if polls++; polls == 10 {
 					time.Sleep(200 * time.Millisecond)
 					s[0] = stuck
 				}
 				return nil
-			}, [2]bool{true, true})
-			if reactions != 0 {
-				t.Errorf("%d reactions after a host stall, want none", reactions)
+			}}.run(t, time.Second)
+			if len(res.reactions) != 0 {
+				t.Errorf("reactions at %v after a host stall, want none", res.reactions)
 			}
 		})
 	})
-	t.Run("error", func(t *testing.T) {
+	t.Run("failed reads", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			failure := errors.New("failed")
-			wd := paceWatchdog{calls: make([]pacedCall, 2), sample: func([]paceSample) error { return failure }}
-			if err := wd.loop(t.Context()); !errors.Is(err, failure) {
-				t.Errorf("error = %v", err)
+			polls := 0
+			res := fakeWatch{inside: both, sample: func(s []paceSample) error {
+				if polls++; polls <= 3 {
+					return failure
+				}
+				return oneStuck(s)
+			}}.run(t, time.Second)
+			if len(res.failed) != 1 || !errors.Is(res.failed[0], failure) || len(res.reactions) != 1 {
+				t.Errorf("reported %v, reactions at %v, want one of each", res.failed, res.reactions)
 			}
 		})
+	})
+}
+
+// A worker without peers has nobody to end, so nothing may run beside it.
+func TestPaceWatchdogNeedsTwoWorkers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		x := &Xdperf{paceCalls: make([]pacedCall, 1)}
+		x.startPaceWatchdog(t.Context())() // hangs if a watchdog was started
 	})
 }
