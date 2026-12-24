@@ -576,6 +576,92 @@ static __always_inline int mixed_flow_closed(__u8 state)
     return state == TF_DONE || state == TF_FAILED || state == TF_SKIPPED;
 }
 
+// Sets *next to the flow index that follows *idx in the slot's port sequence
+// and returns 1, or returns 0 when the group is a 2D grid and *idx lies below
+// its first flow.
+static __always_inline int tcp_slot_next(const struct tcp_cfg *cfg, const __u32 *slot, const __u32 *idx, __u32 *next)
+{
+    if (cfg->grid_ips > 1 && cfg->grid_ports > 0) {
+        if (*idx < cfg->flow_first)
+            return 0;
+        __u32 rel = *idx - cfg->flow_first;
+        __u32 pos = (rel % cfg->grid_ports) * cfg->grid_ips + (rel / cfg->grid_ports);
+        __u32 next_pos = pos + cfg->slot_count;
+        if (next_pos >= cfg->flow_count)
+            next_pos = *slot - cfg->slot_first;
+        *next = cfg->flow_first + (next_pos % cfg->grid_ips) * cfg->grid_ports + (next_pos / cfg->grid_ips);
+    } else {
+        *next = *idx + cfg->slot_count;
+        if (*next >= cfg->flow_first + cfg->flow_count || *next < cfg->flow_first)
+            *next = cfg->flow_first + (*slot - cfg->slot_first);
+    }
+    return 1;
+}
+
+// Resets the closed flow entry n for its next generation. Returns 1 when
+// *rec holds the ledger of the generation it replaces, for tcp_flow_rb.
+// The caller holds n->lock, has checked the quarantine (reuse_delay_ns) and
+// sets connection_id. Under the lock this stays __always_inline and calls no
+// BPF helper, DEBUG_PRINT included (6.1 and 6.6 reject any call while a spin
+// lock is held), which is why the caller draws iss before taking the lock.
+static __always_inline int tcp_slot_recycle(struct tcp_flow *n, const __u32 *next, __u32 iss, struct tcp_flow_record *rec)
+{
+    int emit = 0;
+    if (mixed_has_flow_report && n->started) {
+        rec->connection_id = n->connection_id;
+        rec->tx_pkts = n->tx_pkts;
+        rec->tx_data = n->tx_data;
+        rec->tx_rtx = n->tx_rtx;
+        rec->rx_pkts = n->rx_pkts;
+        rec->rx_replies = n->rx_replies;
+        rec->bytes_acked = n->bytes_acked;
+        rec->flow_idx = *next;
+        rec->src_port = n->src_port;
+        rec->state = n->state;
+        rec->template_id = (__u8)n->template_id;
+        emit = 1;
+    }
+    // shortcut: quarantine >= 1s outlasts microsecond frame construction outside
+    // the lock; revisit with reference protection if sub-second reuse is added.
+    n->state = TF_CLOSED;
+    n->syn_retries = n->fin_retries = n->dup_acks = 0;
+    n->rtx_pending = n->peer_fin = n->wscale = n->rtx_retries = 0;
+    n->mss = n->syn_rst = n->ts_enabled = n->started = 0;
+    n->iss = iss;
+    n->snd_una = n->snd_nxt = n->snd_max = n->rcv_nxt = n->snd_wnd = 0;
+    n->ts_recent = 0;
+    // ts_clock is monotonic across generations; bytes_target/template are immutable.
+    // Round state (rx_bytes, rounds_done, ...) is reset by the exchange
+    // decision at SYN, so this function stays the one-way code.
+    n->ts_recent_ns = n->bytes_acked = n->last_send_ns = n->last_ack_ns = 0;
+    n->tx_pkts = n->tx_data = n->tx_rtx = n->rx_replies = n->rx_pkts = 0;
+    n->closed_ns = 0;
+    return emit;
+}
+
+// Returns 0 without writing *id in a group that does not repeat connections.
+// Otherwise sets *id to the slot's next connection id and returns whether it
+// may open: not after drain, abort or end_ns, nor once *id reaches the
+// connection limit. The caller checks the quarantine under the lock.
+static __always_inline int tcp_slot_reusable(const struct tcp_cfg *global, const struct tcp_cfg *cfg, const struct tcp_flow *f,
+                                             __u64 now, __u64 *id)
+{
+    if (!cfg->slot_count)
+        return 0;
+    *id = f->connection_id + cfg->slot_count;
+    return !global->drain && !global->abort && (!cfg->end_ns || now < cfg->end_ns) && (!cfg->connections || *id < cfg->connections);
+}
+
+static __always_inline void tcp_slot_count_closed(const struct mixed_cfg *mix, __u32 slot)
+{
+    if (mix && mix->workers) {
+        __u32 owner = slot % mix->workers;
+        __u32 *closed = bpf_map_lookup_elem(&mixed_closed_map, &owner);
+        if (closed)
+            __sync_fetch_and_add(closed, 1);
+    }
+}
+
 // A slot owns its group's disjoint port sequence, wrapping to flow_first + (slot - slot_first).
 // Returns the flow index of the slot's current flow, -1 without one, -2 when
 // the next generation is still quarantined. A global function, so the verifier
@@ -599,85 +685,37 @@ __noinline int tcp_slot_resolve(__u32 slot, __u64 now)
     __u32 group = f->template_id;
     const struct tcp_template *tmpl = bpf_map_lookup_elem(&tcp_template_map, &group);
     const struct tcp_cfg *cfg = (mix && mix->groups > 1 && tmpl && tmpl->cfg.flow_count) ? &tmpl->cfg : global;
-    if (cfg->slot_count) {
-        __u64 id = f->connection_id + cfg->slot_count;
-        if (!global->drain && !global->abort && (!cfg->end_ns || now < cfg->end_ns) &&
-            (!cfg->connections || id < cfg->connections)) {
-            __u32 next;
-            if (cfg->grid_ips > 1 && cfg->grid_ports > 0) {
-                if (idx < cfg->flow_first)
-                    return -1;
-                __u32 rel = idx - cfg->flow_first;
-                __u32 pos = (rel % cfg->grid_ports) * cfg->grid_ips + (rel / cfg->grid_ports);
-                __u32 next_pos = pos + cfg->slot_count;
-                if (next_pos >= cfg->flow_count)
-                    next_pos = slot - cfg->slot_first;
-                next = cfg->flow_first + (next_pos % cfg->grid_ips) * cfg->grid_ports + (next_pos / cfg->grid_ips);
-            } else {
-                next = idx + cfg->slot_count;
-                if (next >= cfg->flow_first + cfg->flow_count || next < cfg->flow_first)
-                    next = cfg->flow_first + (slot - cfg->slot_first);
+    __u64 id;
+    if (tcp_slot_reusable(global, cfg, f, now, &id)) {
+        __u32 next;
+        if (!tcp_slot_next(cfg, &slot, &idx, &next))
+            return -1;
+        struct tcp_flow *n = bpf_map_lookup_elem(&tcp_flow_map, &next);
+        if (!n)
+            return -1;
+        struct tcp_flow_record rec = {0};
+        int emit = 0;
+        __u32 iss = bpf_get_prandom_u32();
+        bpf_spin_lock(&n->lock);
+        if (mixed_flow_closed(n->state)) {
+            if (now < n->closed_ns || now - n->closed_ns < cfg->reuse_delay_ns) {
+                bpf_spin_unlock(&n->lock);
+                return -2;
             }
-            struct tcp_flow *n = bpf_map_lookup_elem(&tcp_flow_map, &next);
-            if (!n)
-                return -1;
-            struct tcp_flow_record rec = {0};
-            int emit = 0;
-            __u32 iss = bpf_get_prandom_u32();
-            bpf_spin_lock(&n->lock);
-            if (mixed_flow_closed(n->state)) {
-                if (now < n->closed_ns || now - n->closed_ns < cfg->reuse_delay_ns) {
-                    bpf_spin_unlock(&n->lock);
-                    return -2;
-                }
-                if (mixed_has_flow_report && n->started) {
-                    rec.connection_id = n->connection_id;
-                    rec.tx_pkts = n->tx_pkts;
-                    rec.tx_data = n->tx_data;
-                    rec.tx_rtx = n->tx_rtx;
-                    rec.rx_pkts = n->rx_pkts;
-                    rec.rx_replies = n->rx_replies;
-                    rec.bytes_acked = n->bytes_acked;
-                    rec.flow_idx = next;
-                    rec.src_port = n->src_port;
-                    rec.state = n->state;
-                    rec.template_id = (__u8)n->template_id;
-                    emit = 1;
-                }
-                // shortcut: quarantine >= 1s outlasts microsecond frame construction outside
-                // the lock; revisit with reference protection if sub-second reuse is added.
-                n->state = TF_CLOSED;
-                n->syn_retries = n->fin_retries = n->dup_acks = 0;
-                n->rtx_pending = n->peer_fin = n->wscale = n->rtx_retries = 0;
-                n->mss = n->syn_rst = n->ts_enabled = n->started = 0;
-                n->iss = iss;
-                n->snd_una = n->snd_nxt = n->snd_max = n->rcv_nxt = n->snd_wnd = 0;
-                n->ts_recent = 0;
-                // ts_clock is monotonic across generations; bytes_target/template are immutable.
-                // Round state (rx_bytes, rounds_done, ...) is reset by the exchange
-                // decision at SYN, so this function stays the one-way code.
-                n->ts_recent_ns = n->bytes_acked = n->last_send_ns = n->last_ack_ns = 0;
-                n->tx_pkts = n->tx_data = n->tx_rtx = n->rx_replies = n->rx_pkts = 0;
-                n->closed_ns = 0;
-            }
-            n->connection_id = id;
-            bpf_spin_unlock(&n->lock);
-            if (emit && bpf_ringbuf_output(&tcp_flow_rb, &rec, sizeof(rec), 0) < 0) {
-                struct tcp_stats *st = bpf_map_lookup_elem(&tcp_stats_map, &zero);
-                if (st)
-                    st->ringbuf_drops++;
-            }
-            *current = next;
-            return next;
+            emit = tcp_slot_recycle(n, &next, iss, &rec);
         }
+        n->connection_id = id;
+        bpf_spin_unlock(&n->lock);
+        if (emit && bpf_ringbuf_output(&tcp_flow_rb, &rec, sizeof(rec), 0) < 0) {
+            struct tcp_stats *st = bpf_map_lookup_elem(&tcp_stats_map, &zero);
+            if (st)
+                st->ringbuf_drops++;
+        }
+        *current = next;
+        return next;
     }
     *current = 0xffffffff;
-    if (mix && mix->workers) {
-        __u32 owner = slot % mix->workers;
-        __u32 *closed = bpf_map_lookup_elem(&mixed_closed_map, &owner);
-        if (closed)
-            __sync_fetch_and_add(closed, 1);
-    }
+    tcp_slot_count_closed(mix, slot);
     return -1;
 }
 
