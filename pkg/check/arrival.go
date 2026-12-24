@@ -249,24 +249,9 @@ func result(ok bool) string {
 
 // CheckArrival compares captures with e.
 func CheckArrival(e *Expectation, captures []Capture) (*ArrivalReport, error) {
-	rep := &ArrivalReport{UnknownFrames: map[string]uint64{}, Flows: make([]FlowResult, len(e.Flows))}
-	byKey := map[string]int{}
-	known := map[string]bool{}
-	for _, c := range captures {
-		if known[c.Name] {
-			return nil, fmt.Errorf("capture %s is given twice", c.Name)
-		}
-		known[c.Name] = true
-		rep.UnknownFrames[c.Name] = 0
-	}
-	for i, f := range e.Flows {
-		for _, at := range f.At {
-			if !known[at] {
-				return nil, fmt.Errorf("flow %s may arrive at %q, but there is no capture of that name", f.Name, at)
-			}
-		}
-		byKey[f.Key] = i
-		rep.Flows[i] = FlowResult{Name: f.Name, ExpectedAt: f.At, ExpectedCount: f.Count, Arrived: map[string]uint64{}}
+	rep, byKey, err := newArrivalReport(e, captures)
+	if err != nil {
+		return nil, err
 	}
 	failures := make([]map[int]*ByteFailure, len(e.Flows))
 	for _, c := range captures {
@@ -282,22 +267,62 @@ func CheckArrival(e *Expectation, captures []Capture) (*ArrivalReport, error) {
 			if !slices.Contains(f.At, c.Name) {
 				r.Misplaced++
 			}
-			for j, b := range f.Bytes {
-				got := b.slice(frame, len(b.want))
-				if bytes.Equal(got, b.want) {
-					continue
-				}
-				if failures[i] == nil {
-					failures[i] = map[int]*ByteFailure{}
-				}
-				if failures[i][j] == nil {
-					failures[i][j] = &ByteFailure{Name: b.Name, Want: hex.EncodeToString(b.want), Got: hex.EncodeToString(got)}
-				}
-				failures[i][j].Frames++
-			}
+			failures[i] = checkBytes(f, frame, failures[i])
 		}
 	}
+	rep.summarize(e, failures)
+	return rep, nil
+}
 
+// newArrivalReport returns the report with nothing counted yet and the index
+// of the flows by key. It fails when two captures have the same name or a
+// flow may arrive at a capture that was not given.
+func newArrivalReport(e *Expectation, captures []Capture) (*ArrivalReport, map[string]int, error) {
+	rep := &ArrivalReport{UnknownFrames: map[string]uint64{}, Flows: make([]FlowResult, len(e.Flows))}
+	byKey := map[string]int{}
+	known := map[string]bool{}
+	for _, c := range captures {
+		if known[c.Name] {
+			return nil, nil, fmt.Errorf("capture %s is given twice", c.Name)
+		}
+		known[c.Name] = true
+		rep.UnknownFrames[c.Name] = 0
+	}
+	for i, f := range e.Flows {
+		for _, at := range f.At {
+			if !known[at] {
+				return nil, nil, fmt.Errorf("flow %s may arrive at %q, but there is no capture of that name", f.Name, at)
+			}
+		}
+		byKey[f.Key] = i
+		rep.Flows[i] = FlowResult{Name: f.Name, ExpectedAt: f.At, ExpectedCount: f.Count, Arrived: map[string]uint64{}}
+	}
+	return rep, byKey, nil
+}
+
+// checkBytes counts the frame in failures, by index in f.Bytes, for every
+// ByteCheck of f that it fails. A nil failures is made at the first failure,
+// so use the returned map.
+func checkBytes(f *ExpectedFlow, frame []byte, failures map[int]*ByteFailure) map[int]*ByteFailure {
+	for j, b := range f.Bytes {
+		got := b.slice(frame, len(b.want))
+		if bytes.Equal(got, b.want) {
+			continue
+		}
+		if failures == nil {
+			failures = map[int]*ByteFailure{}
+		}
+		if failures[j] == nil {
+			failures[j] = &ByteFailure{Name: b.Name, Want: hex.EncodeToString(b.want), Got: hex.EncodeToString(got)}
+		}
+		failures[j].Frames++
+	}
+	return failures
+}
+
+// summarize adds the byte failures to every flow, in the order of its
+// ByteChecks, and sets the results of the three levels.
+func (rep *ArrivalReport) summarize(e *Expectation, failures []map[int]*ByteFailure) {
 	counted := true
 	for i := range rep.Flows {
 		r := &rep.Flows[i]
@@ -330,7 +355,6 @@ func CheckArrival(e *Expectation, captures []Capture) (*ArrivalReport, error) {
 	rep.FlowCounts.Result = result(rep.FlowCounts.Mismatched == 0)
 	rep.Arrival.Result = result(rep.Arrival.WrongPlace == 0 && rep.Arrival.WrongBytes == 0)
 	rep.Result = result(rep.Total.Result != ResultFail && rep.FlowCounts.Result == ResultOK && rep.Arrival.Result == ResultOK)
-	return rep, nil
 }
 
 // maxListed bounds the flows that Text lists; the JSON report has all of them.
