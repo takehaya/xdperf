@@ -53,15 +53,16 @@ func TestTCPConnectionMaps(t *testing.T) {
 				if err := x.bpfobjs.TcpFlowMap.Lookup(j, &f); err != nil {
 					t.Fatal(err)
 				}
-				if f.SrcPort != 40000+uint16(j) || f.BytesTarget != uint64(101+100*(j%4)) || f.TemplateId != 16+j%4 {
+				if f.SrcPort != 40000+uint16(j) || f.BytesTarget != uint64(101+100*(j%4)) || f.TemplateId != 0 || f.SrcIpId != 1+j%4 {
 					t.Fatalf("connection %d: %+v", j, f)
 				}
-				var tmpl coreelf.BpfTcpTemplate
-				if err := x.bpfobjs.TcpTemplateMap.Lookup(f.TemplateId, &tmpl); err != nil {
+				var sip coreelf.BpfTcpSrcIp
+				if err := x.bpfobjs.TcpSrcIpMap.Lookup(f.SrcIpId, &sip); err != nil {
 					t.Fatal(err)
 				}
-				if tmpl.Prefix[29] != 10+byte(j%4) {
-					t.Fatalf("connection %d: wrong source IP", j)
+				wantAddr := ipTo4Words(net.IPv4(192, 0, 2, 10+byte(j%4)).To4())[0]
+				if sip.Addr[0] != wantAddr {
+					t.Fatalf("connection %d: wrong source IP %#x, want %#x", j, sip.Addr[0], wantAddr)
 				}
 			}
 			for i := uint32(0); i < 4; i++ {

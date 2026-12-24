@@ -11,6 +11,15 @@ __noinline int tcp_template_build_ext(struct xdp_md *ctx, const struct tcp_templ
     if (!t || !cs || !a || !extra)
         return -1;
     const struct tcp_cfg *cfg = &t->cfg;
+    const struct tcp_src_ip *sip = NULL;
+    __u32 pseudo_sum = cfg->pseudo_sum;
+    if (a->src_ip_id) {
+        __u32 sid = a->src_ip_id;
+        sip = bpf_map_lookup_elem(&tcp_src_ip_map, &sid);
+        if (!sip)
+            return -1;
+        pseudo_sum = sip->pseudo_sum;
+    }
     __u32 l3 = cfg->l3_off, l4 = cfg->l4_off;
     __u32 opts = (a->flags & TCPF_SYN) ? t->syn_len : t->data_len;
     if (l3 > 216 || l4 > 236 || opts > 40 || (opts & 3))
@@ -80,7 +89,7 @@ __noinline int tcp_template_build_ext(struct xdp_md *ctx, const struct tcp_templ
     th[13] = a->flags;
     put_be16(th + 14, 65535);
     th[16] = th[17] = 0;
-    __u64 sum = cfg->pseudo_sum + IPPROTO_TCP + tcp_len + payload_sum + ts_sum;
+    __u64 sum = pseudo_sum + IPPROTO_TCP + tcp_len + payload_sum + ts_sum;
     SUM16_BUF(sum, th, 20);
     sum += (a->flags & TCPF_SYN) ? t->syn_sum : t->data_sum;
     put_be16(th + 16, tcp_csum_fold(sum));
@@ -111,6 +120,8 @@ __noinline int tcp_template_build_ext(struct xdp_md *ctx, const struct tcp_templ
     __u16 ip_id = cfg->ip_id_shared ? (__u16)cs->ip_id++ : a->ip_id;
     extra->ip_id = ip_id;
     if (cfg->ip_version == 4) {
+        if (sip)
+            __builtin_memcpy(ih + 12, &sip->addr[0], 4);
         ih[1] &= 0xfc;
         put_be16(ih + 2, 20 + tcp_len);
         put_be16(ih + 4, ip_id);
@@ -121,6 +132,8 @@ __noinline int tcp_template_build_ext(struct xdp_md *ctx, const struct tcp_templ
         if (bpf_xdp_store_bytes(ctx, l3, ih, 20) < 0)
             return -1;
     } else {
+        if (sip)
+            __builtin_memcpy(ih + 8, sip->addr, 16);
         ih[1] &= 0xcf;
         put_be16(ih + 4, tcp_len);
         if (bpf_xdp_store_bytes(ctx, l3, ih, 40) < 0)
@@ -139,6 +152,7 @@ static __always_inline int tcp_template_finish(struct xdp_md *ctx, const struct 
     __u32 options = (a->flags & TCPF_SYN) ? t->syn_len : t->data_len;
     if (mixed_has_timestamps && extra->timestamps)
         options += 12;
-    return tcp_encap_patch(ctx, t, 20 + options + a->len, (__u32)a->src_port - t->cfg.port_base, extra->ip_id);
+    __u64 packed_id = ((__u64)a->src_ip_id << 16) | (__u64)extra->ip_id;
+    return tcp_encap_patch(ctx, t, 20 + options + a->len, (__u32)a->src_port - t->cfg.port_base, packed_id);
 }
 #endif

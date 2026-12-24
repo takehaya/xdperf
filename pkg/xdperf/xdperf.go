@@ -79,6 +79,50 @@ func calculateDiffMapSize(cfg Config, resp *guest.GeneratorProcessResponse) uint
 	return uint32(min(cfg.Count/uint64(cfg.Parallelism), uint64(coreelf.MaxDiffEntries)-1) + 1)
 }
 
+// calculateTCPMapSizes right-sizes tcp_flow_map and tcp_src_ip_map before
+// loading base BPF maps so non-TCP runs avoid allocating 14 MiB of flow state
+// and large per-flow source-IP sweeps fit without rebuilding maps later.
+func calculateTCPMapSizes(cfg Config, resp *guest.GeneratorProcessResponse) (flowEntries, srcIPEntries uint32) {
+	if !cfg.Sender || resp == nil || resp.TemplateType != guest.GeneratorTemplateTypeVariable {
+		return 1, 1
+	}
+	set := resp.VariablePacketTemplate
+	portBase := uint64(set.TCPPortBase)
+	if portBase == 0 {
+		portBase = 10000
+	}
+	capacity := uint64(1)
+	if portBase <= 65535 {
+		capacity = 65536 - portBase
+	}
+	var hasTCP bool
+	var totalFlows, maxSrcIPs uint64
+	for _, v := range set.Variants {
+		if v.Kind != "tcp_flow" || v.TCPFlow == nil {
+			continue
+		}
+		hasTCP = true
+		if v.TCPFlow.Connections != nil {
+			if *v.TCPFlow.Connections == 0 {
+				totalFlows += capacity
+			} else {
+				totalFlows += min(uint64(*v.TCPFlow.Connections), capacity)
+			}
+		} else {
+			totalFlows += uint64(len(v.TCPFlow.Flows))
+		}
+		if len(v.Params) != 0 {
+			maxSrcIPs += uint64(len(v.TCPFlow.Flows))
+		}
+	}
+	if !hasTCP {
+		return 1, 1
+	}
+	flowEntries = uint32(min(max(totalFlows, 1), 65536))
+	srcIPEntries = uint32(min(max(1+maxSrcIPs, 1), 65536))
+	return flowEntries, srcIPEntries
+}
+
 // calculatePacketPoolSize requires a validated config with positive Parallelism.
 // The generated pool is bounded independently of the uint64 send budget.
 func calculatePacketPoolSize(cfg Config) int {
@@ -182,8 +226,13 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	if cfg.TCPServer {
 		tcpSrvFlows = uint32(cfg.TCPMaxConns)
 	}
-	obj, bpfSpec, err := coreelf.ReadBaseCollectionWithSizes(consts,
-		map[string]uint32{"diff_map": diffMapSize, "tcp_srv_flow_map": tcpSrvFlows}, cfg.DebugMode > 0)
+	tcpFlows, tcpSrcIPs := calculateTCPMapSizes(cfg, resp)
+	obj, bpfSpec, err := coreelf.ReadBaseCollectionWithSizes(consts, map[string]uint32{
+		"diff_map":         diffMapSize,
+		"tcp_srv_flow_map": tcpSrvFlows,
+		"tcp_flow_map":     tcpFlows,
+		"tcp_src_ip_map":   tcpSrcIPs,
+	}, cfg.DebugMode > 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load eBPF objects: %w", err)
 	}

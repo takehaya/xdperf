@@ -269,8 +269,7 @@ type MixedProgramFeatures struct {
 	LCO                     bool
 	Timestamps, Payload     bool
 	// Exchange enables request/response rounds (response_bytes, rounds).
-	Exchange        bool
-	TemplateEntries uint32
+	Exchange bool
 }
 
 // LoadMixedProgramsWithFeatures specializes builders before verification. The
@@ -288,20 +287,6 @@ func LoadMixedProgramsWithFeatures(objs *BpfObjects, spec *ebpf.CollectionSpec, 
 	spec = spec.Copy()
 	if err := PrepareMixedRXDiagnostics(spec); err != nil {
 		return err
-	}
-	if features.TemplateEntries > 16 {
-		m := spec.Maps["tcp_template_map"]
-		if uint64(features.TemplateEntries)*uint64(m.ValueSize) > 64<<20 {
-			return fmt.Errorf("TCP templates exceed 64 MiB")
-		}
-		m.MaxEntries = features.TemplateEntries
-		replacement, err := ebpf.NewMap(m)
-		if err != nil {
-			return fmt.Errorf("expand TCP templates: %w", err)
-		}
-		old := objs.TcpTemplateMap
-		objs.TcpTemplateMap = replacement
-		old.Close()
 	}
 	lco := uint32(0)
 	if features.LCO {

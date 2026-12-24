@@ -53,9 +53,17 @@ static __always_inline int tcp_rx_mixed_run(struct xdp_md *ctx, const int extend
     struct tcp_template *t = bpf_map_lookup_elem(&tcp_template_map, &group);
     if (!t || inner.version != t->cfg.ip_version || bpf_ntohs(th->source) != t->cfg.dst_port)
         goto unmatched;
+    const __u32 *expected_dst = t->cfg.src_ip;
+    if (f->src_ip_id) {
+        __u32 sid = f->src_ip_id;
+        const struct tcp_src_ip *sip = bpf_map_lookup_elem(&tcp_src_ip_map, &sid);
+        if (!sip)
+            goto unmatched;
+        expected_dst = sip->addr;
+    }
 #pragma unroll
     for (int i = 0; i < 4; i++) {
-        if (inner.src[i] != t->cfg.dst_ip[i] || inner.dst[i] != t->cfg.src_ip[i])
+        if (inner.src[i] != t->cfg.dst_ip[i] || inner.dst[i] != expected_dst[i])
             goto unmatched;
     }
     __u32 hl = th->doff * 4;
@@ -83,7 +91,8 @@ static __always_inline int tcp_rx_mixed_run(struct xdp_md *ctx, const int extend
     tcp_rx_decide_mixed(f, st, t, &d, extended && mixed_has_timestamps && t->timestamps);
     if (!d.resp.flags)
         return XDP_DROP;
-    struct tcp_tx_action act = {.seq = d.resp.seq, .ack = d.resp.ack, .flags = d.resp.flags, .src_port = dport};
+    struct tcp_tx_action act = {
+        .seq = d.resp.seq, .ack = d.resp.ack, .flags = d.resp.flags, .src_port = dport, .src_ip_id = f->src_ip_id};
     bpf_spin_lock(&f->lock);
     act.ip_id = f->ip_id++;
     bpf_spin_unlock(&f->lock);

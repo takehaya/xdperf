@@ -269,8 +269,17 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 		return fmt.Errorf("tcp_cfg_map: %w", err)
 	}
 
-	if err := x.initTCPTemplates(t, template, cfg); err != nil {
+	flowSrcIPID, srcIPs, err := x.initTCPTemplates(t, template, cfg)
+	if err != nil {
 		return err
+	}
+	if uint32(len(srcIPs)) > x.bpfobjs.TcpSrcIpMap.MaxEntries() {
+		return fmt.Errorf("TCP source IPs (%d) exceed tcp_src_ip_map capacity (%d)", len(srcIPs)-1, x.bpfobjs.TcpSrcIpMap.MaxEntries()-1)
+	}
+	for id := 1; id < len(srcIPs); id++ {
+		if err := x.bpfobjs.TcpSrcIpMap.Put(uint32(id), srcIPs[id]); err != nil {
+			return fmt.Errorf("tcp_src_ip_map[%d]: %w", id, err)
+		}
 	}
 	flows := x.mixed.connections
 	keys := make([]uint32, flows)
@@ -300,7 +309,8 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 		}
 		for i := g.first; i < g.first+g.count; i++ {
 			for k := int(i); k < flows; k += x.mixed.flows {
-				vals[k].TemplateId = g.templateID(i, j)
+				vals[k].TemplateId = uint32(j)
+				vals[k].SrcIpId = flowSrcIPID[i]
 				vals[k].IpId = id
 			}
 		}
@@ -391,7 +401,7 @@ func (x *Xdperf) updateTCPCfg(fn func(*coreelf.BpfTcpCfg)) error {
 	if err := x.bpfobjs.TcpCfgMap.Put(&zero, &cfg); err != nil {
 		return err
 	}
-	for _, id := range x.mixed.templateIDs() {
+	for id := uint32(0); id < uint32(len(x.mixed.groups)); id++ {
 		var v coreelf.BpfTcpTemplate
 		if err := x.bpfobjs.TcpTemplateMap.Lookup(id, &v); err != nil {
 			return err
@@ -544,7 +554,7 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 		return fmt.Errorf("failed to init TCP maps: %w", err)
 	}
 
-	for _, id := range x.mixed.templateIDs() {
+	for id := uint32(0); id < uint32(len(x.mixed.groups)); id++ {
 		var v coreelf.BpfTcpTemplate
 		if err := x.bpfobjs.TcpTemplateMap.Lookup(id, &v); err != nil {
 			return err

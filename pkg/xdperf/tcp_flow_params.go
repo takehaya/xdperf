@@ -122,24 +122,3 @@ func tcpPayload(pattern []byte) (coreelf.BpfTcpPayload, error) {
 	}
 	return p, nil
 }
-
-func (g mixedGroup) templateID(flow uint32, group int) uint32 {
-	if len(g.variant.Params) != 0 {
-		return g.templateFirst + flow - g.first
-	}
-	return uint32(group)
-}
-
-func (p *mixedPlan) templateIDs() []uint32 {
-	var ids []uint32
-	for j, g := range p.groups {
-		n := uint32(1)
-		if len(g.variant.Params) != 0 {
-			n = g.count
-		}
-		for i := uint32(0); i < n; i++ {
-			ids = append(ids, g.templateID(g.first+i, j))
-		}
-	}
-	return ids
-}
