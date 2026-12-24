@@ -478,15 +478,20 @@ type paceWatchdog struct {
 	failed func(error) // the first error of sample
 }
 
+// paceStall is what the watchdog keeps of one worker between two samples.
+type paceStall struct {
+	sent    uint64
+	stalled time.Duration
+	// The worker caused a reaction and is still stuck, and its call then.
+	served   bool
+	servedIn *context.CancelFunc
+}
+
 func (d *paceWatchdog) loop(ctx context.Context) {
 	tick := time.NewTicker(paceStallPoll)
 	defer tick.Stop()
 	samples := make([]paceSample, len(d.calls))
-	sent := make([]uint64, len(d.calls))
-	stalled := make([]time.Duration, len(d.calls))
-	// Workers that caused a reaction and are still stuck, and their calls then.
-	served := make([]bool, len(d.calls))
-	servedIn := make([]*context.CancelFunc, len(d.calls))
+	workers := make([]paceStall, len(d.calls))
 	prev := time.Now()
 	var last time.Time // of the last reaction
 	failed := false
@@ -508,44 +513,62 @@ func (d *paceWatchdog) loop(ctx context.Context) {
 		now := time.Now()
 		step := min(now.Sub(prev), 2*paceStallPoll)
 		prev = now
-		worst, others := -1, false
-		for i, s := range samples {
-			// An overloaded worker is always late but keeps releasing packets.
-			if s.pending && s.wait < 0 && s.sent == sent[i] {
-				stalled[i] += step
-			} else {
-				stalled[i], served[i] = 0, false
-				others = others || d.calls[i].active()
-			}
-			sent[i] = s.sent
-			if d.calls[i].end.Load() != servedIn[i] {
-				served[i] = false
-			}
-			if stalled[i] >= paceStallAfter && !served[i] && (worst < 0 || stalled[i] > stalled[worst]) {
-				worst = i
-			}
-		}
+		worst, others := d.track(workers, samples, step)
 		if worst < 0 || !others || (!last.IsZero() && now.Sub(last) < paceStallEvery) {
 			continue
 		}
-		stuckIn := d.calls[worst].end.Load() // it may enter a new call during cover
-		if d.cover != nil {
-			d.cover()
-		}
-		// A stuck worker holds no RCU read lock. A signal would only end the
-		// call it is about to enter.
-		ended := false
-		for i := range d.calls {
-			if stalled[i] == 0 && d.calls[i].evict() {
-				ended = true
-			}
-		}
-		// The others may have left by themselves during cover.
-		if ended {
-			last, served[worst], servedIn[worst] = now, true, stuckIn
-			d.fired(worst, stalled[worst])
+		// Read before endOthers: the stuck worker may enter a new call while the
+		// keeper is asked for.
+		stuckIn := d.calls[worst].end.Load()
+		if d.endOthers(workers) {
+			w := &workers[worst]
+			last, w.served, w.servedIn = now, true, stuckIn
+			d.fired(worst, w.stalled)
 		}
 	}
+}
+
+// track updates every worker from its sample. It returns the worker that has
+// been stuck the longest, for at least paceStallAfter and without a reaction
+// yet, or -1, and whether a worker that is not stuck is inside a call.
+func (d *paceWatchdog) track(workers []paceStall, samples []paceSample, step time.Duration) (worst int, others bool) {
+	worst = -1
+	for i, s := range samples {
+		w := &workers[i]
+		// An overloaded worker is always late but keeps releasing packets.
+		if s.pending && s.wait < 0 && s.sent == w.sent {
+			w.stalled += step
+		} else {
+			w.stalled, w.served = 0, false
+			others = others || d.calls[i].active()
+		}
+		w.sent = s.sent
+		if d.calls[i].end.Load() != w.servedIn {
+			w.served = false
+		}
+		if w.stalled >= paceStallAfter && !w.served && (worst < 0 || w.stalled > workers[worst].stalled) {
+			worst = i
+		}
+	}
+	return worst, others
+}
+
+// endOthers asks for the keeper and then ends the calls of the workers that are
+// not stalled. It reports whether there was a call to end, which is false when
+// the others left their calls by themselves while the keeper was asked for.
+func (d *paceWatchdog) endOthers(workers []paceStall) bool {
+	if d.cover != nil {
+		d.cover()
+	}
+	// A stuck worker holds no RCU read lock. A signal would only end the
+	// call it is about to enter.
+	ended := false
+	for i := range d.calls {
+		if workers[i].stalled == 0 && d.calls[i].evict() {
+			ended = true
+		}
+	}
+	return ended
 }
 
 // startPaceWatchdog starts the watchdog if there are other workers whose calls

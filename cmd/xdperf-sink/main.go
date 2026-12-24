@@ -181,6 +181,101 @@ func serveRespond(conn net.Conn, spec *respondSpec, buf []byte, c *counters) {
 	}
 }
 
+// serveTCP listens on listen and counts every connection and the bytes it
+// receives, or answers its requests when spec is set.
+func serveTCP(listen string, readBuf int, spec *respondSpec, c *counters, wg *sync.WaitGroup) net.Listener {
+	ln, err := net.Listen("tcp", listen)
+	if err != nil {
+		log.Fatalf("listen tcp %s: %v", listen, err)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Accepted.Add(1)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer c.Closed.Add(1)
+				defer conn.Close()
+				buf := make([]byte, readBuf)
+				if spec != nil {
+					serveRespond(conn, spec, buf, c)
+					return
+				}
+				for {
+					n, err := conn.Read(buf)
+					c.Bytes.Add(uint64(n))
+					if err != nil {
+						return
+					}
+				}
+			}()
+		}
+	}()
+	return ln
+}
+
+// serveUDP listens on listen and counts the datagrams and their bytes.
+func serveUDP(listen string, c *counters, wg *sync.WaitGroup) *net.UDPConn {
+	addr, err := net.ResolveUDPAddr("udp", listen)
+	if err != nil {
+		log.Fatalf("resolve udp %s: %v", listen, err)
+	}
+	uc, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		log.Fatalf("listen udp %s: %v", listen, err)
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 65536)
+		for {
+			n, _, err := uc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			c.UDPPackets.Add(1)
+			c.UDPBytes.Add(uint64(n))
+		}
+	}()
+	return uc
+}
+
+// printStats prints a line of counters on every tick until a signal arrives.
+func printStats(c *counters, start time.Time, tick <-chan time.Time, sig <-chan os.Signal, udpOn, respond bool) {
+	var prevBytes uint64
+	prevT := start
+	for {
+		select {
+		case now := <-tick:
+			b := c.Bytes.Load()
+			dt := now.Sub(prevT).Seconds()
+			gbps := float64(b-prevBytes) * 8 / dt / 1e9
+			// Closed first: a connection accepted and closed between the
+			// two loads must not make closed exceed accepted.
+			closed := c.Closed.Load()
+			accepted := c.Accepted.Load()
+			fmt.Printf("sink: accepted %d active %d closed %d | %.3f Gbps, %d bytes total", accepted, accepted-closed, closed, gbps, b)
+			if udpOn {
+				fmt.Printf(" | udp %d pkts %d bytes", c.UDPPackets.Load(), c.UDPBytes.Load())
+			}
+			if respond {
+				fmt.Printf(" | %d responses %d bytes %d errors", c.Responses.Load(), c.RespBytes.Load(), c.Errors.Load())
+			}
+			fmt.Println()
+			prevBytes = b
+			prevT = now
+		case <-sig:
+			return
+		}
+	}
+}
+
 func main() {
 	listen := flag.String("listen", ":5201", "address to listen on (host:port)")
 	proto := flag.String("proto", "tcp", "tcp, udp or both")
@@ -242,62 +337,10 @@ func main() {
 	var ln net.Listener
 	var uc *net.UDPConn
 	if tcpOn {
-		ln, err = net.Listen("tcp", *listen)
-		if err != nil {
-			log.Fatalf("listen tcp %s: %v", *listen, err)
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				c.Accepted.Add(1)
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					defer c.Closed.Add(1)
-					defer conn.Close()
-					buf := make([]byte, *readBuf)
-					if spec != nil {
-						serveRespond(conn, spec, buf, &c)
-						return
-					}
-					for {
-						n, err := conn.Read(buf)
-						c.Bytes.Add(uint64(n))
-						if err != nil {
-							return
-						}
-					}
-				}()
-			}
-		}()
+		ln = serveTCP(*listen, *readBuf, spec, &c, &wg)
 	}
 	if udpOn {
-		addr, err := net.ResolveUDPAddr("udp", *listen)
-		if err != nil {
-			log.Fatalf("resolve udp %s: %v", *listen, err)
-		}
-		uc, err = net.ListenUDP("udp", addr)
-		if err != nil {
-			log.Fatalf("listen udp %s: %v", *listen, err)
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			buf := make([]byte, 65536)
-			for {
-				n, _, err := uc.ReadFromUDP(buf)
-				if err != nil {
-					return
-				}
-				c.UDPPackets.Add(1)
-				c.UDPBytes.Add(uint64(n))
-			}
-		}()
+		uc = serveUDP(*listen, &c, &wg)
 	}
 
 	sig := make(chan os.Signal, 1)
@@ -309,65 +352,41 @@ func main() {
 		ticker = time.NewTicker(*interval)
 		tick = ticker.C
 	}
-	var prevBytes uint64
-	prevT := start
 	fmt.Fprintf(os.Stderr, "xdperf-sink listening on %s (%s)\n", *listen, *proto)
-	for {
-		select {
-		case now := <-tick:
-			b := c.Bytes.Load()
-			dt := now.Sub(prevT).Seconds()
-			gbps := float64(b-prevBytes) * 8 / dt / 1e9
-			// Closed first: a connection accepted and closed between the
-			// two loads must not make closed exceed accepted.
-			closed := c.Closed.Load()
-			accepted := c.Accepted.Load()
-			fmt.Printf("sink: accepted %d active %d closed %d | %.3f Gbps, %d bytes total", accepted, accepted-closed, closed, gbps, b)
-			if udpOn {
-				fmt.Printf(" | udp %d pkts %d bytes", c.UDPPackets.Load(), c.UDPBytes.Load())
-			}
-			if spec != nil {
-				fmt.Printf(" | %d responses %d bytes %d errors", c.Responses.Load(), c.RespBytes.Load(), c.Errors.Load())
-			}
-			fmt.Println()
-			prevBytes = b
-			prevT = now
-		case <-sig:
-			if ticker != nil {
-				ticker.Stop()
-			}
-			if ln != nil {
-				ln.Close()
-			}
-			if uc != nil {
-				uc.Close()
-			}
-			closed := c.Closed.Load() // before Accepted, see above
-			s := summary{
-				Proto:      *proto,
-				Listen:     *listen,
-				Accepted:   c.Accepted.Load(),
-				Closed:     closed,
-				Bytes:      c.Bytes.Load(),
-				UDPPackets: c.UDPPackets.Load(),
-				UDPBytes:   c.UDPBytes.Load(),
-				Responses:  c.Responses.Load(),
-				RespBytes:  c.RespBytes.Load(),
-				Errors:     c.Errors.Load(),
-				Seconds:    time.Since(start).Seconds(),
-			}
-			s.Active = s.Accepted - s.Closed
-			out, _ := json.Marshal(s)
-			fmt.Println(string(out))
-			if *xdpPassDev != "" {
-				detachXDPPass()
-			}
-			if *netkitFastpath != "" {
-				detachNetkitFastpath()
-			}
-			// Connections still open are not waited for: the summary is the
-			// state at signal time, which is what a test script wants.
-			os.Exit(0)
-		}
+	printStats(&c, start, tick, sig, udpOn, spec != nil)
+	if ticker != nil {
+		ticker.Stop()
 	}
+	if ln != nil {
+		ln.Close()
+	}
+	if uc != nil {
+		uc.Close()
+	}
+	closed := c.Closed.Load() // before Accepted, see printStats
+	s := summary{
+		Proto:      *proto,
+		Listen:     *listen,
+		Accepted:   c.Accepted.Load(),
+		Closed:     closed,
+		Bytes:      c.Bytes.Load(),
+		UDPPackets: c.UDPPackets.Load(),
+		UDPBytes:   c.UDPBytes.Load(),
+		Responses:  c.Responses.Load(),
+		RespBytes:  c.RespBytes.Load(),
+		Errors:     c.Errors.Load(),
+		Seconds:    time.Since(start).Seconds(),
+	}
+	s.Active = s.Accepted - s.Closed
+	out, _ := json.Marshal(s)
+	fmt.Println(string(out))
+	if *xdpPassDev != "" {
+		detachXDPPass()
+	}
+	if *netkitFastpath != "" {
+		detachNetkitFastpath()
+	}
+	// Connections still open are not waited for: the summary is the
+	// state at signal time, which is what a test script wants.
+	os.Exit(0)
 }
