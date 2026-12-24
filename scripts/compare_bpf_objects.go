@@ -8,10 +8,13 @@
 // Build both objects with the same toolchain, such as make bpf-gen. For each
 // program it compares the type, attach type, attach target, section, license
 // and every instruction's opcode, registers, offset, constant, call target
-// and subprogram name, and for each function start its BTF name, linkage
-// (global or static) and prototype; for each map the type, sizes, flags,
-// contents and BTF key and value types. Line info is not compared. It exits
-// 1 when anything differs.
+// and subprogram name, and the BTF of each function: name, linkage (global or
+// static), the full prototype and the declaration tags of its parameters.
+// For each map it compares the type, sizes, flags, pinning, NUMA node, extra
+// value, contents, inner map and the full BTF of the key and the value. BTF
+// is compared type by type, so renaming a parameter or a typedef counts as a
+// difference. Line info and CO-RE relocations are not compared. It exits 1
+// when anything differs.
 package main
 
 import (
@@ -80,7 +83,7 @@ func compareInstructions(a, b asm.Instructions) string {
 		x, y := a[i], b[i]
 		if x.OpCode != y.OpCode || x.Dst != y.Dst || x.Src != y.Src || x.Offset != y.Offset ||
 			x.Constant != y.Constant || x.Reference() != y.Reference() || x.Symbol() != y.Symbol() ||
-			funcSignature(x) != funcSignature(y) {
+			!reflect.DeepEqual(btf.FuncMetadata(&x), btf.FuncMetadata(&y)) {
 			if first < 0 {
 				first = i
 			}
@@ -93,27 +96,35 @@ func compareInstructions(a, b asm.Instructions) string {
 	msg := fmt.Sprintf("%d -> %d instructions, %d differ at the same index", len(a), len(b), count)
 	if first >= 0 {
 		msg += fmt.Sprintf("; first at %d: %v -> %v (new source: %v)", first, a[first], b[first], b[first].Source())
-		if fa, fb := funcSignature(a[first]), funcSignature(b[first]); fa != fb {
-			msg += fmt.Sprintf("; function %q -> %q", fa, fb)
+	}
+	for i := range min(len(a), len(b)) {
+		if !reflect.DeepEqual(btf.FuncMetadata(&a[i]), btf.FuncMetadata(&b[i])) {
+			msg += fmt.Sprintf("; function BTF at %d: %s -> %s", i, funcSignature(a[i]), funcSignature(b[i]))
+			break
 		}
 	}
 	return msg
 }
 
-// funcSignature is empty for an instruction that does not start a function.
-// The verifier checks a global function once, apart from its callers, and a
-// static one again for each call, so a linkage change alters verification
-// even when the instructions are the same.
+// funcSignature describes the BTF function that starts at ins for a message:
+// name, linkage, prototype, parameters and their tags, a few levels deep. It
+// returns "none" when ins starts no function. The verifier checks a global
+// function once, against the types of its prototype, and a static one again
+// for each call, so the function BTF matters even when the instructions are
+// the same.
 func funcSignature(ins asm.Instruction) string {
 	fn := btf.FuncMetadata(&ins)
 	if fn == nil {
-		return ""
+		return "none"
 	}
-	sig := fmt.Sprintf("%s %v %v", fn.Name, fn.Linkage, fn.Type)
+	sig := fmt.Sprintf("%s %v %10v", fn.Name, fn.Linkage, fn.Type)
 	if proto, ok := fn.Type.(*btf.FuncProto); ok {
 		for _, p := range proto.Params {
-			sig += fmt.Sprintf(" %s:%v", p.Name, p.Type)
+			sig += fmt.Sprintf(" %s:%10v", p.Name, p.Type)
 		}
+	}
+	if len(fn.ParamTags) > 0 {
+		sig += fmt.Sprintf(" tags:%v", fn.ParamTags)
 	}
 	return sig
 }
@@ -126,8 +137,10 @@ func compareMaps(a, b map[string]*ebpf.MapSpec) int {
 		case ma == nil || mb == nil:
 			fmt.Printf("map %s: only in one object\n", name)
 		case ma.Type != mb.Type || ma.KeySize != mb.KeySize || ma.ValueSize != mb.ValueSize ||
-			ma.MaxEntries != mb.MaxEntries || ma.Flags != mb.Flags || !reflect.DeepEqual(ma.Contents, mb.Contents) ||
-			fmt.Sprint(ma.Key) != fmt.Sprint(mb.Key) || fmt.Sprint(ma.Value) != fmt.Sprint(mb.Value):
+			ma.MaxEntries != mb.MaxEntries || ma.Flags != mb.Flags || ma.Pinning != mb.Pinning ||
+			ma.NumaNode != mb.NumaNode || ma.MapExtra != mb.MapExtra || !reflect.DeepEqual(ma.Contents, mb.Contents) ||
+			!reflect.DeepEqual(ma.InnerMap, mb.InnerMap) || !reflect.DeepEqual(ma.Key, mb.Key) ||
+			!reflect.DeepEqual(ma.Value, mb.Value):
 			fmt.Printf("map %s: differs\n", name)
 		default:
 			continue
