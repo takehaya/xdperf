@@ -109,33 +109,8 @@ func readManifest(data []byte) (manifest, error) {
 		return m, fmt.Errorf("incomplete manifest")
 	}
 	for _, t := range m.Types {
-		if !cIdentifier(t.C) {
-			return m, fmt.Errorf("invalid C type %q", t.C)
-		}
-		if t.Kind != "wire" && t.Kind != "internal" {
-			return m, fmt.Errorf("%s: explicit wire/internal kind required", t.C)
-		}
-		if (t.Kind == "wire" && t.Endian != "big" && t.Endian != "little") || (t.Kind == "internal" && t.Endian != "") {
-			return m, fmt.Errorf("%s: invalid endian policy", t.C)
-		}
-		for _, s := range []string{t.Go, t.Go + "Size", t.Go + "Align"} {
-			if err := add(s); err != nil {
-				return m, err
-			}
-		}
-		local := map[string]bool{"MarshalTo": true, "UnmarshalFrom": true}
-		cfields := map[string]bool{}
-		for _, f := range t.Fields {
-			if !cIdentifier(f.C) || !token.IsIdentifier(f.Go) || !token.IsExported(f.Go) || local[f.Go] || cfields[f.C] {
-				return m, fmt.Errorf("%s.%s: invalid or duplicate field", t.C, f.C)
-			}
-			local[f.Go] = true
-			cfields[f.C] = true
-			for _, suffix := range []string{"Offset", "Size"} {
-				if err := add(t.Go + f.Go + suffix); err != nil {
-					return m, err
-				}
-			}
+		if err := checkType(t, add); err != nil {
+			return m, err
 		}
 	}
 	for _, c := range m.Constants {
@@ -147,6 +122,37 @@ func readManifest(data []byte) (manifest, error) {
 		}
 	}
 	return m, nil
+}
+func checkType(t typeSpec, add func(string) error) error {
+	if !cIdentifier(t.C) {
+		return fmt.Errorf("invalid C type %q", t.C)
+	}
+	if t.Kind != "wire" && t.Kind != "internal" {
+		return fmt.Errorf("%s: explicit wire/internal kind required", t.C)
+	}
+	if (t.Kind == "wire" && t.Endian != "big" && t.Endian != "little") || (t.Kind == "internal" && t.Endian != "") {
+		return fmt.Errorf("%s: invalid endian policy", t.C)
+	}
+	for _, s := range []string{t.Go, t.Go + "Size", t.Go + "Align"} {
+		if err := add(s); err != nil {
+			return err
+		}
+	}
+	local := map[string]bool{"MarshalTo": true, "UnmarshalFrom": true}
+	cfields := map[string]bool{}
+	for _, f := range t.Fields {
+		if !cIdentifier(f.C) || !token.IsIdentifier(f.Go) || !token.IsExported(f.Go) || local[f.Go] || cfields[f.C] {
+			return fmt.Errorf("%s.%s: invalid or duplicate field", t.C, f.C)
+		}
+		local[f.Go] = true
+		cfields[f.C] = true
+		for _, suffix := range []string{"Offset", "Size"} {
+			if err := add(t.Go + f.Go + suffix); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 func cIdentifier(s string) bool {
 	if s == "" {
