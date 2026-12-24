@@ -587,12 +587,16 @@ sudo xdperf run --device eth0 --count 100 --debugmode 1
 #### `--infinite`
 
 Enable infinite mode. In this mode, packets are sent continuously, at maximum speed or at the times of the plugin's schedule when it returns one, until Ctrl-C (SIGINT) or SIGTERM stops the run at once.
+With TCP flow variants (TCP-only or mixed), the first signal starts a drain instead: packet variants, new TCP connections and new TCP data stop, and each open TCP flow is closed with FIN once its outstanding data is acknowledged.
+The run then ends by itself 2×RTO after the last flow closes.
+If flows are still open after 127 × RTO + 1 s (RTO is the largest `rto_ms`, 200 ms by default, so about 26 s), or a second signal arrives, the open flows are reset with RST and the run ends about 0.5 s later; a third signal ends it at once.
+Flows reset this way count as failed, so the run then exits with status 1.
 
 **Constraints:**
 - Requires `--send` mode (enabled by default)
 - Requires `--count` to specify the packet pool size when packet variants are present; rejected for TCP-only sets
 - Cannot be used with `--duration`
-- `--pps` is ignored when the plugin sets no schedule; a plugin schedule still applies and paces the run (and rejects `--pps`). TCP variants with `cps` still reject `--pps`
+- `--pps` is ignored when the plugin sets no schedule; a plugin schedule still applies and paces the run (and rejects `--pps`), but sets with TCP flow variants reject a schedule. TCP variants with `cps` still reject `--pps`
 - In TCP/mixed modes, exits early once all finite TCP flows complete; include an unlimited TCP flow (`bytes: "0"`, `rounds: 0`, or `connections: 0`) to run until SIGINT/SIGTERM
 
 ```shell
