@@ -762,6 +762,55 @@ static __noinline bool apply_csum_with_bpf_diff(struct xdp_md *ctx, struct check
     return true;
 }
 
+static __always_inline __u16 target_packet_len(struct diff_entry *diff, struct base_packet *base)
+{
+    __u16 target_len = diff->pkt_len;
+    if (target_len == 0)
+        target_len = base->len;
+    if (target_len > MAX_PACKET_SIZE)
+        target_len = MAX_PACKET_SIZE;
+    return target_len;
+}
+
+// __builtin_memcpy emits 64 byte-sized copies for a packet pointer.
+// Both sides are unaligned (base->data is at offset 4), so this only
+// loads on arches with efficient unaligned access (x86, arm64).
+static __always_inline void copy_min_packet(void *data, struct base_packet *base)
+{
+    __u64 *dst = data;
+    const __u64 *src = (const __u64 *)base->data;
+#pragma unroll
+    for (int i = 0; i < COPY_CHUNK_SIZE / 8; i++)
+        dst[i] = src[i];
+}
+
+// Intentionally continue on failures
+// Individual diff failures should not abort entire packet transmission.
+// NOTE: Do NOT use #pragma unroll - bounded loop is fine and reduces verifier states
+static __always_inline __u8 apply_diffs(struct xdp_md *ctx, struct diff_entry *diff, __u8 diff_count)
+{
+    __u8 diff_errors = 0;
+    for (int i = 0; i < MAX_DIFFS_PER_PACKET; i++) {
+        if (i >= diff_count)
+            break;
+        struct diff_value *dv = &diff->diffs[i];
+        if (dv->size == 2 && dv->offset != 0xFFFF) {
+            __u32 offset = dv->offset;
+            void *data = (void *)(long)ctx->data;
+            void *data_end = (void *)(long)ctx->data_end;
+            if (offset > MAX_PACKET_SIZE - 2 || data + offset + 2 > data_end) {
+                diff_errors++;
+                continue;
+            }
+            __builtin_memcpy(data + offset, dv->new_value, 2);
+        } else if (!apply_diff(ctx, dv)) {
+            DEBUG_PRINT("apply_diff failed at %d\n", i);
+            diff_errors++;
+        }
+    }
+    return diff_errors;
+}
+
 SEC("xdp")
 int xdp_tx(struct xdp_md *ctx)
 {
@@ -806,11 +855,7 @@ int xdp_tx(struct xdp_md *ctx)
     }
 
     // 4. Determine target packet length
-    __u16 target_len = diff->pkt_len;
-    if (target_len == 0)
-        target_len = base->len;
-    if (target_len > MAX_PACKET_SIZE)
-        target_len = MAX_PACKET_SIZE;
+    __u16 target_len = target_packet_len(diff, base);
     if (target_len < sizeof(struct ethhdr)) {
         DEBUG_PRINT("packet too small: %u\n", target_len);
         return XDP_ABORTED;
@@ -844,14 +889,7 @@ int xdp_tx(struct xdp_md *ctx)
     if (target_len == COPY_CHUNK_SIZE) {
         if (data + COPY_CHUNK_SIZE > data_end)
             return XDP_ABORTED;
-        // __builtin_memcpy emits 64 byte-sized copies for a packet pointer.
-        // Both sides are unaligned (base->data is at offset 4), so this only
-        // loads on arches with efficient unaligned access (x86, arm64).
-        __u64 *dst = data;
-        const __u64 *src = (const __u64 *)base->data;
-#pragma unroll
-        for (int i = 0; i < COPY_CHUNK_SIZE / 8; i++)
-            dst[i] = src[i];
+        copy_min_packet(data, base);
     } else if (copy_base_packet(ctx, base, target_len) < 0) {
         DEBUG_PRINT("copy_base_packet failed\n");
         return XDP_ABORTED;
@@ -884,29 +922,7 @@ int xdp_tx(struct xdp_md *ctx)
         diff_count = MAX_DIFFS_PER_PACKET;
 
     // Track diff errors for debugging (looked up later for stats)
-    __u8 diff_errors = 0;
-
-    // Intentionally continue on failures
-    // Individual diff failures should not abort entire packet transmission.
-    // NOTE: Do NOT use #pragma unroll - bounded loop is fine and reduces verifier states
-    for (int i = 0; i < MAX_DIFFS_PER_PACKET; i++) {
-        if (i >= diff_count)
-            break;
-        struct diff_value *dv = &diff->diffs[i];
-        if (dv->size == 2 && dv->offset != 0xFFFF) {
-            __u32 offset = dv->offset;
-            data = (void *)(long)ctx->data;
-            data_end = (void *)(long)ctx->data_end;
-            if (offset > MAX_PACKET_SIZE - 2 || data + offset + 2 > data_end) {
-                diff_errors++;
-                continue;
-            }
-            __builtin_memcpy(data + offset, dv->new_value, 2);
-        } else if (!apply_diff(ctx, dv)) {
-            DEBUG_PRINT("apply_diff failed at %d\n", i);
-            diff_errors++;
-        }
-    }
+    __u8 diff_errors = apply_diffs(ctx, diff, diff_count);
 
     // Refresh pointers after apply_diff calls (bpf_xdp_store_bytes may invalidate them)
     data = (void *)(long)ctx->data;
