@@ -29,7 +29,7 @@
 |---|---|---|
 | [examples/tx-schedule](../../examples/tx-schedule/) | Linux 1台 | 送信の形が正しいか。CI でも実行する |
 | [scripts/bench_pacing.sh](scripts/bench_pacing.sh) | 直結した2台 | 実 NIC での精度と、`--pps` の上限 |
-| `xdperf-gap` を直接使う | 任意 | 自作の `schedule` の確認 |
+| `xdperf check timing` を直接使う | 任意 | 自作の `schedule` の確認 |
 
 veth の結果はソフトウェア時刻によるもので、CPU の混雑にも左右される。精度の値としては使わない。
 
@@ -67,19 +67,19 @@ sudo RX_HOST=rx.example TX_DEV=eth1 RX_DEV=eth1 DST_MAC=02:00:00:00:00:02 \
 | `TESTS` | `gap rate` | 実行する測定 |
 | `ROUNDS` | `3` | 各条件での測定回数。ばらつきを示す場合は 5 以上にする |
 | `CPU_MODE` | `auto` | `xdperf --cpu-mode` に渡す値 |
-| `GAP_CLOCK` | `auto` | `gap` で `xdperf-gap -clock` に渡す値。表の下の注を参照 |
+| `GAP_CLOCK` | `auto` | `gap` で `xdperf check timing --clock` に渡す値。表の下の注を参照 |
 | `GAP_PPS`、`GAP_WORKERS` | スクリプト参照 | 間隔の測定条件。`GAP_PPS` は 10^9 を割り切る値にする |
 | `PATTERN_PPS` | `100000` | バーストとポアソンの平均レート |
 | `RATE_PPS`、`RATE_WORKERS` | スクリプト参照 | レートの上限を調べるための測定条件 |
 | `KEEP_RAW` | `1` | 全パケットの到着時刻を `raw/` に保存する |
 | `RX_SSH` | `ssh -o BatchMode=yes` | 受信側に接続するコマンド。踏み台や ControlMaster を使うときに変更する |
 | `RX_SUDO` | `sudo -n` | 受信側で root として実行するコマンドの先頭に付ける文字列 |
-| `RX_DIR` | `/tmp` | 受信側で `xdperf-gap` と一時ファイルを置くディレクトリ |
+| `RX_DIR` | `/tmp` | 受信側で `xdperf` の写しと一時ファイルを置くディレクトリ |
 
-`GAP_CLOCK=auto` の場合、NIC が受信時刻の設定を受け付けると、`xdperf-gap` は `hw` を選ぶ。
+`GAP_CLOCK=auto` の場合、NIC が受信時刻の設定を受け付けると、`xdperf check timing` は `hw` を選ぶ。
 ドライバによっては、設定を受け付けても XDP に受信時刻を渡さない。
 その場合、全パケットが `missing_ts` に計上され、`arrived` は 0、`status` は `lost` になる。
-このとき、`xdperf-gap` は `logs/xdperf-gap.log` に警告を出す。警告が出たら `GAP_CLOCK=sw` で測り直す。
+このとき、`xdperf check timing` は `logs/xdperf-gap.log` に警告を出す。警告が出たら `GAP_CLOCK=sw` で測り直す。
 
 `rate` では、測定対象のリンクに最大レートでパケットを送信する。
 受信側では宛先ポートが UDP 5678 番のパケットだけを破棄し、ほかの通信は通す。
@@ -121,36 +121,36 @@ NIC の受信時刻の設定は測定中だけ変更し、終了時に元に戻�
 
 ## 自作のスケジュールを確かめる
 
-受信側で `xdperf-gap` を起動してからパケットを送信する。
-`xdperf-gap` は受信を開始すると `ready <clock>` を1行出力する。`-count` で指定した数のパケットが届くと、`ready` の次の行に CSV を1行出力して終了する。
+受信側で `xdperf check timing` を起動してからパケットを送信する。
+`xdperf check timing` は受信を開始すると `ready <clock>` を1行出力する。`--count` で指定した数のパケットが届くと、`ready` の次の行に CSV を1行出力して終了する。
 
 ```bash
-xdperf-gap -header
-sudo xdperf-gap -dev eth1 -count 100000 \
-  -schedule '{"pattern": "burst", "burst_size": 32, "gap_ns": 1000, "idle_ns": 500000}'
+xdperf check timing --header
+sudo xdperf check timing --device eth1 --count 100000 \
+  --schedule '{"pattern": "burst", "burst_size": 32, "gap_ns": 1000, "idle_ns": 500000}'
 ```
 
-`-schedule` には `simpleudp.go` の `schedule` と同じ JSON を渡す。
+`--schedule` には `simpleudp.go` の `schedule` と同じ JSON を渡す。
 `gaps_ns` を直接返すプラグインを使う場合は、`{"pattern": "gaps", "gaps_ns": [...]}` を渡す。
-自分で集計する場合は、`-raw <file>` で全パケットの到着時刻を保存する。
+自分で集計する場合は、`--raw <file>` で全パケットの到着時刻を保存する。
 
-`xdperf-gap` が記録するのは、VLAN タグも IP オプションもない IPv4/UDP パケットのうち、宛先ポートが `-port` で指定したポート（既定は 5678）と一致するものだけである。
-`xdperf-gap` は記録したパケットを破棄し、ほかのパケットは通す。
+`xdperf check timing` が記録するのは、VLAN タグも IP オプションもない IPv4/UDP パケットのうち、宛先ポートが `--port` で指定したポート（既定は 5678）と一致するものだけである。
+`xdperf check timing` は記録したパケットを破棄し、ほかのパケットは通す。
 
-`xdperf-gap` は、`-count` で指定した数のパケットが届いたとき、標準入力から1行読み込んだとき、標準入力の終端に達したとき、または SIGINT、SIGTERM、SIGHUP、SIGQUIT のいずれかを受けたときに終了する。
-スクリプト内で `&` を付けて起動した場合や `nohup` で起動した場合は、標準入力が `/dev/null` になるため、`xdperf-gap` は起動直後に終了する。
-バックグラウンドで動かすときは、標準入力を開いたまま `xdperf-gap` に渡し、停止するときに閉じる。bash では次のように書ける。
+`xdperf check timing` は、`--count` で指定した数のパケットが届いたとき、標準入力から1行読み込んだとき、標準入力の終端に達したとき、または SIGINT、SIGTERM、SIGHUP、SIGQUIT のいずれかを受けたときに終了する。
+スクリプト内で `&` を付けて起動した場合や `nohup` で起動した場合は、標準入力が `/dev/null` になるため、`xdperf check timing` は起動直後に終了する。
+バックグラウンドで動かすときは、標準入力を開いたまま `xdperf check timing` に渡し、停止するときに閉じる。bash では次のように書ける。
 
 ```bash
-exec 3> >(exec sudo xdperf-gap -dev eth1 -count 100000 -schedule "$SCHEDULE" > gap.out)
+exec 3> >(exec sudo xdperf check timing --device eth1 --count 100000 --schedule "$SCHEDULE" > gap.out)
 GAP_PID=$!
 # ここで送信する
-exec 3>&-   # 標準入力を閉じて停止する。-count で指定した数のパケットが届いていれば、xdperf-gap はすでに終了している
+exec 3>&-   # 標準入力を閉じて停止する。--count で指定した数のパケットが届いていれば、xdperf check timing はすでに終了している
 wait "$GAP_PID"   # 終了を待ってから gap.out を読む
 ```
 
-`-drop-only` を指定すると、`xdperf-gap` は対象のパケットを記録も計数もせずに破棄する。
-この場合、パケット数が `-count` の指定値に達しても停止しないため、`-drop-only` と `-count` は併用できない。
+`--drop-only` を指定すると、`xdperf check timing` は対象のパケットを記録も計数もせずに破棄する。
+この場合、パケット数が `--count` の指定値に達しても停止しないため、`--drop-only` と `--count` は併用できない。
 
 ## 測定例：ConnectX-7、VM 2台
 

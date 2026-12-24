@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-// Receiver of cmd/xdperf-gap: records the arrival time of IPv4/UDP packets to one
+// Receiver of "xdperf check timing": records the arrival time of IPv4/UDP packets to one
 // destination port, then drops them. Everything else (SSH, ARP, ...) passes.
 #include <linux/bpf.h>
 #include <linux/if_ether.h>

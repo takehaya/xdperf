@@ -20,7 +20,7 @@ const MaxDiffEntries uint32 = 131072
 // src/xdp_pace.h.
 const MaxPaceGaps uint32 = 131072
 
-// MaxGapRecords bounds the arrivals kept by xdperf-gap. Must match
+// MaxGapRecords bounds the arrivals kept by "xdperf check timing". Must match
 // MAX_GAP_RECORDS in src/xdp_gap.c.
 const MaxGapRecords = 1 << 22
 

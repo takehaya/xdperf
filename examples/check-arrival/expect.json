@@ -1,0 +1,26 @@
+{
+  "key": {"offset": 34, "length": 2},
+  "bytes": [
+    {"name": "IPv4 TTL", "offset": 22, "hex": "3f"},
+    {"name": "IPv4 destination", "offset": 30, "hex": "0a 00 09 09"},
+    {"name": "UDP destination port", "offset": 36, "hex": "27 11"}
+  ],
+  "flows": [
+    {"name": "sport-2000", "key": "07d0", "at": ["x"], "count": 100},
+    {"name": "sport-2001", "key": "07d1", "at": ["x"], "count": 100},
+    {"name": "sport-2002", "key": "07d2", "at": ["x"], "count": 100},
+    {"name": "sport-2003", "key": "07d3", "at": ["x"], "count": 100},
+    {"name": "sport-2004", "key": "07d4", "at": ["x"], "count": 100},
+    {"name": "sport-2005", "key": "07d5", "at": ["x"], "count": 100},
+    {"name": "sport-2006", "key": "07d6", "at": ["x"], "count": 100},
+    {"name": "sport-2007", "key": "07d7", "at": ["x"], "count": 100},
+    {"name": "sport-2008", "key": "07d8", "at": ["y"], "count": 100},
+    {"name": "sport-2009", "key": "07d9", "at": ["y"], "count": 100},
+    {"name": "sport-2010", "key": "07da", "at": ["y"], "count": 100},
+    {"name": "sport-2011", "key": "07db", "at": ["y"], "count": 100},
+    {"name": "sport-2012", "key": "07dc", "at": ["y"], "count": 100},
+    {"name": "sport-2013", "key": "07dd", "at": ["y"], "count": 100},
+    {"name": "sport-2014", "key": "07de", "at": ["y"], "count": 100},
+    {"name": "sport-2015", "key": "07df", "at": ["y"], "count": 100}
+  ]
+}

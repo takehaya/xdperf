@@ -13,7 +13,7 @@ that links to the Japanese page.
 
 ## Part 1: Usage
 
-- [CLI options reference](docs/cli.md) | Options of `run` and `probe`, environment variables, send and receive modes
+- [CLI options reference](docs/cli.md) | Options of `run`, `probe` and `check`, environment variables, send and receive modes
 - [TCP stream transmission](docs/en/tcp_stream.md) | Open TCP connections from XDP with `tcpflow.go`, the XDP responder, repeated connections and request/response exchanges
 - [Mixing packets and TCP flows](docs/en/mixed_variants.md) | The `mixed.go` sample, writing the SDK response, TCP templates, tunnels and end conditions
 - [OTLP metrics](docs/en/otlp_metrics.md) | Sending statistics to an OpenTelemetry Collector, the metrics, and a Prometheus and Grafana pipeline | see: docs/cli.md

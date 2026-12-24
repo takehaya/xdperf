@@ -7,7 +7,7 @@ import (
 )
 
 // LoadGapReceiver loads the programs and maps named by the tags of objs from the
-// xdperf-gap receiver. hwIfindex binds the programs to a device, which
+// "xdperf check timing" receiver. hwIfindex binds the programs to a device, which
 // xdp_gap_hw needs to read NIC timestamps; 0 loads them unbound.
 func LoadGapReceiver(objs any, port uint16, record bool, hwIfindex int) error {
 	spec, err := LoadGap()

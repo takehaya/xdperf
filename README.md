@@ -27,11 +27,12 @@ curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/instal
 ## Usage
 ### Commands
 
-xdperf has two main commands
+xdperf has three main commands
 | Command | Description |
 |---------|-------------|
 | `run` | Run the traffic generator (send or receive mode) |
 | `probe` | Probe XDP capabilities of a network device |
+| `check` | Compare what arrived with what was meant to be sent (`timing`, `arrival`) |
 
 ### Basic Syntax
 
@@ -41,6 +42,10 @@ sudo xdperf run --device <interface> [options]
 
 # Probe XDP support
 sudo xdperf probe --device <interface> [--json]
+
+# Check on the receiving side
+sudo xdperf check timing --device <interface> --count <packets> --schedule <JSON>
+xdperf check arrival --expect <file> --capture <name>=<pcap file> [--capture ...]
 ```
 
 By default, `simpleudp.tinygo` plugin is used (installed at `/usr/local/share/xdperf/plugins`).

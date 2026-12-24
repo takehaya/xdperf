@@ -47,7 +47,8 @@ Always run teardown after a failed test as well.
 | [simpleudp-no-rx-attach](simpleudp-no-rx-attach/) | Negative case: without peer XDP attach (and GRO off) packets are silently dropped; with GRO on they arrive |
 | [simpleudp-xdp-generic](simpleudp-xdp-generic/) | Forced generic (SKB) mode via `--xdp-mode generic` on both sides. Verifies the attach mode and end-to-end delivery |
 | [simpleudp-split-rx](simpleudp-split-rx/) | One process with `--rx-device`: TX on one veth, forwarded by a middle "DUT" netns, counted by `xdp_rx` on a second veth |
-| [tx-schedule](tx-schedule/) | Departure times with `--pps`, bursts and Poisson arrivals. Verifies the arrival gaps recorded by `xdperf-gap` |
+| [tx-schedule](tx-schedule/) | Departure times with `--pps`, bursts and Poisson arrivals. Verifies the arrival gaps recorded by `xdperf check timing` |
+| [check-arrival](check-arrival/) | 16 flows through a forwarding DUT to two receivers, compared with `xdperf check arrival`. With the DUT's two destinations exchanged every count still matches, and only the arrival level reports it. SKIPs without `tcpdump` |
 | [srv6](srv6/) | SRv6 (RFC 8754) traffic via the srv6.go plugin, all three encapsulation modes (`l3vpn_ipv4`/`l2vpn_eth`/`ipv6`). Verifies rx counter == packets sent per mode |
 | [tcpstream](tcpstream/) | `xdperf run --plugin tcpflow.go` (XDP-implemented TCP client) streaming into `xdperf-sink` (kernel TCP) and into `xdperf run --tcp-server` (XDP responder) over IPv4, IPv6 and both with an 802.1Q tag, plus `socat` (kernel TCP) into the XDP responder. Verifies sender `bytes_acked` == receiver bytes and connection counts |
 | [mixed](mixed/README.md) | Weighted DNS-style UDP packets and unequal TCP byte targets, with TCP flow CSV and UDP echo verification |

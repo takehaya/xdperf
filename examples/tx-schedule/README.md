@@ -1,7 +1,7 @@
 # tx-schedule — departure times over veth
 
 Checks that packets leave when they should. Each case sends 2000 packets, and
-`xdperf-gap` in the receiver netns records when each one arrives.
+`xdperf check timing` in the receiver netns records when each one arrives.
 
 | Case | Sent as | Expected |
 |------|---------|----------|
