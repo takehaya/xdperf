@@ -50,7 +50,9 @@ type GeneratorRequest struct {
 	// the last element is the final segment. Stored reversed in the SRH per
 	// RFC 8754 (Segment List[0] holds the final segment). 1..127 IPv6 addresses
 	// (the 8-bit Hdr Ext Len limit).
-	Segments []string `json:"segments" default:"[\"2001:db8:100::1\"]"`
+	// go-defaults splits the text in brackets on commas and keeps each item
+	// verbatim, so slice defaults are written without quotes.
+	Segments []string `json:"segments" default:"[2001:db8:100::1]"`
 	// 16-bit SRH tag sweep range.
 	SRHTagStart uint16 `json:"srh_tag_start" default:"0"`
 	SRHTagEnd   uint16 `json:"srh_tag_end" default:"0"`
