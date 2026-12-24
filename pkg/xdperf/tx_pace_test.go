@@ -111,6 +111,8 @@ type fakeGate struct {
 	calls  int
 	inCall time.Duration
 	sent   []time.Duration
+
+	maxLate time.Duration
 }
 
 const (
@@ -124,18 +126,23 @@ func (g *fakeGate) run() error {
 	time.Sleep(fakeEntry)
 	g.stop.Store(false) // signals before the loop are lost
 	for !g.stop.Load() {
-		time.Sleep(fakeIteration)
-		g.mu.Lock()
-		if now := time.Since(g.start); g.remaining > 0 && now >= g.next {
-			g.sent = append(g.sent, now)
-			g.next += g.gap
-			g.remaining--
-		}
-		g.mu.Unlock()
+		g.iterate()
 	}
 	time.Sleep(fakeEntry)
 	g.inCall += time.Since(entered)
 	return nil
+}
+
+func (g *fakeGate) iterate() {
+	time.Sleep(fakeIteration)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if now := time.Since(g.start); g.remaining > 0 && now >= g.next {
+		g.sent = append(g.sent, now)
+		g.maxLate = max(g.maxLate, now-g.next)
+		g.next += g.gap
+		g.remaining--
+	}
 }
 
 func (g *fakeGate) worker() *pacedWorker {
@@ -423,5 +430,304 @@ func TestPaceKeeper(t *testing.T) {
 		if inside.Load() {
 			t.Fatal("keeper did not leave its call when the run ended")
 		}
+	})
+}
+
+// fakeDispatcher models the kernel's XDP dispatcher: a change of its program
+// list holds the mutex for a grace period, which needs every call that is
+// running at that moment to leave its loop once.
+type fakeDispatcher struct {
+	mutex chan struct{} // serves its waiters in order
+
+	mu      sync.Mutex // guards the fields below
+	users   int
+	emptied int // times the last user left
+	readers map[chan struct{}]struct{}
+}
+
+const fakeGrace = 5 * time.Millisecond
+
+func newFakeDispatcher() *fakeDispatcher {
+	return &fakeDispatcher{mutex: make(chan struct{}, 1), readers: make(map[chan struct{}]struct{})}
+}
+
+func (d *fakeDispatcher) gracePeriod() {
+	d.mu.Lock()
+	var running []chan struct{}
+	for r := range d.readers {
+		running = append(running, r)
+	}
+	d.mu.Unlock()
+	for _, r := range running {
+		<-r
+	}
+	time.Sleep(fakeGrace)
+}
+
+// foreignUpdate is an attach or detach by someone else.
+func (d *fakeDispatcher) foreignUpdate() {
+	d.mutex <- struct{}{}
+	d.gracePeriod()
+	<-d.mutex
+}
+
+func (d *fakeDispatcher) change(delta int) {
+	d.mutex <- struct{}{}
+	d.mu.Lock()
+	before := d.users
+	d.users += delta
+	after := d.users
+	if after == 0 {
+		d.emptied++
+	}
+	d.mu.Unlock()
+	if before == 0 || after == 0 {
+		d.gracePeriod()
+	}
+	<-d.mutex
+}
+
+// call models BPF_PROG_RUN: a signal that arrives while the call waits for the
+// mutex ends the loop after its first iteration.
+func (d *fakeDispatcher) call(stop *atomic.Bool, iterate func()) error {
+	stop.Store(false)
+	d.change(1)
+	reader := make(chan struct{})
+	d.mu.Lock()
+	d.readers[reader] = struct{}{}
+	d.mu.Unlock()
+	for {
+		iterate()
+		if stop.Load() {
+			break
+		}
+	}
+	d.mu.Lock()
+	delete(d.readers, reader)
+	d.mu.Unlock()
+	close(reader)
+	d.change(-1)
+	return nil
+}
+
+type fakeFlow struct {
+	gap   time.Duration
+	count uint64
+}
+
+type fakeRunResult struct {
+	maxLate   time.Duration
+	reactions int
+	emptied   int
+}
+
+// runFakeWorkers runs one worker per flow on a shared dispatcher, with the
+// keeper and, if wanted, the watchdog. disturb runs beside them.
+func runFakeWorkers(t *testing.T, flows []fakeFlow, watchdog bool, disturb func(*fakeDispatcher)) fakeRunResult {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	d := newFakeDispatcher()
+	var helpers, workers sync.WaitGroup
+	k := newPaceKeeper()
+	var keeperStop atomic.Bool
+	helpers.Go(func() {
+		_ = k.loop(ctx, func() error {
+			return d.call(&keeperStop, func() { time.Sleep(fakeIteration) })
+		}, func() { keeperStop.Store(true) })
+	})
+
+	var live atomic.Int32
+	epoch, start := time.Now(), time.Now().Add(startDelay)
+	calls := make([]pacedCall, len(flows))
+	gates := make([]*fakeGate, len(flows))
+	for i, f := range flows {
+		// The workers' departures interleave, as with --pps.
+		g := &fakeGate{start: start, next: f.gap * time.Duration(i) / time.Duration(len(flows)), gap: f.gap, remaining: f.count}
+		gates[i] = g
+		w := g.worker()
+		w.run = func() error { return d.call(&g.stop, g.iterate) }
+		w.renewEvery, w.epoch, w.phase = time.Second, epoch, time.Second*time.Duration(i)/time.Duration(len(flows))
+		w.live, w.cover, w.call = &live, k.cover, &calls[i]
+		workers.Go(func() {
+			if err := w.loop(ctx); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	var res fakeRunResult
+	if watchdog {
+		wd := paceWatchdog{
+			calls: calls,
+			cover: k.cover,
+			sample: func(samples []paceSample) error {
+				for i, g := range gates {
+					g.mu.Lock()
+					samples[i] = paceSample{wait: g.next - time.Since(g.start), sent: uint64(len(g.sent)), pending: g.remaining > 0}
+					g.mu.Unlock()
+				}
+				return nil
+			},
+			fired: func(int, time.Duration) { res.reactions++ },
+		}
+		helpers.Go(func() { _ = wd.loop(ctx) })
+	}
+	if disturb != nil {
+		workers.Go(func() { disturb(d) })
+	}
+	workers.Wait()
+	res.emptied = d.emptied // by the end of the run at the latest
+	cancel()
+	helpers.Wait()
+	for i, g := range gates {
+		if uint64(len(g.sent)) != flows[i].count {
+			t.Errorf("worker %d sent %d packets, want %d", i, len(g.sent), flows[i].count)
+		}
+		res.maxLate = max(res.maxLate, g.maxLate)
+	}
+	return res
+}
+
+// A foreign dispatcher update must not stop a worker until the last of the
+// others renews its call.
+func TestPaceWatchdogBoundsForeignUpdate(t *testing.T) {
+	flows := slices.Repeat([]fakeFlow{{gap: 4 * time.Millisecond, count: 550}}, 4) // 2.2 s
+	limit := paceStallAfter + 3*paceStallPoll + paceCoverLead + 2*fakeGrace
+	for _, tt := range []struct {
+		name      string
+		pauses    []time.Duration // before each update
+		limit     time.Duration
+		reactions int
+	}{
+		{"one update", []time.Duration{0}, limit, 1},
+		// The second update is next in line for the mutex: it waits for the
+		// keeper's call, and the workers wait outside.
+		{"detach at once", []time.Duration{0, 0}, limit + paceCoverHold, 1},
+		// The workers are back in their calls: one of them gets stuck again.
+		{"detach a little later", []time.Duration{0, 50 * time.Millisecond}, limit, 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			// Just after worker 0 renewed: the next to renew is worker 1 at 1.25 s,
+			// and worker 0 is the last, at 2 s.
+			disturb := func(d *fakeDispatcher) {
+				time.Sleep(1050 * time.Millisecond)
+				for _, pause := range tt.pauses {
+					time.Sleep(pause)
+					d.foreignUpdate()
+				}
+			}
+			synctest.Test(t, func(t *testing.T) {
+				if res := runFakeWorkers(t, flows, false, disturb); res.maxLate < 700*time.Millisecond {
+					t.Errorf("without the watchdog the longest delay is %v; the model does not show the problem", res.maxLate)
+				}
+			})
+			synctest.Test(t, func(t *testing.T) {
+				res := runFakeWorkers(t, flows, true, disturb)
+				if res.maxLate > tt.limit {
+					t.Errorf("a packet was %v late, want at most %v", res.maxLate, tt.limit)
+				}
+				if res.reactions != tt.reactions {
+					t.Errorf("%d reactions, want %d", res.reactions, tt.reactions)
+				}
+				// The keeper holds the program in the dispatcher until the run ends.
+				if res.emptied != 1 {
+					t.Errorf("the dispatcher was emptied %d times, want once", res.emptied)
+				}
+			})
+		})
+	}
+}
+
+func TestPaceWatchdogStaysQuiet(t *testing.T) {
+	steady := fakeFlow{gap: 5 * time.Millisecond, count: 400} // 2 s, always inside a call
+	for _, tt := range []struct {
+		name  string
+		other fakeFlow
+	}{
+		{"steady", steady},
+		{"overload", fakeFlow{gap: fakeIteration / 2, count: 100_000}}, // needs twice the time
+		{"long sleeps", fakeFlow{gap: 700 * time.Millisecond, count: 3}},
+		{"finished early", fakeFlow{gap: 5 * time.Millisecond, count: 100}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				if res := runFakeWorkers(t, []fakeFlow{steady, tt.other}, true, nil); res.reactions != 0 {
+					t.Fatalf("%d reactions, want none", res.reactions)
+				}
+			})
+		})
+	}
+}
+
+// watchFake runs the watchdog on given samples and returns the reactions and
+// how often each of two calls was ended.
+func watchFake(t *testing.T, d time.Duration, sample func([]paceSample) error, inside [2]bool) (reactions int, ended [2]int) {
+	ctx, cancel := context.WithTimeout(t.Context(), d)
+	defer cancel()
+	calls := make([]pacedCall, 2)
+	for i := range calls {
+		if inside[i] {
+			end := context.CancelFunc(func() { ended[i]++ })
+			calls[i].end.Store(&end)
+		}
+	}
+	wd := paceWatchdog{calls: calls, sample: sample, fired: func(int, time.Duration) { reactions++ }}
+	if err := wd.loop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return reactions, ended
+}
+
+func TestPaceWatchdogReactions(t *testing.T) {
+	stuck := paceSample{wait: -time.Millisecond, pending: true}
+	idle := paceSample{wait: time.Millisecond, pending: true}
+	oneStuck := func(s []paceSample) error { s[0], s[1] = stuck, idle; return nil }
+
+	t.Run("rate limit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			reactions, ended := watchFake(t, time.Second, oneStuck, [2]bool{true, true})
+			if limit := int(time.Second / paceStallEvery); reactions < 2 || reactions > limit {
+				t.Errorf("%d reactions in a second, want 2 to %d", reactions, limit)
+			}
+			// The stuck worker is not signalled: it would leave the call it enters.
+			if ended[0] != 0 || ended[1] != reactions {
+				t.Errorf("ended the calls %v times in %d reactions", ended, reactions)
+			}
+		})
+	})
+	t.Run("nobody to end", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			if reactions, _ := watchFake(t, time.Second, oneStuck, [2]bool{true, false}); reactions != 0 {
+				t.Errorf("%d reactions without another call, want none", reactions)
+			}
+		})
+	})
+	t.Run("host stall", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			// The watchdog itself stands still for 200 ms, and the first thing it
+			// sees is a worker that has not caught up yet.
+			polls := 0
+			reactions, _ := watchFake(t, time.Second, func(s []paceSample) error {
+				s[0], s[1] = idle, idle
+				if polls++; polls == 10 {
+					time.Sleep(200 * time.Millisecond)
+					s[0] = stuck
+				}
+				return nil
+			}, [2]bool{true, true})
+			if reactions != 0 {
+				t.Errorf("%d reactions after a host stall, want none", reactions)
+			}
+		})
+	})
+	t.Run("error", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			failure := errors.New("failed")
+			wd := paceWatchdog{calls: make([]pacedCall, 2), sample: func([]paceSample) error { return failure }}
+			if err := wd.loop(t.Context()); !errors.Is(err, failure) {
+				t.Errorf("error = %v", err)
+			}
+		})
 	})
 }

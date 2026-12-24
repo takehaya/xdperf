@@ -46,11 +46,13 @@ type Xdperf struct {
 	summary         *runSummary
 	cpus            []int // resolved CPU list for workers
 
-	pacing      *txPacing // nil sends at maximum speed
-	pacingStart uint64    // CLOCK_MONOTONIC ns of schedule zero
-	pacingEpoch time.Time // reference for the times at which workers renew their calls
-	paceKeeper  *paceKeeper
-	paceLive    atomic.Int32 // paced workers inside a BPF_PROG_RUN call
+	pacing        *txPacing // nil sends at maximum speed
+	pacingStart   uint64    // CLOCK_MONOTONIC ns of schedule zero
+	pacingEpoch   time.Time // reference for the times at which workers renew their calls
+	paceKeeper    *paceKeeper
+	paceLive      atomic.Int32  // paced workers inside a BPF_PROG_RUN call
+	paceCalls     []pacedCall   // current call of each paced worker
+	paceReactions atomic.Uint64 // see paceWatchdog
 
 	initialPacketLen uint16 // zero keeps the default live-frame length
 }
@@ -588,7 +590,7 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	var once sync.Once
 	var firstErr error
 
-	waitKeeper := func() {}
+	waitKeeper, waitWatchdog := func() {}, func() {}
 	if x.pacing != nil {
 		if err := x.startPacing(); err != nil {
 			return err
@@ -597,6 +599,8 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		x.paceCalls = make([]pacedCall, len(x.cpus))
+		waitWatchdog = x.startPaceWatchdog(ctx)
 	}
 	for slot, cpu := range x.cpus {
 		plan := calculatePacketBatchPlan(x.cfg, slot)
@@ -645,6 +649,7 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	}
 	cancel()
 	wg.Wait()
+	waitWatchdog()
 	waitKeeper()
 
 	if x.summary != nil && rxLink != nil {
@@ -667,7 +672,7 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 		}
 		x.Logger.Info("TX schedule accuracy at release",
 			zap.Uint64("packets", s.Packets), zap.Float64("late_mean_ns", s.LateMeanNS), zap.Uint64("late_max_ns", s.LateMaxNS),
-			zap.Bool("late_overflow", s.LateOverflow))
+			zap.Bool("late_overflow", s.LateOverflow), zap.Uint64("stall_reactions", s.StallReactions))
 		if x.summary != nil {
 			x.summary.Pacing = s
 		}
