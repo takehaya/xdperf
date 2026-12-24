@@ -240,60 +240,74 @@ func extract(spec *btf.Spec, m manifest) (schema, error) {
 		s.Constants = append(s.Constants, constant{c.Go, int64(int32(v))})
 	}
 	for i, t := range m.Types {
-		var st *btf.Struct
-		if err := spec.TypeByName(t.C, &st); err != nil {
-			return s, fmt.Errorf("%s retention: %w", t.C, err)
-		}
-		align, ok := values[fmt.Sprintf("xd_a%d", i)]
-		if !ok || align == 0 {
-			return s, fmt.Errorf("%s: missing alignment", t.C)
-		}
-		r := record{C: t.C, Go: t.Go, Kind: t.Kind, Endian: t.Endian, Size: st.Size, Align: uint32(align)}
-		if len(st.Members) != len(t.Fields) {
-			return s, fmt.Errorf("%s: manifest must name all %d fields", t.C, len(st.Members))
-		}
-		var end uint32
-		for j, mem := range st.Members {
-			path := t.C + "." + mem.Name
-			if mem.Name != t.Fields[j].C || mem.Name == "" {
-				return s, fmt.Errorf("%s: field order/name differs from manifest", path)
-			}
-			if mem.BitfieldSize != 0 || mem.Offset%8 != 0 {
-				return s, fmt.Errorf("%s: bitfield unsupported", path)
-			}
-			typ := mem.Type
-			var count uint32
-			if a, ok := btf.UnderlyingType(typ).(*btf.Array); ok {
-				if a.Nelems == 0 {
-					return s, fmt.Errorf("%s: flexible array unsupported", path)
-				}
-				count = a.Nelems
-				typ = a.Type
-			}
-			n, err := integer(typ)
-			if err != nil {
-				return s, fmt.Errorf("%s: %w", path, err)
-			}
-			size := uint64(n.Size)
-			if count > 0 {
-				size *= uint64(count)
-			}
-			off := uint32(mem.Offset / 8)
-			if size > uint64(st.Size) || uint64(off)+size > uint64(st.Size) || off < end {
-				return s, fmt.Errorf("%s: invalid bounds", path)
-			}
-			if t.Kind == "wire" && off != end {
-				return s, fmt.Errorf("%s: implicit wire padding", path)
-			}
-			r.Fields = append(r.Fields, field{mem.Name, t.Fields[j].Go, off, uint32(size), n.Size, count, n.Encoding == btf.Signed})
-			end = off + uint32(size)
-		}
-		if t.Kind == "wire" && end != st.Size {
-			return s, fmt.Errorf("%s: implicit wire tail padding", t.C)
+		r, err := extractRecord(spec, t, values, i)
+		if err != nil {
+			return s, err
 		}
 		s.Records = append(s.Records, r)
 	}
 	return s, nil
+}
+func extractRecord(spec *btf.Spec, t typeSpec, values map[string]uint64, i int) (record, error) {
+	var st *btf.Struct
+	if err := spec.TypeByName(t.C, &st); err != nil {
+		return record{}, fmt.Errorf("%s retention: %w", t.C, err)
+	}
+	align, ok := values[fmt.Sprintf("xd_a%d", i)]
+	if !ok || align == 0 {
+		return record{}, fmt.Errorf("%s: missing alignment", t.C)
+	}
+	r := record{C: t.C, Go: t.Go, Kind: t.Kind, Endian: t.Endian, Size: st.Size, Align: uint32(align)}
+	if len(st.Members) != len(t.Fields) {
+		return record{}, fmt.Errorf("%s: manifest must name all %d fields", t.C, len(st.Members))
+	}
+	var end uint32
+	for j, mem := range st.Members {
+		f, err := extractField(t, t.Fields[j], mem, st.Size, end)
+		if err != nil {
+			return record{}, err
+		}
+		r.Fields = append(r.Fields, f)
+		end = f.Offset + f.Size
+	}
+	if t.Kind == "wire" && end != st.Size {
+		return record{}, fmt.Errorf("%s: implicit wire tail padding", t.C)
+	}
+	return r, nil
+}
+func extractField(t typeSpec, want fieldSpec, mem btf.Member, structSize, end uint32) (field, error) {
+	path := t.C + "." + mem.Name
+	if mem.Name != want.C || mem.Name == "" {
+		return field{}, fmt.Errorf("%s: field order/name differs from manifest", path)
+	}
+	if mem.BitfieldSize != 0 || mem.Offset%8 != 0 {
+		return field{}, fmt.Errorf("%s: bitfield unsupported", path)
+	}
+	typ := mem.Type
+	var count uint32
+	if a, ok := btf.UnderlyingType(typ).(*btf.Array); ok {
+		if a.Nelems == 0 {
+			return field{}, fmt.Errorf("%s: flexible array unsupported", path)
+		}
+		count = a.Nelems
+		typ = a.Type
+	}
+	n, err := integer(typ)
+	if err != nil {
+		return field{}, fmt.Errorf("%s: %w", path, err)
+	}
+	size := uint64(n.Size)
+	if count > 0 {
+		size *= uint64(count)
+	}
+	off := uint32(mem.Offset / 8)
+	if size > uint64(structSize) || uint64(off)+size > uint64(structSize) || off < end {
+		return field{}, fmt.Errorf("%s: invalid bounds", path)
+	}
+	if t.Kind == "wire" && off != end {
+		return field{}, fmt.Errorf("%s: implicit wire padding", path)
+	}
+	return field{mem.Name, want.Go, off, uint32(size), n.Size, count, n.Encoding == btf.Signed}, nil
 }
 func assertions(s schema, m manifest) string {
 	var b strings.Builder
