@@ -24,6 +24,9 @@ make packetdefs-test    # 再生成確認とGo/TinyGo fixture、guest、VXLANの
 make install-dev-tools  # 開発依存パッケージのインストール
 make install-build-tools # ビルドツールのインストール (TinyGo等)
 make install-lint-tools # Lintツールのインストール
+make site               # Docker でドキュメントサイトを out/site/ にビルド (mdBook、目次は docs/OUTLINE*.md)
+make site-local         # ローカルの mdbook 0.4.43 で同じサイトをビルド
+make site-image         # make site で使う Docker イメージをビルド
 ```
 
 テストには**sudo**が必要 (eBPF/ネットワーク操作のため)。単一テストの実行:

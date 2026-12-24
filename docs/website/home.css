@@ -1,0 +1,221 @@
+/* The front page of each book: the navy and teal of the logo on a pale ground. */
+:root {
+    --navy: #2a3943;
+    --teal: #0a8f88;
+    /* The link teal: #0a8f88 is too light for text on white (3.96:1). */
+    --teal-text: #0a6f6a;
+    --slate: #4b5d79;
+    --amber: #a1621a;
+    --paper: #fbfcfc;
+    --ink: #1d2a33;
+}
+
+/* print.html also starts with .docs-home, then adds chapter headings to main.
+   Only recolor the page and navigation for the standalone introduction. */
+html:has(main > .docs-home):not(:has(main > h1)) {
+    --icons-hover: var(--links);
+
+    &:is(.light, :not(.js)) {
+        --heading: var(--ink);
+    }
+}
+
+.docs-home {
+    --surface: color-mix(in srgb, var(--bg) 45%, white);
+    --accent-weight: 100%;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 3rem;
+}
+
+:is(.navy, .coal, .ayu) .docs-home {
+    --surface: color-mix(in srgb, var(--paper) 4%, var(--bg));
+    --accent-weight: 38%;
+}
+.rust .docs-home { --accent-weight: 84%; }
+
+.docs-hero, .guide-grid, .docs-home h2 { grid-column: 1 / -1; }
+.docs-home h3 { margin: 0.7em 0 0; }
+.docs-home > ul {
+    padding: 0;
+    list-style: none;
+}
+
+/* Keep each pair of headings on the same row, with their lists underneath. */
+.docs-home > h3:nth-of-type(odd), .docs-home > h3:nth-of-type(odd) + ul { grid-column: 1; }
+.docs-home > h3:nth-of-type(even), .docs-home > h3:nth-of-type(even) + ul { grid-column: 2; }
+.docs-home { grid-auto-flow: dense; }
+
+.docs-hero {
+    display: grid;
+    grid-template-columns: minmax(0, 1.6fr) 1fr;
+    align-items: center;
+    padding: 3.4rem 0;
+}
+
+.docs-hero > img {
+    grid-column: 2;
+    grid-row: 1 / 4;
+    justify-self: center;
+    width: 78%;
+    height: auto;
+}
+
+.docs-hero h1 {
+    font-size: clamp(4rem, 5vw, 5.6rem);
+    letter-spacing: -0.05em;
+    line-height: 1.15;
+    margin: 0;
+}
+
+.docs-hero h1 span {
+    display: block;
+    color: color-mix(in srgb, var(--teal-text) var(--accent-weight), var(--heading));
+    font-size: 1.5rem;
+    letter-spacing: 0.08em;
+    margin-top: 0.6em;
+}
+.docs-hero h1:lang(en) span { text-transform: uppercase; font-size: 1.3rem; }
+
+.content .docs-hero > p {
+    font-size: 1.7rem;
+    margin: 1.2em 0 1.4em;
+}
+
+.content .docs-hero > p:last-child {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin: 0;
+}
+
+.content .docs-hero > p a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.6em 1.1em;
+    line-height: 1.5;
+    border: 1px solid var(--links);
+    border-radius: 5px;
+    font-size: 1.5rem;
+    font-weight: 650;
+    text-decoration: none;
+    color: var(--links);
+    background: var(--bg);
+}
+
+.content .docs-hero > p:last-child a:first-child {
+    background: var(--links);
+    color: var(--bg);
+    border-color: transparent;
+}
+
+.docs-hero > p:last-child a:first-child::after {
+    content: "→";
+    margin-left: 0.6em;
+}
+
+.content .docs-hero > p:last-child a:first-child:is(:hover, :focus-visible) {
+    background: color-mix(in srgb, var(--links) 80%, var(--heading));
+}
+
+.content .docs-hero > p:last-child a + a:is(:hover, :focus-visible) {
+    background: var(--tint);
+}
+
+.docs-hero + h2 {
+    margin: 0.7em 0 0.8em;
+    border: none;
+    padding: 0;
+}
+
+.content .guide-grid ul {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    list-style: none;
+    padding: 0;
+    gap: 16px;
+    margin: 0;
+}
+
+.guide-grid li {
+    --accent: var(--navy);
+    --tone: color-mix(in srgb, var(--accent) var(--accent-weight), var(--heading));
+    position: relative;
+    border: 1px solid var(--line);
+    background: var(--surface);
+    border-radius: 6px;
+    padding: 20px 20px 20px 72px;
+    margin: 0;
+    line-height: 1.7;
+    color: var(--fg);
+    font-size: 1.5rem;
+}
+
+.guide-grid li:has(.fa-random) {
+    --accent: var(--teal);
+    --tone: color-mix(in srgb, var(--teal-text) var(--accent-weight), var(--heading));
+}
+.guide-grid li:has(.fa-line-chart) { --accent: var(--slate); }
+.guide-grid li:has(.fa-tachometer) { --accent: var(--amber); }
+
+.guide-grid i {
+    position: absolute;
+    left: 18px;
+    top: 20px;
+    width: 38px;
+    font-size: 2rem;
+    line-height: 38px;
+    text-align: center;
+    border-radius: 50%;
+    color: var(--paper);
+    background: var(--accent);
+}
+
+.content .guide-grid a {
+    display: block;
+    padding-right: 2rem;
+    margin-bottom: 0.3em;
+    color: var(--heading);
+    font-weight: 700;
+    font-size: 1.8rem;
+    text-decoration: none;
+}
+
+.guide-grid br { display: none; }
+.guide-grid a::after {
+    content: "→";
+    position: absolute;
+    inset: 0;
+    padding: 20px;
+    text-align: right;
+    color: var(--tone);
+}
+.guide-grid li:is(:hover, :focus-within) {
+    background: color-mix(in srgb, var(--tone) 5%, var(--surface));
+    border-color: var(--tone);
+}
+.content .guide-grid li:is(:hover, :focus-within) a { color: var(--tone); }
+.guide-grid li:has(a:focus-visible) {
+    outline: 2px solid var(--tone);
+    outline-offset: 3px;
+}
+.guide-grid li:has(a:focus-visible) a { outline: none; }
+
+@media (max-width: 760px) {
+    .docs-home { display: block; }
+    .content .guide-grid ul { grid-template-columns: 1fr; gap: 12px; }
+    .docs-hero { padding: 1rem 0 2rem; grid-template-columns: 1fr 32%; }
+    .docs-hero > img { grid-row: 1; width: min(100%, 145px); }
+    .docs-hero > p { grid-column: 1 / -1; }
+    .content .docs-hero > p { font-size: 1.6rem; margin: 0.9em 0 1.2em; }
+    .content .docs-hero > p:last-child { gap: 8px; margin: 0; }
+    .content .docs-hero > p a { padding: 0.7em; font-size: 1.4rem; }
+    .guide-grid li { padding: 16px 16px 16px 62px; }
+    .guide-grid i { top: 16px; left: 14px; width: 34px; line-height: 34px; }
+    .guide-grid a::after { padding: 16px; }
+}
+
+@media (max-width: 360px) {
+    .docs-hero > p a { flex: 1 0 90%; }
+}
