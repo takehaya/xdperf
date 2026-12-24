@@ -1348,6 +1348,28 @@ int xdp_tx_csum_diff(struct xdp_md *ctx)
     return XDP_TX;
 }
 
+static __always_inline void return_budget(struct pkt_state *ps, __s64 *remaining)
+{
+    if (ps->budget) {
+        __sync_fetch_and_add(remaining, (__s64)ps->budget);
+        ps->budget = 0;
+    }
+}
+
+static __always_inline __s64 reserve_budget(struct mixed_cfg *cfg, __s64 *remaining)
+{
+    __s64 estimate = *remaining;
+    __s64 chunk = estimate > 0 ? estimate / ((__s64)cfg->workers * 16) : 1;
+    if (chunk < 1)
+        chunk = 1;
+    __s64 old = __sync_fetch_and_add(remaining, -chunk);
+    __s64 got = old > 0 ? (old < chunk ? old : chunk) : 0;
+    // Undo the unfilled reservation so returned chunks cannot cancel debt.
+    if (got < chunk)
+        __sync_fetch_and_add(remaining, chunk - got);
+    return got;
+}
+
 SEC("xdp")
 int xdp_tx_mixed(struct xdp_md *ctx)
 {
@@ -1378,23 +1400,12 @@ int xdp_tx_mixed(struct xdp_md *ctx)
         __u32 slot = cs->first % cfg->workers;
         __u32 *closed = bpf_map_lookup_elem(&mixed_closed_map, &slot);
         if (closed && *closed >= cs->count) {
-            if (ps->budget) {
-                __sync_fetch_and_add(remaining, (__s64)ps->budget);
-                ps->budget = 0;
-            }
+            return_budget(ps, remaining);
             return XDP_DROP;
         }
     }
     if (cfg->count_limited && !ps->budget) {
-        __s64 estimate = *remaining;
-        __s64 chunk = estimate > 0 ? estimate / ((__s64)cfg->workers * 16) : 1;
-        if (chunk < 1)
-            chunk = 1;
-        __s64 old = __sync_fetch_and_add(remaining, -chunk);
-        __s64 got = old > 0 ? (old < chunk ? old : chunk) : 0;
-        // Undo the unfilled reservation so returned chunks cannot cancel debt.
-        if (got < chunk)
-            __sync_fetch_and_add(remaining, chunk - got);
+        __s64 got = reserve_budget(cfg, remaining);
         ps->budget = got;
         if (!got)
             return XDP_DROP;
