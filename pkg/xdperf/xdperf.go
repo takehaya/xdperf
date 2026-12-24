@@ -558,7 +558,21 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	go x.ShowStats(ctx, ttype)
+	waitKeeper, waitWatchdog := func() {}, func() {}
+	statsDone := make(chan struct{})
+	go func() {
+		defer close(statsDone)
+		x.ShowStats(ctx, ttype)
+	}()
+	// The caller closes the BPF objects these goroutines read, so every return joins them.
+	stop := func() {
+		cancel()
+		wg.Wait()
+		waitWatchdog()
+		waitKeeper()
+		<-statsDone
+	}
+	defer stop()
 	prog := x.bpfobjs.XdpTx
 	if x.pacing != nil {
 		prog = x.bpfobjs.XdpTxPaced
@@ -590,15 +604,15 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	var once sync.Once
 	var firstErr error
 
-	waitKeeper, waitWatchdog := func() {}, func() {}
 	if x.pacing != nil {
 		if err := x.startPacing(); err != nil {
 			return err
 		}
-		waitKeeper, err = x.startPaceKeeper(ctx, prog, in, xdpmd)
+		wait, err := x.startPaceKeeper(ctx, prog, in, xdpmd)
 		if err != nil {
 			return err
 		}
+		waitKeeper = wait
 		x.paceCalls = make([]pacedCall, len(x.cpus))
 		waitWatchdog = x.startPaceWatchdog(ctx)
 	}
@@ -647,10 +661,7 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 			x.Logger.Info("All packets sent. Shutting down client...")
 		}
 	}
-	cancel()
-	wg.Wait()
-	waitWatchdog()
-	waitKeeper()
+	stop()
 
 	if x.summary != nil && rxLink != nil {
 		if err := rxLink.Close(); err != nil {
