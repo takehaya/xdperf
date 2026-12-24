@@ -31,6 +31,8 @@ type Config struct {
 	Duration    time.Duration // 0 = not specified
 	Infinite    bool          // send until interrupted (maximum speed unless the plugin sets a schedule)
 	BatchSize   uint32        // syscall batch size tuning (default: 256)
+	// BatchSizeSet keeps BatchSize as given, where xdperf would lower the default.
+	BatchSizeSet bool
 
 	DurationCountError error // packet-budget error deferred until the plugin traffic mode is known
 	CountFromDuration  bool  // CLI-derived packet budget; ignored by TCP connection repetition

@@ -209,7 +209,10 @@ TIME_WAIT は持たない。DONE になったフローのポートに遅延パ�
 2. マップ初期化: `tcp_cfg`、`tcp_flow_map[0..flows)` (state=CLOSED, src_port, bytes_target)、worker CPU ごとの `tcp_cpu_state`。
 3. `xdp_rx_tcp` を attach (既存 `attachXDP`)。
 4. worker ごとに `run()` と同じループで `xdp_tx_tcp` を `bpf_prog_run` する。
-   `Repeat` は `--batch-size` 相当、`Data` はテンプレート、`BPF_F_TEST_XDP_LIVE_FRAMES`。
+   `Repeat` は 4096 × worker 数 (最大 65536。送信プログラムを dispatcher に残せないときは常に 65536、`--pps` では 10 ms 分)、`Data` はテンプレート、`BPF_F_TEST_XDP_LIVE_FRAMES`。
+   - 呼び出しの間は RCU の読み取りロックが続くため、長くするとホスト全体の猶予期間が延び、相手のサーバが `synchronize_rcu` で止まる。間を置かずに呼び直すだけでは猶予期間が進まないので、合間に `sched_yield` を呼ぶ。
+   - 呼び出しごとに、カーネルは page pool を作って壊す。その一部はホスト全体で1つのロックを取るため、worker が増えたら1回を長くして、合計の呼び出し回数を増やさない。
+   - 送信プログラムは、実行中だけ新しい network namespace の `lo` に取り付ける (`dispatcher_pin.go`)。こうしないと、1 worker の実行では呼び直すたびに XDP dispatcher が書き換わり、約 10 ms 止まる。UDP の送信スケジュールは同じ目的で keeper を使う ([design_tx_schedule.md](design_tx_schedule.md))。
 5. 監視 goroutine: 1 秒ごとに `tcp_stats_map` を集計して表示。`done + failed == flows` で ctx をキャンセル。
    `--duration` 到達で `cfg.drain=1` を書き、`127*rto + 1s` を基本期限として drain し、完了しなければ abort する。
    完了後の `2*rto` は FIN 再送に ACK を返す linger であり、drain 期限とは異なる。

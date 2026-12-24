@@ -73,6 +73,7 @@ CLI (cmd/xdperf/main.go) → 設定パース → Xdperf初期化
   - `stats.go` — リアルタイム統計表示。diff_errorsとchecksum_errorsの追跡を含む。
   - `tcp.go` — プラグインの TCP フロー送信。XDP だけで TCP クライアントを実装する (SYN/データ/再送/FIN)。テンプレート生成、`tcp_*` マップ初期化、worker 駆動、統計。設計は [docs/ja/design_xdp_tcp.md](docs/ja/design_xdp_tcp.md)、使い方は [docs/ja/tcp_stream.md](docs/ja/tcp_stream.md)。
   - `mixed.go`、`tcp_template.go`、`tcp_encap.go`、`tcp_flow_params.go`：混合バリアントの検証、配分、TCPひな型、外側ヘッダ修正、フロー別送信元IPを管理。`timestamps` と `payload_pattern` を指定した場合は拡張TCP入口を選択する。使い方は [docs/ja/mixed_variants.md](docs/ja/mixed_variants.md)。
+  - `dispatcher_pin.go`：TCP の送信プログラムを、新しい network namespace の `lo` に取り付けて XDP dispatcher に残す。ないと、1 worker の実行は `BPF_PROG_RUN` を呼び直すたびに約 10 ms 止まる。
   - `tcp_flowreport.go`：`--tcp-flow-report` でTCPのフロー別記録をCSVへ出力する。
   - `tx_pace.go`：パケット専用送信の送信時刻を管理。`--pps` またはプラグインの `schedule` から worker ごとの間隔表を作り、`xdp_tx_paced` を `BPF_PROG_RUN` の中で回し続ける。RCU を止めないよう、呼び出しは約1秒ごとに呼び直す。ほかの処理による XDP dispatcher の書き換えで worker が止まると、`paceWatchdog` がほかの worker の呼び出しを終わらせて解放する。設計は [docs/ja/design_tx_schedule.md](docs/ja/design_tx_schedule.md)。
   - `veth.go`：worker数が送信側vethの使用中RXキュー数を超えると警告する。examplesは `VETH_QUEUES` でキュー数を設定できる。

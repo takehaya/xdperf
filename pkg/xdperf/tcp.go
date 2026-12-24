@@ -37,10 +37,18 @@ const (
 	tcpSynOptLen = 8 // MSS + NOP + window scale on SYN (TCP_SYN_OPT_LEN)
 	// tcpMinMSS keeps every data frame at or above the 60-byte Ethernet
 	// minimum (no padding to account for) and above the SYN option length.
-	tcpMinMSS        = 64
-	tcpDefaultMSSv4  = 1448
-	tcpDefaultMSSv6  = 1428
-	tcpTxRepeatBurst = 1 << 16 // bpf_prog_run repeat count when not rate limited
+	tcpMinMSS       = 64
+	tcpDefaultMSSv4 = 1448
+	tcpDefaultMSSv6 = 1428
+	// tcpTxRepeatBurst is the bpf_prog_run repeat count per worker when not rate
+	// limited (see tcpTxRepeat). A run holds the RCU read lock, so every grace
+	// period on the host waits for its end: long runs stall the system under
+	// test, e.g. a server that grows its file table. 4096 iterations take 1 to
+	// 10 ms.
+	tcpTxRepeatBurst = 1 << 12
+	tcpTxRepeatMax   = 1 << 16
+	// tcpCPSBatchSize is the frames per flush on veth with a CPS target (see tcpBatchSize).
+	tcpCPSBatchSize = 8
 
 	// Retry limits written to tcp_cfg. SYN/FIN back off exponentially
 	// (rto << n), so 6 retries span rto * (1+2+...+64) = 127 rto.
@@ -233,6 +241,34 @@ func ipTo4Words(ip net.IP) [4]uint32 {
 		w[i] = binary.NativeEndian.Uint32(b[i*4:])
 	}
 	return w
+}
+
+// tcpTxRepeat returns the TX iterations per bpf_prog_run when not rate limited.
+// The kernel sets up and destroys a page pool for every run, partly under one
+// lock for the whole host, so runs get longer with the worker count to keep
+// their total number per second. Without the pin sending pauses whenever all
+// workers are between two runs, which calls for the longest runs.
+func tcpTxRepeat(workers int, pinned bool) uint32 {
+	if !pinned {
+		return tcpTxRepeatMax
+	}
+	return uint32(min(workers*tcpTxRepeatBurst, tcpTxRepeatMax))
+}
+
+// tcpBatchSize returns the frames per flush. On veth a flush also runs the
+// peer's receive side, and a start that falls due meanwhile is lost, so runs in
+// which every variant has a cps target flush early there unless --batch-size is
+// given. 64 sends bulk data 15% faster but doubles the time of short connections.
+func (x *Xdperf) tcpBatchSize(veth bool) uint32 {
+	if !veth || x.cfg.BatchSizeSet || x.mixed.packetWeight > 0 {
+		return x.cfg.BatchSize
+	}
+	for i := range x.mixed.groups {
+		if x.mixed.groups[i].cps == 0 {
+			return x.cfg.BatchSize
+		}
+	}
+	return min(x.cfg.BatchSize, tcpCPSBatchSize)
 }
 
 func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
@@ -599,6 +635,10 @@ func (x *Xdperf) tcpWorker(ctx context.Context, cpu int, prog *ebpf.Program, run
 			return nil
 		default:
 		}
+		// Going straight into the next run is not a quiescent state for a
+		// preemptible kernel: grace periods would last 100 ms or more. Passing
+		// through the scheduler is one.
+		_, _, _ = unix.RawSyscall(unix.SYS_SCHED_YIELD, 0, 0, 0)
 		ret, err := prog.Run(runOpts)
 		if err != nil {
 			return fmt.Errorf("bpf_prog_run failed: %w", err)
@@ -686,7 +726,14 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 
 	// Rate limiting: --pps caps the number of TX iterations (segments) per second.
 	// --infinite runs at maximum speed and ignores --pps, matching packet mode.
-	repeat := uint32(tcpTxRepeatBurst)
+	unpin, err := pinInDispatcher(x.bpfobjs.XdpTxMixed)
+	pinned := err == nil
+	if pinned {
+		defer unpin()
+	} else {
+		x.Logger.Warn("could not keep the TX program in the XDP dispatcher (needs CAP_SYS_ADMIN): with --parallelism 1 sending pauses for about 10 ms after every bpf_prog_run call and the target rate may not be reached; use --parallelism 2 or more", zap.Error(err))
+	}
+	repeat := tcpTxRepeat(len(x.cpus), pinned)
 	var interval time.Duration
 	if x.cfg.PPS > 0 && !x.cfg.Infinite {
 		// Fractional per-worker rate: with --pps below the worker count each
@@ -718,12 +765,13 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 		liveFrame = append(liveFrame, make([]byte, 2048-len(liveFrame))...)
 	}
 	liveFrame = append(liveFrame, 0)
+	_, veth := vethRxQueues(x.cfg.Device)
 	runOpts := &ebpf.RunOptions{
 		Data:      liveFrame,
 		Repeat:    repeat,
 		Flags:     unix.BPF_F_TEST_XDP_LIVE_FRAMES,
 		Context:   coreelf.XdpMd{DataEnd: uint32(len(liveFrame)), IngressIfindex: uint32(x.Device.Index)},
-		BatchSize: x.cfg.BatchSize,
+		BatchSize: x.tcpBatchSize(veth),
 	}
 
 	x.beginSummary()
@@ -770,7 +818,7 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 			}
 		}(k, cpu, p)
 	}
-	x.Logger.Info("TCP stream started", zap.Int("workers", len(x.cpus)), zap.Uint32("repeat", repeat), zap.Duration("interval", interval))
+	x.Logger.Info("TCP stream started", zap.Int("workers", len(x.cpus)), zap.Uint32("repeat", repeat), zap.Uint32("batch_size", runOpts.BatchSize), zap.Duration("interval", interval))
 
 	// Completion: mixed count reached, all flows DONE/FAILED/SKIPPED, --duration elapsed (then
 	// drain), or a signal (drain; a second one aborts).

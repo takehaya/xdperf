@@ -211,7 +211,7 @@ in [TCP and mixed modes](#tcp-and-mixed-modes).
 | `--plugin-config-path` | `--cfgpath` | No | - | Path to JSON configuration file |
 | `--debugmode` | `-D` | No | `0` | Debug level (0: off, 1: on, 2: verbose) |
 | `--infinite` | - | No | `false` | Send until interrupted, at maximum speed unless the plugin sets a schedule |
-| `--batch-size` | - | No | `256` | Syscall batch size tuning |
+| `--batch-size` | - | No | `256` (`8` for TCP with `cps` on veth) | Syscall batch size tuning |
 | `--otlp-endpoint` | - | No | - | OTLP gRPC endpoint (`host:port`) to export metrics. Empty to disable |
 | `--otlp-interval` | - | No | `10s` | OTLP metrics export interval |
 | `--otlp-insecure` | - | No | `false` | Use insecure (plaintext) gRPC connection for OTLP export |
@@ -344,7 +344,7 @@ Workers wait inside the XDP program, so each uses a full CPU even at a low rate;
 Each worker ends its `bpf_prog_run` call about once a second and enters a new one, so that the kernel's RCU grace periods can complete; the workers do this at different times.
 A call ends right after a packet that is followed by a gap of about 0.4 ms or more (0.3 ms must be left when the departure is seen), which covers the renewal (about 0.25 ms). When the schedule has no such gap, the packets due during the renewal leave late (one after another, or with `late_policy: "shift"` the schedule moves).
 A worker that is alone in its call (a run with one worker, or the other workers asleep in a long gap) uses a helper thread on a spare CPU for the renewal; without a spare CPU each renewal pauses sending for 10 to 30 ms.
-On a kernel with lazy or full preemption, anything else on the host that changes the XDP dispatcher during the run pauses workers: an XDP attach or detach, another xdperf run starting or ending, or one that enters `bpf_prog_run` repeatedly (`--infinite`, TCP or mixed).
+On a kernel with lazy or full preemption, anything else on the host that changes the XDP dispatcher during the run pauses workers: an XDP attach or detach, another xdperf run starting or ending, or one that enters `bpf_prog_run` repeatedly (`--infinite`). TCP and mixed runs change it only at the start and end, unless they lack `CAP_SYS_ADMIN`.
 In a run with two or more workers, a worker that has released nothing for about 20 ms although a packet is due (15 to 25 ms after the packet was due) makes the other workers end their calls at once, which lets the change complete. The packets due meanwhile leave late, in one burst. Each time this happens a warning is logged and `pacing.stall_reactions` in the summary goes up.
 For one attach followed by one detach, packets were then 31 to 41 ms late at most, instead of 0.5 to 0.9 s (measured at 1000 pps with 2 to 8 workers on veth, kernel 7.0, with a spare CPU for the helper thread).
 The pause is longer when a second change is already queued, when changes follow each other closely, or when no CPU is spare (54 to 71 ms in a test build that did not use the helper thread for this).
@@ -612,13 +612,15 @@ sudo xdperf run --device eth0 --count 10k --parallelism 8 --infinite --batch-siz
 
 Tune the syscall batch size for `bpf_prog_run` (applies to infinite and
 max-speed modes; packet-only runs with `--pps` or a plugin schedule always use 1,
-while TCP and mixed runs keep this value). Higher values reduce syscall overhead but may increase
+while TCP and mixed runs keep this value). On veth, when every variant is a TCP flow with a `cps` target,
+the default is 8 instead of 256, because a start that falls due during a flush is lost. Higher values reduce syscall overhead but may increase
 latency. The kernel rejects values above 256.
 
 | Value | Description |
 |-------|-------------|
-| `256` | Default; the kernel maximum, tuned for high throughput |
+| `256` | Default except for TCP with `cps` on veth; the kernel maximum, tuned for high throughput |
 | `64` | Previous default; up to about 17% fewer pps per core on a 100G NIC |
+| `8` | Default for TCP with `cps` on veth; `64` sends large transfers about 15% faster there, but short connections take twice as long |
 | `1` | One packet per syscall (lowest latency, much lower pps) |
 
 ```shell
