@@ -1001,126 +1001,107 @@ static __noinline bool cache_one_diff(struct diff_entry *diff, __u8 dc, __u16 of
 
 #undef CACHE_DIFF_CASE
 
-// Cache computed length field values and checksum values into diff_entry as additional diffs.
-// After the first pass (update_packet_lengths + recalc_checksum), all values in the packet are
-// correct. We read them back and store as diffs so subsequent passes skip the tail call chain.
-// Sets csum_cached=1 ONLY if ALL required values were successfully stored.
-// For encapsulated packets (SRv6/MPLS with inner IPs), safely bails out if the packet structure
-// is too complex to enumerate length fields from checksum_meta alone.
-// Keep this at <=5 parameters: BPF subprogs with >5 args get stack-passed
-// arguments (BTF keeps the full prototype even when clang's dead-argument
-// elimination drops one), which kernels with stack-argument support but
-// without the static-subprog fallback fix reject at load time with
-// "callee expects N args, stack arg1 is not initialized".
-static __noinline void cache_csum_to_diffs(struct xdp_md *ctx, __u32 local_idx, __u32 base_idx, __u8 checksum_count,
-                                           __u8 len_changed)
+// Parse Ethernet/VLAN to find outermost L3 offset
+static __always_inline bool outer_l3_offset(struct xdp_md *ctx, __u16 *l3_offset)
 {
-    struct diff_entry *diff = bpf_map_lookup_elem(&diff_map, &local_idx);
-    if (!diff || diff->csum_cached)
-        return;
-
-    __u8 dc = diff->diff_count;
-    __u32 csum_base_offset = base_idx * MAX_CHECKSUM_ENTRIES;
-
-    // When len_changed, also cache length field values written by update_packet_lengths.
-    // Enumerate offsets from checksum_meta (ip_header_offset, header_start).
-    // Safety: verify all metas reference the outermost IP (no encapsulation).
-    if (len_changed) {
-        // Parse Ethernet/VLAN to find outermost L3 offset
-        struct ethhdr eth;
-        if (bpf_xdp_load_bytes(ctx, 0, &eth, sizeof(eth)) < 0)
-            return;
-        __u16 l3_offset = sizeof(struct ethhdr);
-        __u16 proto = eth.h_proto;
-        if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
-            __be16 vlan_proto;
-            if (bpf_xdp_load_bytes(ctx, l3_offset + 2, &vlan_proto, 2) < 0)
-                return;
-            proto = vlan_proto;
-            l3_offset += 4;
-            if (proto == bpf_htons(ETH_P_8021Q)) {
-                if (bpf_xdp_load_bytes(ctx, l3_offset + 2, &vlan_proto, 2) < 0)
-                    return;
-                l3_offset += 4;
-            }
+    struct ethhdr eth;
+    if (bpf_xdp_load_bytes(ctx, 0, &eth, sizeof(eth)) < 0)
+        return false;
+    __u16 offset = sizeof(struct ethhdr);
+    __u16 proto = eth.h_proto;
+    if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
+        __be16 vlan_proto;
+        if (bpf_xdp_load_bytes(ctx, offset + 2, &vlan_proto, 2) < 0)
+            return false;
+        proto = vlan_proto;
+        offset += 4;
+        if (proto == bpf_htons(ETH_P_8021Q)) {
+            if (bpf_xdp_load_bytes(ctx, offset + 2, &vlan_proto, 2) < 0)
+                return false;
+            offset += 4;
         }
-        // MPLS: bail out — inner IP offsets are too complex to derive
-        if (proto == bpf_htons(ETH_P_MPLS_UC) || proto == bpf_htons(ETH_P_MPLS_MC))
-            return;
+    }
+    // MPLS: bail out — inner IP offsets are too complex to derive
+    if (proto == bpf_htons(ETH_P_MPLS_UC) || proto == bpf_htons(ETH_P_MPLS_MC))
+        return false;
+    *l3_offset = offset;
+    return true;
+}
 
-        // Collect unique length field offsets from checksum_meta entries.
-        // Dedup: track offsets we've already seen (max 2*MAX_CHECKSUM_ENTRIES entries).
-        __u16 len_offsets[MAX_CHECKSUM_ENTRIES * 2];
-        __u8 len_count = 0;
-
-        for (int i = 0; i < MAX_CHECKSUM_ENTRIES; i++) {
-            if (i >= checksum_count)
-                break;
-            __u32 csum_idx = csum_base_offset + i;
-            struct checksum_meta *meta = bpf_map_lookup_elem(&checksum_meta_map, &csum_idx);
-            if (!meta)
-                return;
-
-            // Safety: verify this meta references the outermost IP header.
-            // If not, there's encapsulation (SRv6 inner IP) we can't fully cache.
-            if (meta->ip_header_offset != l3_offset)
-                return;
-
-            // IP length field offset
-            __u16 ip_len_off = (meta->ip_version == 4) ? l3_offset + 2 : l3_offset + 4;
-
-            // Dedup check before adding
-            bool dup = false;
-            for (int j = 0; j < MAX_CHECKSUM_ENTRIES * 2; j++) {
-                if (j >= len_count)
-                    break;
-                if (len_offsets[j] == ip_len_off) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup && len_count < MAX_CHECKSUM_ENTRIES * 2)
-                len_offsets[len_count++] = ip_len_off;
-
-            // UDP length field offset
-            if (meta->ip_protocol == IPPROTO_UDP) {
-                __u16 udp_len_off = meta->header_start + 4;
-                dup = false;
-                for (int j = 0; j < MAX_CHECKSUM_ENTRIES * 2; j++) {
-                    if (j >= len_count)
-                        break;
-                    if (len_offsets[j] == udp_len_off) {
-                        dup = true;
-                        break;
-                    }
-                }
-                if (!dup && len_count < MAX_CHECKSUM_ENTRIES * 2)
-                    len_offsets[len_count++] = udp_len_off;
-            }
+// Dedup: track offsets we've already seen (max 2*MAX_CHECKSUM_ENTRIES entries).
+static __always_inline void add_len_offset(__u16 *len_offsets, __u8 *len_count, __u16 off)
+{
+    bool dup = false;
+    for (int j = 0; j < MAX_CHECKSUM_ENTRIES * 2; j++) {
+        if (j >= *len_count)
+            break;
+        if (len_offsets[j] == off) {
+            dup = true;
+            break;
         }
+    }
+    if (!dup && *len_count < MAX_CHECKSUM_ENTRIES * 2)
+        len_offsets[(*len_count)++] = off;
+}
 
-        // Slot budget: need len_count (lengths) + checksum_count (checksums)
-        if (dc + len_count + checksum_count > MAX_DIFFS_PER_PACKET)
-            return;
+// When len_changed, also cache length field values written by update_packet_lengths.
+// Enumerate offsets from checksum_meta (ip_header_offset, header_start).
+// Safety: verify all metas reference the outermost IP (no encapsulation).
+static __always_inline bool cache_len_diffs(struct xdp_md *ctx, struct diff_entry *diff, __u8 *dc, __u32 csum_base_offset,
+                                            __u8 checksum_count)
+{
+    __u16 l3_offset;
+    if (!outer_l3_offset(ctx, &l3_offset))
+        return false;
 
-        // Cache length field values (already correct from update_packet_lengths)
-        for (int i = 0; i < MAX_CHECKSUM_ENTRIES * 2; i++) {
-            if (i >= len_count)
-                break;
-            __u8 buf[2];
-            if (bpf_xdp_load_bytes(ctx, len_offsets[i], buf, 2) < 0)
-                return;
-            if (!cache_one_diff(diff, dc, len_offsets[i], buf))
-                return;
-            dc++;
-        }
-    } else {
-        // No length changes: just verify slot budget for checksums
-        if (dc + checksum_count > MAX_DIFFS_PER_PACKET)
-            return;
+    // Collect unique length field offsets from checksum_meta entries.
+    __u16 len_offsets[MAX_CHECKSUM_ENTRIES * 2];
+    __u8 len_count = 0;
+
+    for (int i = 0; i < MAX_CHECKSUM_ENTRIES; i++) {
+        if (i >= checksum_count)
+            break;
+        __u32 csum_idx = csum_base_offset + i;
+        struct checksum_meta *meta = bpf_map_lookup_elem(&checksum_meta_map, &csum_idx);
+        if (!meta)
+            return false;
+
+        // Safety: verify this meta references the outermost IP header.
+        // If not, there's encapsulation (SRv6 inner IP) we can't fully cache.
+        if (meta->ip_header_offset != l3_offset)
+            return false;
+
+        // IP length field offset
+        __u16 ip_len_off = (meta->ip_version == 4) ? l3_offset + 2 : l3_offset + 4;
+        add_len_offset(len_offsets, &len_count, ip_len_off);
+
+        // UDP length field offset
+        if (meta->ip_protocol == IPPROTO_UDP)
+            add_len_offset(len_offsets, &len_count, meta->header_start + 4);
     }
 
-    // Cache checksum values
+    // Slot budget: need len_count (lengths) + checksum_count (checksums)
+    if (*dc + len_count + checksum_count > MAX_DIFFS_PER_PACKET)
+        return false;
+
+    // Cache length field values (already correct from update_packet_lengths)
+    for (int i = 0; i < MAX_CHECKSUM_ENTRIES * 2; i++) {
+        if (i >= len_count)
+            break;
+        __u8 buf[2];
+        if (bpf_xdp_load_bytes(ctx, len_offsets[i], buf, 2) < 0)
+            return false;
+        if (!cache_one_diff(diff, *dc, len_offsets[i], buf))
+            return false;
+        (*dc)++;
+    }
+    return true;
+}
+
+// Cache checksum values
+static __always_inline void cache_csum_values(struct xdp_md *ctx, struct diff_entry *diff, __u8 dc, __u32 csum_base_offset,
+                                              __u8 checksum_count)
+{
     __u8 cached = 0;
     for (int i = 0; i < MAX_CHECKSUM_ENTRIES; i++) {
         if (i >= checksum_count)
@@ -1145,6 +1126,38 @@ static __noinline void cache_csum_to_diffs(struct xdp_md *ctx, __u32 local_idx, 
         diff->diff_count = dc;
         diff->csum_cached = 1;
     }
+}
+
+// Cache computed length field values and checksum values into diff_entry as additional diffs.
+// After the first pass (update_packet_lengths + recalc_checksum), all values in the packet are
+// correct. We read them back and store as diffs so subsequent passes skip the tail call chain.
+// Sets csum_cached=1 ONLY if ALL required values were successfully stored.
+// For encapsulated packets (SRv6/MPLS with inner IPs), safely bails out if the packet structure
+// is too complex to enumerate length fields from checksum_meta alone.
+// Keep this at <=5 parameters: BPF subprogs with >5 args get stack-passed
+// arguments (BTF keeps the full prototype even when clang's dead-argument
+// elimination drops one), which kernels with stack-argument support but
+// without the static-subprog fallback fix reject at load time with
+// "callee expects N args, stack arg1 is not initialized".
+static __noinline void cache_csum_to_diffs(struct xdp_md *ctx, __u32 local_idx, __u32 base_idx, __u8 checksum_count,
+                                           __u8 len_changed)
+{
+    struct diff_entry *diff = bpf_map_lookup_elem(&diff_map, &local_idx);
+    if (!diff || diff->csum_cached)
+        return;
+
+    __u8 dc = diff->diff_count;
+    __u32 csum_base_offset = base_idx * MAX_CHECKSUM_ENTRIES;
+
+    if (len_changed) {
+        if (!cache_len_diffs(ctx, diff, &dc, csum_base_offset, checksum_count))
+            return;
+    } else if (dc + checksum_count > MAX_DIFFS_PER_PACKET) {
+        // No length changes: just verify slot budget for checksums
+        return;
+    }
+
+    cache_csum_values(ctx, diff, dc, csum_base_offset, checksum_count);
 }
 
 // Helper: update round-robin index and stats (shared by checksum programs)
