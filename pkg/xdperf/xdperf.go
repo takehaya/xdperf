@@ -79,12 +79,12 @@ func calculateDiffMapSize(cfg Config, resp *guest.GeneratorProcessResponse) uint
 	return uint32(min(cfg.Count/uint64(cfg.Parallelism), uint64(coreelf.MaxDiffEntries)-1) + 1)
 }
 
-// calculateTCPMapSizes right-sizes tcp_flow_map and tcp_src_ip_map before
-// loading base BPF maps so non-TCP runs avoid allocating 14 MiB of flow state
-// and large per-flow source-IP sweeps fit without rebuilding maps later.
-func calculateTCPMapSizes(cfg Config, resp *guest.GeneratorProcessResponse) (flowEntries, srcIPEntries uint32) {
+// calculateTCPMapSizes right-sizes tcp_flow_map, tcp_slot_map, tcp_src_ip_map,
+// and tcp_rx_ip_map before loading base BPF maps so non-TCP runs avoid
+// allocating unused flow state while 2D multi-source-IP grids scale up to 2M flows.
+func calculateTCPMapSizes(cfg Config, resp *guest.GeneratorProcessResponse) (flowEntries, slotEntries, srcIPEntries, rxIPEntries uint32) {
 	if !cfg.Sender || resp == nil || resp.TemplateType != guest.GeneratorTemplateTypeVariable {
-		return 1, 1
+		return 1, 1, 1, 1
 	}
 	set := resp.VariablePacketTemplate
 	portBase := uint64(set.TCPPortBase)
@@ -95,32 +95,54 @@ func calculateTCPMapSizes(cfg Config, resp *guest.GeneratorProcessResponse) (flo
 	if portBase <= 65535 {
 		capacity = 65536 - portBase
 	}
-	var hasTCP bool
-	var totalFlows, maxSrcIPs uint64
+	var hasTCP, hasRepeat bool
+	var total1DFlows, total2DFlows, totalSlots, maxSrcIPs, maxRxIPs uint64
 	for _, v := range set.Variants {
 		if v.Kind != "tcp_flow" || v.TCPFlow == nil {
 			continue
 		}
 		hasTCP = true
+		kIPs := uint64(1)
+		if len(v.Params) != 0 {
+			kIPs = uint64(max(tcpFlowParamCardinality(v.Params, len(v.TCPFlow.Flows)), 1))
+			maxSrcIPs += max(kIPs, uint64(len(v.TCPFlow.Flows)))
+		}
 		if v.TCPFlow.Connections != nil {
-			if *v.TCPFlow.Connections == 0 {
-				totalFlows += capacity
+			hasRepeat = true
+			totalSlots += uint64(len(v.TCPFlow.Flows))
+			if kIPs > 1 {
+				maxRxIPs += kIPs
+				if *v.TCPFlow.Connections == 0 {
+					total2DFlows += capacity * kIPs
+				} else {
+					// 2D grids round port allocation up to ceil(attempts/kIPs)*kIPs.
+					total2DFlows += min(uint64(*v.TCPFlow.Connections)+kIPs-1, capacity*kIPs)
+				}
 			} else {
-				totalFlows += min(uint64(*v.TCPFlow.Connections), capacity)
+				if *v.TCPFlow.Connections == 0 {
+					total1DFlows += capacity
+				} else {
+					total1DFlows += min(uint64(*v.TCPFlow.Connections), capacity)
+				}
 			}
 		} else {
-			totalFlows += uint64(len(v.TCPFlow.Flows))
-		}
-		if len(v.Params) != 0 {
-			maxSrcIPs += uint64(len(v.TCPFlow.Flows))
+			total1DFlows += uint64(len(v.TCPFlow.Flows))
+			totalSlots += uint64(len(v.TCPFlow.Flows))
 		}
 	}
 	if !hasTCP {
-		return 1, 1
+		return 1, 1, 1, 1
 	}
-	flowEntries = uint32(min(max(totalFlows, 1), capacity))
-	srcIPEntries = uint32(min(max(1+maxSrcIPs, 1), 65536))
-	return flowEntries, srcIPEntries
+	totalFlows := min(total1DFlows, capacity) + total2DFlows
+	flowEntries = uint32(min(max(totalFlows, 1), maxTCPFlows))
+	if hasRepeat {
+		slotEntries = uint32(min(max(totalSlots, 1), maxTCPFlows))
+	} else {
+		slotEntries = 1
+	}
+	srcIPEntries = uint32(min(max(1+maxSrcIPs, 1), maxTCPFlows))
+	rxIPEntries = uint32(min(max(maxRxIPs, 1), 65536))
+	return flowEntries, slotEntries, srcIPEntries, rxIPEntries
 }
 
 // calculatePacketPoolSize requires a validated config with positive Parallelism.
@@ -226,12 +248,14 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	if cfg.TCPServer {
 		tcpSrvFlows = uint32(cfg.TCPMaxConns)
 	}
-	tcpFlows, tcpSrcIPs := calculateTCPMapSizes(cfg, resp)
+	tcpFlows, tcpSlots, tcpSrcIPs, tcpRxIPs := calculateTCPMapSizes(cfg, resp)
 	obj, bpfSpec, err := coreelf.ReadBaseCollectionWithSizes(consts, map[string]uint32{
 		"diff_map":         diffMapSize,
 		"tcp_srv_flow_map": tcpSrvFlows,
 		"tcp_flow_map":     tcpFlows,
+		"tcp_slot_map":     tcpSlots,
 		"tcp_src_ip_map":   tcpSrcIPs,
+		"tcp_rx_ip_map":    tcpRxIPs,
 	}, cfg.DebugMode > 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load eBPF objects: %w", err)

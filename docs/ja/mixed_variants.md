@@ -78,8 +78,8 @@ packet 側は有限の重み付き Diff プールを使うため、丸めも生�
 `flows[].bytes` は uint64 の十進文字列です。
 `"65536"` のように指定し、CLI の `1g` のような接尾辞は使えません。
 `"0"` は `--count`、`--duration`、または `--infinite` が必要な無制限フローです。
-フロー番号は TCP バリアント順、各 `flows` 配列順に割り当て、送信元ポートは `tcp_port_base + フロー添字` (省略時の先頭は 10000) になります。
-`connections` を指定したバリアントは割り当てポート数ぶんの添字を占有するため、後続バリアントの添字・送信元ポート・外側 UDP の `udp_source_port` エントロピーはその分ずれます。
+フロー番号は TCP バリアント順、各 `flows` 配列順に割り当て、1 次元構成での送信元ポートは `tcp_port_base + フロー添字` (省略時の先頭は 10000) になります。
+`connections` を指定したバリアントは割り当てポート数ぶんのポート範囲を占有するため、後続バリアントの送信元ポートはその分ずれます (2 次元展開時は K 個の送信元 IP で割り当てポート範囲を共有し、`tcp_flow_map` の添字は `K×P` ぶん占有します)。
 全グループ間でポートを共有せず、ポート範囲は 65535 以下に収めます。
 
 ## パケットの複数パラメータを sequential で変化させる
@@ -106,7 +106,7 @@ packet 側は有限の重み付き Diff プールを使うため、丸めも生�
 | `tcp_flow.flows[].response_bytes` / `rounds` | リクエスト/レスポンスの往復。`response_bytes` は 0 より大きい十進文字列で、指定時の `bytes` はリクエスト 1 回あたりのバイト数。`rounds` は省略時に 1、0 は `--duration`、`--count`、または `--infinite` までの繰り返し。`bytes: "0"` はリクエストなしのダウンロードで、指定可能な `rounds` は 1 のみ |
 | `tcp_flow.close` / `response_until_fin` / `response_timeout_ms` | 往復するバリアントの設定。`close` は `client` (既定) または `server`。`response_until_fin` は相手の FIN までを 1 回の応答として扱う設定で、`response_bytes` と `rounds` は指定不可。`response_timeout_ms` は省略時に 10000。往復しないバリアントでは指定不可。詳細は [tcp_stream.md](tcp_stream.md#リクエストとレスポンスの往復) を参照 |
 | `tcp_flow.connections` / `cps` / `port_reuse_delay_ms` | バリアントごとの反復接続数 (0 で終了まで継続)、目標 CPS (0 で閉ループ)、ポート再利用の隔離時間 (ms、0 で 60000、明示時は 1000 以上)。packet との混合、複数 TCP バリアント、`--count` と併用できる |
-| `variable_params` | tcp_flow の子ではなくバリアント直下に置く。明示的な base_packet が必要。内側送信元 IP のバイト部分範囲だけを、起動時にフローごとに一度評価する |
+| `variable_params` | tcp_flow の子ではなくバリアント直下に置く。明示的な base_packet が必要。内側送信元 IP のバイト部分範囲を変化させる。`connections: 0` または割当ポート超過時に複数送信元 IP (最大 256 IP/グループ) × ポートの 2 次元再利用 (合計最大 2,097,152 フロー) に展開する |
 | `checksums` | TCP バリアントでは使用できない。TCP と IP のチェックサムはエンジンが生成する |
 
 TCP の seq、ack、flags、window、data offset、送信元ポート、長さ、チェックサムはエンジンが更新します。

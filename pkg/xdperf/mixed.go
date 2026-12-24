@@ -44,6 +44,10 @@ type mixedGroup struct {
 	weight, first, count uint32
 	slotFirst, slots     uint32
 	flowFirst, flowCount uint32
+	portFirst            uint16
+	portCount            uint32
+	gridIPs, gridPorts   uint32
+	gridSrcIPs           []net.IP
 	variant              guest.PacketVariant
 	window, mss          int
 	rto                  time.Duration
@@ -404,23 +408,150 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 			}
 		}
 	}
+	// Discover candidate 2D multi-source-IP groups and allocate the global
+	// maxTCPFlows budget fairly: reserve 1D groups' exact port counts first,
+	// then water-fill the remaining flow budget across all 2D groups.
+	gridIPsList := make([][]net.IP, len(plan.groups))
+	wantPorts2D := make([]uint32, len(plan.groups))
+	is2D := make([]bool, len(plan.groups))
+	num2D := 0
+	var non2DFlows uint64
+	for i := range plan.groups {
+		g := &plan.groups[i]
+		if g.repeat && len(g.variant.Params) != 0 && (g.attempts == 0 || g.attempts > uint64(alloc[i])) {
+			if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); seq && rawCard > maxGridIPsPerGroup {
+				return fmt.Errorf("TCP variant %d: 2D source IP range (%d) exceeds maximum %d source IPs per group", i, rawCard, maxGridIPsPerGroup)
+			}
+			distinctIPs, err := collectTCPGroupSourceIPs(g.variant, maxGridIPsPerGroup)
+			if err != nil {
+				return fmt.Errorf("TCP variant %d: %w", i, err)
+			}
+			if len(distinctIPs) > 1 {
+				kIPs := uint32(len(distinctIPs))
+				pWant := uint32(alloc[i])
+				if g.attempts > 0 {
+					needPorts := uint32((g.attempts + uint64(kIPs) - 1) / uint64(kIPs))
+					if needPorts < pWant {
+						pWant = needPorts
+					}
+				}
+				if pWant >= 1 {
+					is2D[i] = true
+					gridIPsList[i] = distinctIPs
+					wantPorts2D[i] = pWant
+					num2D++
+					continue
+				}
+			}
+		}
+		non2DFlows += uint64(alloc[i])
+	}
+	ports2D := make([]uint32, len(plan.groups))
+	if num2D > 0 {
+		if non2DFlows >= maxTCPFlows {
+			return fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
+		}
+		remFlows := uint64(maxTCPFlows) - non2DFlows
+		settled2D := make([]bool, len(plan.groups))
+		unset2D := num2D
+		for unset2D > 0 {
+			progressed := false
+			share := remFlows / uint64(unset2D)
+			for i := range plan.groups {
+				if !is2D[i] || settled2D[i] {
+					continue
+				}
+				want := uint64(len(gridIPsList[i])) * uint64(wantPorts2D[i])
+				if want <= share {
+					ports2D[i] = wantPorts2D[i]
+					remFlows -= want
+					settled2D[i] = true
+					unset2D--
+					progressed = true
+				}
+			}
+			if !progressed {
+				break
+			}
+		}
+		if unset2D > 0 {
+			for i := range plan.groups {
+				if !is2D[i] || settled2D[i] {
+					continue
+				}
+				kIPs := uint64(len(gridIPsList[i]))
+				share := remFlows / uint64(unset2D)
+				p := share / kIPs
+				if p > uint64(wantPorts2D[i]) {
+					p = uint64(wantPorts2D[i])
+				}
+				if p < 1 {
+					return fmt.Errorf("TCP variant %d: insufficient flow budget for %d source IPs", i, kIPs)
+				}
+				ports2D[i] = uint32(p)
+				remFlows -= p * kIPs
+				unset2D--
+			}
+		}
+	}
+
 	var slotCursor, flowCursor uint32
+	portCursor := 0
 	var sumCPS uint64
 	var maxReuseDelay time.Duration
 	for i := range plan.groups {
 		g := &plan.groups[i]
+		g.portFirst = uint16(portBase + portCursor)
+		g.portCount = uint32(alloc[i])
+		g.gridIPs = 1
+		g.gridPorts = uint32(alloc[i])
 		g.flowFirst = flowCursor
 		g.flowCount = uint32(alloc[i])
+		if is2D[i] {
+			kIPs := uint32(len(gridIPsList[i]))
+			g.gridIPs = kIPs
+			g.gridPorts = ports2D[i]
+			g.portCount = ports2D[i]
+			g.flowCount = kIPs * ports2D[i]
+			g.gridSrcIPs = gridIPsList[i]
+			plan.features.Grid2DRX = true
+			if x.Logger != nil {
+				x.Logger.Info("TCP 2D source-IP grid configured",
+					zap.Int("group", i),
+					zap.Uint32("grid_ips", g.gridIPs),
+					zap.Uint32("grid_ports", g.gridPorts),
+					zap.Uint32("flows", g.flowCount),
+				)
+				if ports2D[i] < wantPorts2D[i] {
+					x.Logger.Warn("TCP 2D ports per source IP reduced to fit global flow cap",
+						zap.Int("group", i),
+						zap.Uint32("requested_ports", wantPorts2D[i]),
+						zap.Uint32("allocated_ports", ports2D[i]),
+						zap.Int("max_flows", maxTCPFlows),
+					)
+				}
+			}
+		} else if g.repeat && len(g.variant.Params) != 0 && x.Logger != nil {
+			if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); (seq && rawCard > uint64(len(g.flowBytes))) || (!seq && len(g.flowBytes) < maxGridIPsPerGroup) {
+				x.Logger.Warn("repeating TCP group stays in 1D mode because connections <= allocated ports; only the first slots source IPs are used",
+					zap.Int("group", i),
+					zap.Uint64("connections", g.attempts),
+					zap.Int("allocated_ports", alloc[i]),
+					zap.Int("slots", len(g.flowBytes)),
+				)
+			}
+		}
+		if uint64(flowCursor)+uint64(g.flowCount) > maxTCPFlows {
+			return fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
+		}
+		portCursor += int(g.portCount)
 		flowCursor += g.flowCount
 		if g.repeat {
 			plan.repeat = true
 			g.reuse = g.attempts == 0 || g.attempts > uint64(g.flowCount)
 			plan.reuse = plan.reuse || g.reuse
-			if g.reuse && x.cfg.TCPFlowReport != "" {
-				return fmt.Errorf("--tcp-flow-report cannot be used when connections may reuse source ports")
-			}
-			if (g.reuse || g.cps > 0) && len(g.variant.Params) != 0 {
-				return fmt.Errorf("source IP variable_params cannot be used with cps or port reuse")
+			if (g.reuse || is2D[i]) && x.cfg.TCPFlowReport != "" {
+				return fmt.Errorf("--tcp-flow-report cannot be used when connections reuse source ports or expand across a 2D source-IP grid")
 			}
 			if g.reuse && len(g.flowBytes) > int(g.flowCount) {
 				g.flowBytes = g.flowBytes[:g.flowCount]
@@ -438,8 +569,8 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 		targets = append(targets, g.flowBytes...)
 		exchange = append(exchange, g.exchange...)
 	}
-	if slotCursor > 65536 {
-		return fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (65536)", slotCursor)
+	if slotCursor > maxTCPFlows {
+		return fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (%d)", slotCursor, maxTCPFlows)
 	}
 	plan.cps = uint32(min(sumCPS, math.MaxUint32))
 	plan.portReuseDelay = maxReuseDelay

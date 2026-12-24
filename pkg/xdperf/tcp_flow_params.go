@@ -4,10 +4,105 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"net"
 
 	"github.com/takehaya/xdperf/pkg/coreelf"
 	"github.com/takehaya/xdperf/pkg/guest"
 )
+
+const (
+	maxTCPFlows        = 2097152
+	maxGridIPsPerGroup = 256
+)
+
+func gcdUint64(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
+}
+
+// tcpFlowParamRawCardinality returns the exact sequential step count before
+// repeating (or (0, false) if any parameter uses mixed/random selection).
+func tcpFlowParamRawCardinality(params []guest.VariableParams) (uint64, bool) {
+	if len(params) == 0 {
+		return 0, true
+	}
+	lcm := uint64(1)
+	for _, p := range params {
+		if p.PatternType != guest.ValuePatternTypeSequential {
+			return 0, false
+		}
+		if p.ByteRange.End < p.ByteRange.Start {
+			return 0, true
+		}
+		diff := p.ByteRange.End - p.ByteRange.Start
+		if diff == math.MaxUint64 {
+			return math.MaxUint64, true
+		}
+		span := diff + 1
+		g := gcdUint64(lcm, span)
+		q := lcm / g
+		if q > math.MaxUint64/span {
+			return math.MaxUint64, true
+		}
+		lcm = q * span
+	}
+	return lcm, true
+}
+
+// tcpFlowParamCardinality returns how many source IP steps the variant's
+// variable_params can generate before repeating, clamped to maxGridIPsPerGroup.
+func tcpFlowParamCardinality(params []guest.VariableParams, fallback int) int {
+	if len(params) == 0 {
+		return 0
+	}
+	raw, seq := tcpFlowParamRawCardinality(params)
+	if !seq {
+		return min(max(fallback, 64), maxGridIPsPerGroup)
+	}
+	if raw > maxGridIPsPerGroup {
+		return maxGridIPsPerGroup
+	}
+	return int(raw)
+}
+
+// collectTCPGroupSourceIPs steps a TCP variant's variable_params and returns the
+// deduplicated inner source IPs in first-seen order (up to maxCount).
+func collectTCPGroupSourceIPs(v guest.PacketVariant, maxCount int) ([]net.IP, error) {
+	if len(v.Params) == 0 {
+		return nil, nil
+	}
+	steps := tcpFlowParamCardinality(v.Params, len(v.TCPFlow.Flows))
+	if steps < len(v.TCPFlow.Flows) {
+		steps = len(v.TCPFlow.Flows)
+	}
+	if steps > maxCount {
+		steps = maxCount
+	}
+	state := newVariantState(v.Params)
+	seen := make(map[[4]uint32]bool, steps)
+	ips := make([]net.IP, 0, steps)
+	for n := 0; n < steps; n++ {
+		gv, err := nextTCPFlowVariant(v, state)
+		if err != nil {
+			return nil, err
+		}
+		ft, err := parseTCPVariant(gv)
+		if err != nil {
+			return nil, err
+		}
+		w := ipTo4Words(ft.srcIP)
+		if !seen[w] {
+			seen[w] = true
+			ips = append(ips, ft.srcIP)
+			if len(ips) >= maxCount {
+				break
+			}
+		}
+	}
+	return ips, nil
+}
 
 // Flow parameters deliberately allow only bytes of the inner source address.
 // This keeps structural fields, engine fields and outer checksum inputs fixed.

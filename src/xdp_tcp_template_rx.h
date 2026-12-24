@@ -41,11 +41,18 @@ static __always_inline int tcp_rx_mixed_run(struct xdp_md *ctx, const int extend
     if ((void *)(th + 1) > end)
         goto unmatched;
     __u16 dport = bpf_ntohs(th->dest);
-    if (dport < global->port_base)
-        goto unmatched;
-    __u32 idx = dport - global->port_base;
-    if (idx >= global->flow_count || idx >= MAX_TCP_FLOWS)
-        goto unmatched;
+    __u32 idx;
+    if (mixed_has_2d_rx) {
+        idx = tcp_rx_resolve_2d(dport, inner.dst[0], inner.dst[1], inner.dst[2], inner.dst[3]);
+        if (idx >= MAX_TCP_FLOWS)
+            goto unmatched;
+    } else {
+        if (dport < global->port_base)
+            goto unmatched;
+        idx = dport - global->port_base;
+        if (idx >= global->flow_count || idx >= MAX_TCP_FLOWS)
+            goto unmatched;
+    }
     struct tcp_flow *f = bpf_map_lookup_elem(&tcp_flow_map, &idx);
     if (!f)
         goto unmatched;

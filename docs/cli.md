@@ -545,7 +545,7 @@ A response timeout fails its flow, and a short response or an early close fails 
 `tcp.target_cps` records the requested connection rate; `tcp.port_reuses` counts successful starts on reused ports.
 The `tcp.start_dropped_*` counters distinguish late workers, busy owned slots, quarantine waits, the bounded scan limit and service reserved for existing connections.
 `tcp.port_exhausted` remains false: repetition waits for the source-port quarantine instead of stopping on exhaustion.
-`--tcp-flow-report` is rejected when `connections` may reuse source ports; use the cumulative summary counters instead.
+`--tcp-flow-report` is rejected when `connections` is `0` or exceeds the group's allocated ports (including port reuse and 2D multi-source-IP grids); use the cumulative summary counters instead.
 `tcp.reason`, `tcp.load_seconds`, `tcp.drain_linger_seconds`, `tcp.started_cps`, `tcp.established_cps`, and `tcp.done_cps` match the final connection-rate log.
 CPS uses the load-period snapshot divided by `load_seconds`, excluding establishments and completions during drain.
 `mixed` contains the existing dispatch, packet/TCP TX, RX reply, and RX diagnostic counters.

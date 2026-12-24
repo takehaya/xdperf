@@ -31,7 +31,8 @@
 #include "xdp_prog.h"
 #include "xdp_utils.h"
 
-#define MAX_TCP_FLOWS 65536
+#define MAX_TCP_FLOWS 2097152
+#define DEFAULT_TCP_FLOW_ENTRIES 65536
 #define TCP_TX_SCAN 8 // flows examined per TX iteration before giving up
 #define TCP_HDR_LEN 20
 #define TCP_SYN_OPT_LEN 8 // MSS(4) + NOP(1) + WS(3)
@@ -111,10 +112,14 @@ struct tcp_flow {
 };
 
 struct tcp_cfg {
-    __u32 flow_count;  // retained connection states, including old DONE entries
-    __u32 slot_count;  // nonzero only in connection repetition mode
-    __u32 slot_first;  // first slot index owned by this group (0 for global/single-group)
-    __u32 flow_first;  // first tcp_flow_map index owned by this group (0 for global/single-group)
+    __u32 flow_count; // retained connection states, including old DONE entries
+    __u32 slot_count; // nonzero only in connection repetition mode
+    __u32 slot_first; // first slot index owned by this group (0 for global/single-group)
+    __u32 flow_first; // first tcp_flow_map index owned by this group (0 for global/single-group)
+    __u32 grid_ips;   // >1 when this group shares grid_ports across grid_ips source IPs (2D grid)
+    __u32 grid_ports; // ports per source IP in a 2D grid (flow_count == grid_ips * grid_ports)
+    __u16 port_first; // first source port owned by this group (for 2D RX dispatch)
+    __u16 _grid_pad;
     __u32 window_segs; // max segments in flight per flow
     __u16 mss;         // payload bytes per segment
     __u16 port_base;   // src port = port_base + flow_idx (host order)
@@ -229,6 +234,66 @@ const volatile __u32 mixed_has_payload SEC(".rodata.mixed") = 0;
 // RX handles rounds behind this constant; TX has its own entry point
 // (xdp_tx_tcp_mixed_xchg), so the other TX entries compile without them.
 const volatile __u32 mixed_has_exchange SEC(".rodata.mixed") = 0;
+// 2D (src_ip, src_port) RX lookup when any repeating group expands across multiple source IPs.
+const volatile __u32 mixed_has_2d_rx SEC(".rodata.mixed") = 0;
+
+// Port -> (group + 1) table for 2D RX dispatch (0 = port outside all TCP groups).
+struct tcp_port_groups {
+    __u8 group[65536];
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct tcp_port_groups);
+} tcp_port_group_map SEC(".maps");
+
+// Read-only (dst_ip, group) -> flow_base map for 2D RX lookup.
+struct tcp_rx_ip_key {
+    __u32 dst_addr[4];
+    __u32 group;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 64);
+    __type(key, struct tcp_rx_ip_key);
+    __type(value, __u32);
+} tcp_rx_ip_map SEC(".maps");
+
+// Global function taking only scalars so the verifier checks 2D RX lookup once.
+// Returns a flow index < MAX_TCP_FLOWS on match, or MAX_TCP_FLOWS on miss.
+__noinline __u32 tcp_rx_resolve_2d(__u32 dport, __u32 d0, __u32 d1, __u32 d2, __u32 d3)
+{
+    __u32 zero = 0;
+    const struct tcp_port_groups *pg = bpf_map_lookup_elem(&tcp_port_group_map, &zero);
+    if (!pg)
+        return MAX_TCP_FLOWS;
+    __u32 p = dport;
+    asm volatile("" : "+r"(p));
+    p &= 0xffff;
+    __u8 gid1 = pg->group[p];
+    if (!gid1 || gid1 > 16)
+        return MAX_TCP_FLOWS;
+    __u32 gid = (__u32)(gid1 - 1);
+    const struct tcp_template *tmpl = bpf_map_lookup_elem(&tcp_template_map, &gid);
+    if (!tmpl || p < tmpl->cfg.port_first)
+        return MAX_TCP_FLOWS;
+    __u32 poff = p - tmpl->cfg.port_first;
+    if (tmpl->cfg.grid_ips <= 1) {
+        if (poff >= tmpl->cfg.flow_count)
+            return MAX_TCP_FLOWS;
+        __u32 idx = tmpl->cfg.flow_first + poff;
+        return idx < MAX_TCP_FLOWS ? idx : MAX_TCP_FLOWS;
+    }
+    if (poff >= tmpl->cfg.grid_ports)
+        return MAX_TCP_FLOWS;
+    struct tcp_rx_ip_key key = {.dst_addr = {d0, d1, d2, d3}, .group = gid};
+    const __u32 *base = bpf_map_lookup_elem(&tcp_rx_ip_map, &key);
+    if (!base)
+        return MAX_TCP_FLOWS;
+    __u32 idx = *base + poff;
+    return idx < MAX_TCP_FLOWS ? idx : MAX_TCP_FLOWS;
+}
 
 // Request/response rounds. A flow waits for responses when it has a response
 // size or reads until the peer FIN; every other flow keeps the one-way upload.
@@ -318,7 +383,7 @@ struct tcp_stats {
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, MAX_TCP_FLOWS);
+    __uint(max_entries, DEFAULT_TCP_FLOW_ENTRIES);
     __type(key, __u32);
     __type(value, struct tcp_flow);
 } tcp_flow_map SEC(".maps");
@@ -355,7 +420,7 @@ struct {
 // Only the owner TX worker advances a slot through its disjoint port sequence.
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, MAX_TCP_FLOWS);
+    __uint(max_entries, DEFAULT_TCP_FLOW_ENTRIES);
     __type(key, __u32);
     __type(value, __u32);
 } tcp_slot_map SEC(".maps");
@@ -516,9 +581,21 @@ __noinline int tcp_slot_resolve(__u32 slot, __u64 now)
         __u64 id = f->connection_id + cfg->slot_count;
         if (!global->drain && !global->abort && (!cfg->end_ns || now < cfg->end_ns) &&
             (!cfg->connections || id < cfg->connections)) {
-            __u32 next = idx + cfg->slot_count;
-            if (next >= cfg->flow_first + cfg->flow_count || next < cfg->flow_first)
-                next = cfg->flow_first + (slot - cfg->slot_first);
+            __u32 next;
+            if (cfg->grid_ips > 1 && cfg->grid_ports > 0) {
+                if (idx < cfg->flow_first)
+                    return -1;
+                __u32 rel = idx - cfg->flow_first;
+                __u32 pos = (rel % cfg->grid_ports) * cfg->grid_ips + (rel / cfg->grid_ports);
+                __u32 next_pos = pos + cfg->slot_count;
+                if (next_pos >= cfg->flow_count)
+                    next_pos = slot - cfg->slot_first;
+                next = cfg->flow_first + (next_pos % cfg->grid_ips) * cfg->grid_ports + (next_pos / cfg->grid_ips);
+            } else {
+                next = idx + cfg->slot_count;
+                if (next >= cfg->flow_first + cfg->flow_count || next < cfg->flow_first)
+                    next = cfg->flow_first + (slot - cfg->slot_first);
+            }
             struct tcp_flow *n = bpf_map_lookup_elem(&tcp_flow_map, &next);
             if (!n)
                 return -1;
