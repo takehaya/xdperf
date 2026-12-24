@@ -5,9 +5,11 @@
 //
 //	go run scripts/compare_bpf_objects.go old.o new.o
 //
-// Build both objects with the same toolchain, such as make bpf-gen. Every
-// instruction field is compared, including call targets and the names of
-// BPF subprograms. Line info is not. It exits 1 when anything differs.
+// Build both objects with the same toolchain, such as make bpf-gen. For each
+// program it compares the type, attach type, attach target, section, license
+// and every instruction's opcode, registers, offset, constant, call target
+// and subprogram name; for each map the type, sizes, flags and contents.
+// Line info and BTF are not compared. It exits 1 when anything differs.
 package main
 
 import (
@@ -53,6 +55,12 @@ func comparePrograms(a, b map[string]*ebpf.ProgramSpec) int {
 			differ++
 			continue
 		}
+		if pa.Type != pb.Type || pa.AttachType != pb.AttachType || pa.AttachTo != pb.AttachTo ||
+			pa.SectionName != pb.SectionName || pa.License != pb.License {
+			fmt.Printf("program %s: type, attach or section differs\n", name)
+			differ++
+			continue
+		}
 		if msg := compareInstructions(pa.Instructions, pb.Instructions); msg != "" {
 			fmt.Printf("program %s: %s\n", name, msg)
 			differ++
@@ -64,17 +72,25 @@ func comparePrograms(a, b map[string]*ebpf.ProgramSpec) int {
 }
 
 func compareInstructions(a, b asm.Instructions) string {
+	first, count := -1, 0
 	for i := range min(len(a), len(b)) {
 		x, y := a[i], b[i]
 		if x.OpCode != y.OpCode || x.Dst != y.Dst || x.Src != y.Src || x.Offset != y.Offset ||
 			x.Constant != y.Constant || x.Reference() != y.Reference() || x.Symbol() != y.Symbol() {
-			return fmt.Sprintf("instruction %d differs: %v -> %v (new source: %v)", i, x, y, y.Source())
+			if first < 0 {
+				first = i
+			}
+			count++
 		}
 	}
-	if len(a) != len(b) {
-		return fmt.Sprintf("length differs: %d -> %d instructions", len(a), len(b))
+	if first < 0 && len(a) == len(b) {
+		return ""
 	}
-	return ""
+	msg := fmt.Sprintf("%d -> %d instructions, %d differ at the same index", len(a), len(b), count)
+	if first >= 0 {
+		msg += fmt.Sprintf("; first at %d: %v -> %v (new source: %v)", first, a[first], b[first], b[first].Source())
+	}
+	return msg
 }
 
 func compareMaps(a, b map[string]*ebpf.MapSpec) int {
