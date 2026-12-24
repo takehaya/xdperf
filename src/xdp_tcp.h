@@ -576,6 +576,92 @@ static __always_inline int mixed_flow_closed(__u8 state)
     return state == TF_DONE || state == TF_FAILED || state == TF_SKIPPED;
 }
 
+// Sets *next to the flow index that follows *idx in the slot's port sequence
+// and returns 1, or returns 0 when the group is a 2D grid and *idx lies below
+// its first flow.
+static __always_inline int tcp_slot_next(const struct tcp_cfg *cfg, const __u32 *slot, const __u32 *idx, __u32 *next)
+{
+    if (cfg->grid_ips > 1 && cfg->grid_ports > 0) {
+        if (*idx < cfg->flow_first)
+            return 0;
+        __u32 rel = *idx - cfg->flow_first;
+        __u32 pos = (rel % cfg->grid_ports) * cfg->grid_ips + (rel / cfg->grid_ports);
+        __u32 next_pos = pos + cfg->slot_count;
+        if (next_pos >= cfg->flow_count)
+            next_pos = *slot - cfg->slot_first;
+        *next = cfg->flow_first + (next_pos % cfg->grid_ips) * cfg->grid_ports + (next_pos / cfg->grid_ips);
+    } else {
+        *next = *idx + cfg->slot_count;
+        if (*next >= cfg->flow_first + cfg->flow_count || *next < cfg->flow_first)
+            *next = cfg->flow_first + (*slot - cfg->slot_first);
+    }
+    return 1;
+}
+
+// Resets the closed flow entry n for its next generation. Returns 1 when
+// *rec holds the ledger of the generation it replaces, for tcp_flow_rb.
+// The caller holds n->lock, has checked the quarantine (reuse_delay_ns) and
+// sets connection_id. Under the lock this stays __always_inline and calls no
+// BPF helper, DEBUG_PRINT included (6.1 and 6.6 reject any call while a spin
+// lock is held), which is why the caller draws iss before taking the lock.
+static __always_inline int tcp_slot_recycle(struct tcp_flow *n, const __u32 *next, __u32 iss, struct tcp_flow_record *rec)
+{
+    int emit = 0;
+    if (mixed_has_flow_report && n->started) {
+        rec->connection_id = n->connection_id;
+        rec->tx_pkts = n->tx_pkts;
+        rec->tx_data = n->tx_data;
+        rec->tx_rtx = n->tx_rtx;
+        rec->rx_pkts = n->rx_pkts;
+        rec->rx_replies = n->rx_replies;
+        rec->bytes_acked = n->bytes_acked;
+        rec->flow_idx = *next;
+        rec->src_port = n->src_port;
+        rec->state = n->state;
+        rec->template_id = (__u8)n->template_id;
+        emit = 1;
+    }
+    // shortcut: quarantine >= 1s outlasts microsecond frame construction outside
+    // the lock; revisit with reference protection if sub-second reuse is added.
+    n->state = TF_CLOSED;
+    n->syn_retries = n->fin_retries = n->dup_acks = 0;
+    n->rtx_pending = n->peer_fin = n->wscale = n->rtx_retries = 0;
+    n->mss = n->syn_rst = n->ts_enabled = n->started = 0;
+    n->iss = iss;
+    n->snd_una = n->snd_nxt = n->snd_max = n->rcv_nxt = n->snd_wnd = 0;
+    n->ts_recent = 0;
+    // ts_clock is monotonic across generations; bytes_target/template are immutable.
+    // Round state (rx_bytes, rounds_done, ...) is reset by the exchange
+    // decision at SYN, so this function stays the one-way code.
+    n->ts_recent_ns = n->bytes_acked = n->last_send_ns = n->last_ack_ns = 0;
+    n->tx_pkts = n->tx_data = n->tx_rtx = n->rx_replies = n->rx_pkts = 0;
+    n->closed_ns = 0;
+    return emit;
+}
+
+// Returns 0 without writing *id in a group that does not repeat connections.
+// Otherwise sets *id to the slot's next connection id and returns whether it
+// may open: not after drain, abort or end_ns, nor once *id reaches the
+// connection limit. The caller checks the quarantine under the lock.
+static __always_inline int tcp_slot_reusable(const struct tcp_cfg *global, const struct tcp_cfg *cfg, const struct tcp_flow *f,
+                                             __u64 now, __u64 *id)
+{
+    if (!cfg->slot_count)
+        return 0;
+    *id = f->connection_id + cfg->slot_count;
+    return !global->drain && !global->abort && (!cfg->end_ns || now < cfg->end_ns) && (!cfg->connections || *id < cfg->connections);
+}
+
+static __always_inline void tcp_slot_count_closed(const struct mixed_cfg *mix, __u32 slot)
+{
+    if (mix && mix->workers) {
+        __u32 owner = slot % mix->workers;
+        __u32 *closed = bpf_map_lookup_elem(&mixed_closed_map, &owner);
+        if (closed)
+            __sync_fetch_and_add(closed, 1);
+    }
+}
+
 // A slot owns its group's disjoint port sequence, wrapping to flow_first + (slot - slot_first).
 // Returns the flow index of the slot's current flow, -1 without one, -2 when
 // the next generation is still quarantined. A global function, so the verifier
@@ -599,85 +685,37 @@ __noinline int tcp_slot_resolve(__u32 slot, __u64 now)
     __u32 group = f->template_id;
     const struct tcp_template *tmpl = bpf_map_lookup_elem(&tcp_template_map, &group);
     const struct tcp_cfg *cfg = (mix && mix->groups > 1 && tmpl && tmpl->cfg.flow_count) ? &tmpl->cfg : global;
-    if (cfg->slot_count) {
-        __u64 id = f->connection_id + cfg->slot_count;
-        if (!global->drain && !global->abort && (!cfg->end_ns || now < cfg->end_ns) &&
-            (!cfg->connections || id < cfg->connections)) {
-            __u32 next;
-            if (cfg->grid_ips > 1 && cfg->grid_ports > 0) {
-                if (idx < cfg->flow_first)
-                    return -1;
-                __u32 rel = idx - cfg->flow_first;
-                __u32 pos = (rel % cfg->grid_ports) * cfg->grid_ips + (rel / cfg->grid_ports);
-                __u32 next_pos = pos + cfg->slot_count;
-                if (next_pos >= cfg->flow_count)
-                    next_pos = slot - cfg->slot_first;
-                next = cfg->flow_first + (next_pos % cfg->grid_ips) * cfg->grid_ports + (next_pos / cfg->grid_ips);
-            } else {
-                next = idx + cfg->slot_count;
-                if (next >= cfg->flow_first + cfg->flow_count || next < cfg->flow_first)
-                    next = cfg->flow_first + (slot - cfg->slot_first);
+    __u64 id;
+    if (tcp_slot_reusable(global, cfg, f, now, &id)) {
+        __u32 next;
+        if (!tcp_slot_next(cfg, &slot, &idx, &next))
+            return -1;
+        struct tcp_flow *n = bpf_map_lookup_elem(&tcp_flow_map, &next);
+        if (!n)
+            return -1;
+        struct tcp_flow_record rec = {0};
+        int emit = 0;
+        __u32 iss = bpf_get_prandom_u32();
+        bpf_spin_lock(&n->lock);
+        if (mixed_flow_closed(n->state)) {
+            if (now < n->closed_ns || now - n->closed_ns < cfg->reuse_delay_ns) {
+                bpf_spin_unlock(&n->lock);
+                return -2;
             }
-            struct tcp_flow *n = bpf_map_lookup_elem(&tcp_flow_map, &next);
-            if (!n)
-                return -1;
-            struct tcp_flow_record rec = {0};
-            int emit = 0;
-            __u32 iss = bpf_get_prandom_u32();
-            bpf_spin_lock(&n->lock);
-            if (mixed_flow_closed(n->state)) {
-                if (now < n->closed_ns || now - n->closed_ns < cfg->reuse_delay_ns) {
-                    bpf_spin_unlock(&n->lock);
-                    return -2;
-                }
-                if (mixed_has_flow_report && n->started) {
-                    rec.connection_id = n->connection_id;
-                    rec.tx_pkts = n->tx_pkts;
-                    rec.tx_data = n->tx_data;
-                    rec.tx_rtx = n->tx_rtx;
-                    rec.rx_pkts = n->rx_pkts;
-                    rec.rx_replies = n->rx_replies;
-                    rec.bytes_acked = n->bytes_acked;
-                    rec.flow_idx = next;
-                    rec.src_port = n->src_port;
-                    rec.state = n->state;
-                    rec.template_id = (__u8)n->template_id;
-                    emit = 1;
-                }
-                // shortcut: quarantine >= 1s outlasts microsecond frame construction outside
-                // the lock; revisit with reference protection if sub-second reuse is added.
-                n->state = TF_CLOSED;
-                n->syn_retries = n->fin_retries = n->dup_acks = 0;
-                n->rtx_pending = n->peer_fin = n->wscale = n->rtx_retries = 0;
-                n->mss = n->syn_rst = n->ts_enabled = n->started = 0;
-                n->iss = iss;
-                n->snd_una = n->snd_nxt = n->snd_max = n->rcv_nxt = n->snd_wnd = 0;
-                n->ts_recent = 0;
-                // ts_clock is monotonic across generations; bytes_target/template are immutable.
-                // Round state (rx_bytes, rounds_done, ...) is reset by the exchange
-                // decision at SYN, so this function stays the one-way code.
-                n->ts_recent_ns = n->bytes_acked = n->last_send_ns = n->last_ack_ns = 0;
-                n->tx_pkts = n->tx_data = n->tx_rtx = n->rx_replies = n->rx_pkts = 0;
-                n->closed_ns = 0;
-            }
-            n->connection_id = id;
-            bpf_spin_unlock(&n->lock);
-            if (emit && bpf_ringbuf_output(&tcp_flow_rb, &rec, sizeof(rec), 0) < 0) {
-                struct tcp_stats *st = bpf_map_lookup_elem(&tcp_stats_map, &zero);
-                if (st)
-                    st->ringbuf_drops++;
-            }
-            *current = next;
-            return next;
+            emit = tcp_slot_recycle(n, &next, iss, &rec);
         }
+        n->connection_id = id;
+        bpf_spin_unlock(&n->lock);
+        if (emit && bpf_ringbuf_output(&tcp_flow_rb, &rec, sizeof(rec), 0) < 0) {
+            struct tcp_stats *st = bpf_map_lookup_elem(&tcp_stats_map, &zero);
+            if (st)
+                st->ringbuf_drops++;
+        }
+        *current = next;
+        return next;
     }
     *current = 0xffffffff;
-    if (mix && mix->workers) {
-        __u32 owner = slot % mix->workers;
-        __u32 *closed = bpf_map_lookup_elem(&mixed_closed_map, &owner);
-        if (closed)
-            __sync_fetch_and_add(closed, 1);
-    }
+    tcp_slot_count_closed(mix, slot);
     return -1;
 }
 
@@ -953,6 +991,138 @@ static __always_inline int tcp_tx_step_any(__u32 idx, struct tcp_mixed_decision 
     return extended ? tcp_tx_step_ext(idx, d) : tcp_tx_step(idx, d);
 }
 
+// Counts a built frame: the flow's ledger, sel->started at its first SYN, and
+// the per-kind counters.
+static __always_inline void tcp_tx_count_sent(struct tcp_flow *sel, const struct tcp_template *tmpl, const struct tcp_cfg *global,
+                                              struct tcp_stats *st, const struct tcp_tx_action *act, const __u32 *zero)
+{
+    int kind = act->kind;
+    __sync_fetch_and_add(&sel->tx_pkts, 1);
+    st->tx_pkts++;
+    if (kind == TXA_DATA)
+        __sync_fetch_and_add(&sel->tx_data, 1);
+    else if (kind == TXA_RTX_TO || kind == TXA_RTX_DUPACK || kind == TXA_RTX_GBN)
+        __sync_fetch_and_add(&sel->tx_rtx, 1);
+
+    switch (kind) {
+    case TXA_SYN:
+        if (!sel->started) {
+            sel->started = 1;
+            st->started++;
+            const struct mixed_cfg *mcfg = bpf_map_lookup_elem(&mixed_cfg_map, zero);
+            const struct tcp_cfg *scfg = (mcfg && mcfg->groups > 1 && tmpl->cfg.flow_count) ? &tmpl->cfg : global;
+            if (scfg->slot_count && sel->connection_id >= scfg->flow_count)
+                st->port_reuses++;
+        }
+        st->syn_sent++;
+        break;
+    case TXA_DATA:
+        st->data_segs++;
+        st->data_bytes += act->len;
+        break;
+    case TXA_FIN:
+        st->fin_sent++;
+        break;
+    case TXA_RTX_TO:
+        st->rtx_segs++;
+        st->rtx_timeouts++;
+        break;
+    case TXA_RTX_DUPACK:
+        st->rtx_segs++;
+        st->rtx_dupack++;
+        break;
+    case TXA_RTX_GBN:
+        st->rtx_segs++;
+        break;
+    case TXA_ACK:
+        st->ack_probes++;
+        break;
+    case TXA_WND_PROBE:
+        st->window_probes++;
+        break;
+    case TXA_RST:
+        st->rst_sent++;
+        break;
+    default:
+        break;
+    }
+}
+
+static __always_inline int tcp_tx_sends(int kind)
+{
+    return kind != TXA_NONE && kind != TXA_CLOSED;
+}
+
+// Returns the kind of the new connection's first frame when a start is
+// permitted and its flow sends, TXA_NONE otherwise, or < 0 when the step's
+// lookups failed, and records a start that sends. Inlined into tcp_tx_run:
+// start and pacing decisions belong in tcp_tx_try_start (see there).
+static __always_inline int tcp_tx_step_start(__u32 selected_group, __u32 first, __u32 count, struct tcp_mixed_decision *decision,
+                                             const int extended, const int exchange)
+{
+    int start = tcp_tx_try_start(selected_group, first, count, decision->now);
+    if (start < 0)
+        return TXA_NONE;
+    decision->allow_start = 1;
+    int kind = tcp_tx_step_any(start, decision, extended, exchange);
+    if (kind < 0)
+        return kind;
+    if (!tcp_tx_sends(kind))
+        return TXA_NONE;
+    tcp_tx_note_start(selected_group);
+    return kind;
+}
+
+// Returns the action kind of the first of up to TCP_TX_SCAN owned flows from
+// *next that has something to send, TXA_NONE when none has, or < 0 when a
+// lookup failed.
+static __always_inline int tcp_tx_scan(const struct tcp_cpu_state *cs, __u32 first, __u32 count, __u32 *next,
+                                       struct tcp_mixed_decision *decision, const int extended, const int exchange)
+{
+    decision->allow_start = 0;
+    int kind = TXA_NONE;
+    for (int i = 0; i < TCP_TX_SCAN; i++) {
+        __u32 idx;
+        __u32 cursor = *next;
+        if (cursor >= count)
+            cursor = 0;
+        *next = cursor + 1;
+        idx = first + cursor * cs->stride;
+        if (idx >= MAX_TCP_FLOWS)
+            continue;
+        // Keep the decision inside the global step: see tcp_tx_step_run.
+        kind = tcp_tx_step_any(idx, decision, extended, exchange);
+        if (kind < 0)
+            return kind;
+        if (tcp_tx_sends(kind))
+            break;
+        kind = TXA_NONE;
+    }
+    return kind;
+}
+
+static __always_inline void tcp_tx_spend_budget(const struct tcp_cfg *global, const __u32 *zero)
+{
+    if (!global->drain && !global->abort) {
+        struct pkt_state *ps = bpf_map_lookup_elem(&pkt_state_map, zero);
+        if (ps && ps->budget)
+            ps->budget--;
+    }
+}
+
+static __always_inline int tcp_tx_build_frame(struct xdp_md *ctx, const struct tcp_template *tmpl, struct tcp_cpu_state *cs,
+                                              struct tcp_mixed_decision *decision, const int extended)
+{
+    int built;
+    if (extended)
+        built = tcp_template_build_ext(ctx, tmpl, cs, &decision->act, &decision->extra);
+    else
+        built = tcp_template_build(ctx, tmpl, cs, &decision->act, &decision->extra.ip_id);
+    if (built >= 0)
+        built = tcp_template_finish(ctx, tmpl, &decision->act, &decision->extra);
+    return built;
+}
+
 // Compile separate entry points for basic and extended TCP templates.
 static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, const int exchange)
 {
@@ -989,38 +1159,14 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
     }
 
     struct tcp_mixed_decision decision = {.now = bpf_ktime_get_ns()};
-    int kind = TXA_NONE;
-
-    int start = tcp_tx_try_start(selected_group, first, count, decision.now);
-    if (start >= 0) {
-        decision.allow_start = 1;
-        kind = tcp_tx_step_any(start, &decision, extended, exchange);
-        if (kind < 0)
-            return XDP_ABORTED;
-        if (kind != TXA_NONE && kind != TXA_CLOSED) {
-            tcp_tx_note_start(selected_group);
-            goto build;
-        }
-    }
-    decision.allow_start = 0;
-    kind = TXA_NONE;
-    for (int i = 0; i < TCP_TX_SCAN; i++) {
-        __u32 idx;
-        __u32 cursor = *next;
-        if (cursor >= count)
-            cursor = 0;
-        *next = cursor + 1;
-        idx = first + cursor * cs->stride;
-        if (idx >= MAX_TCP_FLOWS)
-            continue;
-        // Keep the decision inside the global step: see tcp_tx_step_run.
-        kind = tcp_tx_step_any(idx, &decision, extended, exchange);
-        if (kind < 0)
-            return XDP_ABORTED;
-        if (kind != TXA_NONE && kind != TXA_CLOSED)
-            break;
-        kind = TXA_NONE;
-    }
+    int kind = tcp_tx_step_start(selected_group, first, count, &decision, extended, exchange);
+    if (kind < 0)
+        return XDP_ABORTED;
+    if (kind != TXA_NONE)
+        goto build;
+    kind = tcp_tx_scan(cs, first, count, next, &decision, extended, exchange);
+    if (kind < 0)
+        return XDP_ABORTED;
     if (kind == TXA_NONE) {
         st->idle_iters++;
         return XDP_DROP;
@@ -1032,13 +1178,7 @@ build:;
     struct tcp_template *tmpl = bpf_map_lookup_elem(&tcp_template_map, &group);
     if (!sel || !tmpl)
         return XDP_ABORTED;
-    int built;
-    if (extended)
-        built = tcp_template_build_ext(ctx, tmpl, cs, &decision.act, &decision.extra);
-    else
-        built = tcp_template_build(ctx, tmpl, cs, &decision.act, &decision.extra.ip_id);
-    if (built >= 0)
-        built = tcp_template_finish(ctx, tmpl, &decision.act, &decision.extra);
+    int built = tcp_tx_build_frame(ctx, tmpl, cs, &decision, extended);
     if (built >= 0 && extended && mixed_has_payload && decision.act.len) {
         __u32 id = tmpl->payload_id;
         const struct tcp_payload *p = bpf_map_lookup_elem(&tcp_payload_map, &id);
@@ -1056,61 +1196,8 @@ build:;
         return XDP_DROP;
     }
 
-    kind = decision.act.kind;
-    __sync_fetch_and_add(&sel->tx_pkts, 1);
-    st->tx_pkts++;
-    if (kind == TXA_DATA)
-        __sync_fetch_and_add(&sel->tx_data, 1);
-    else if (kind == TXA_RTX_TO || kind == TXA_RTX_DUPACK || kind == TXA_RTX_GBN)
-        __sync_fetch_and_add(&sel->tx_rtx, 1);
-
-    switch (kind) {
-    case TXA_SYN:
-        if (!sel->started) {
-            sel->started = 1;
-            st->started++;
-            const struct mixed_cfg *mcfg = bpf_map_lookup_elem(&mixed_cfg_map, &zero);
-            const struct tcp_cfg *scfg = (mcfg && mcfg->groups > 1 && tmpl->cfg.flow_count) ? &tmpl->cfg : global;
-            if (scfg->slot_count && sel->connection_id >= scfg->flow_count)
-                st->port_reuses++;
-        }
-        st->syn_sent++;
-        break;
-    case TXA_DATA:
-        st->data_segs++;
-        st->data_bytes += decision.act.len;
-        break;
-    case TXA_FIN:
-        st->fin_sent++;
-        break;
-    case TXA_RTX_TO:
-        st->rtx_segs++;
-        st->rtx_timeouts++;
-        break;
-    case TXA_RTX_DUPACK:
-        st->rtx_segs++;
-        st->rtx_dupack++;
-        break;
-    case TXA_RTX_GBN:
-        st->rtx_segs++;
-        break;
-    case TXA_ACK:
-        st->ack_probes++;
-        break;
-    case TXA_WND_PROBE:
-        st->window_probes++;
-        break;
-    case TXA_RST:
-        st->rst_sent++;
-        break;
-    default:
-        break;
-    }
-    if (!global->drain && !global->abort) {
-        struct pkt_state *ps = bpf_map_lookup_elem(&pkt_state_map, &zero);
-        if (ps && ps->budget)
-            ps->budget--;
-    }
+    tcp_tx_count_sent(sel, tmpl, global, st, &decision.act, &zero);
+    tcp_tx_spend_budget(global, &zero);
     return XDP_TX;
 }
 
@@ -1206,6 +1293,12 @@ struct tcp_rx_resp {
     __u8 flags; // 0 = no reply
 };
 
+// From tcp_rx_reply down to tcp_rx_segment every function runs with f->lock
+// held, taken in tcp_rx_update. Keep them __always_inline and free of BPF
+// helper calls, DEBUG_PRINT included: 6.1 and 6.6 reject any call while a
+// spin lock is held. state and flags are f->state and in->flags as read under
+// the lock; the helpers decide on them and write f->state, and tcp_rx_update
+// counts a close by comparing state with f->state.
 static __always_inline void tcp_rx_reply(struct tcp_rx_resp *r, __u32 seq, __u32 ack, __u8 flags)
 {
     r->seq = seq;
@@ -1213,9 +1306,6 @@ static __always_inline void tcp_rx_reply(struct tcp_rx_resp *r, __u32 seq, __u32
     r->flags = flags;
 }
 
-// State machine under the flow lock; fills *r when a reply is needed.
-// Replies (ACK / RST) use seq = snd_max: after a go-back-N rewind snd_nxt may
-// lie below the peer's RCV.NXT, which would make the segment unacceptable.
 // A response (or several: a download may carry more than one per segment) is
 // complete. One RTT sample per timed request.
 static __always_inline void tcp_xchg_complete(struct tcp_flow *f, struct tcp_stats *st, __u64 done, __u64 now)
@@ -1232,119 +1322,147 @@ static __always_inline void tcp_xchg_complete(struct tcp_flow *f, struct tcp_sta
     f->rounds_done = (__u32)done;
 }
 
-static __always_inline void tcp_rx_update(struct tcp_flow *f, struct tcp_stats *st, const struct tcp_rx_info *in, __u16 cfg_mss,
-                                          __u8 until_fin, __u64 now, struct tcp_rx_resp *r, const struct tcp_rx_timestamp *ts,
-                                          struct tcp_tx_extra *extra, const int timestamps, const int track_closed)
+static __always_inline void tcp_rx_rst(struct tcp_flow *f, struct tcp_stats *st, const struct tcp_rx_info *in, __u8 flags,
+                                       __u8 state, struct tcp_rx_resp *r)
 {
-    __u8 flags = in->flags;
-    __u8 need_ack = 0;
-    __u32 zero = 0;
-    struct tcp_load *load = bpf_map_lookup_elem(&tcp_load_map, &zero);
-
-    bpf_spin_lock(&f->lock);
-    __u8 state = f->state;
-    if (timestamps && f->ts_enabled && !(flags & TCPF_RST)) {
-        if (!ts->has_timestamp)
-            goto out;
-        if ((__s32)(ts->tsval - f->ts_recent) < 0 && (now <= f->ts_recent_ns || now - f->ts_recent_ns < 2073600000000000ULL)) {
-            tcp_rx_reply(r, f->snd_max, f->rcv_nxt, TCPF_ACK);
-            goto out;
-        }
-        if (seq_leq(in->seq, f->rcv_nxt) && (flags & TCPF_ACK) && seq_leq(f->snd_una, in->ack) && seq_leq(in->ack, f->snd_max)) {
-            f->ts_recent = ts->tsval;
-            f->ts_recent_ns = now;
-        }
-    }
-
-    if (flags & TCPF_RST) {
-        st->rst_rcvd++;
-        if (state == TF_SYN_SENT) {
-            // RFC 9293 3.10.7.3: in SYN-SENT a RST is acceptable only if it
-            // acknowledges our SYN; leftovers of an earlier run are ignored.
-            if ((flags & TCPF_ACK) && in->ack == f->iss + 1) {
-                f->state = TF_FAILED;
-                st->failed++;
-            }
-        } else if (tcp_flow_open(state)) {
-            // RFC 5961 3.2: only an RST at exactly rcv_nxt resets the flow;
-            // any other (a stale RST from an earlier connection on this
-            // 4-tuple, a spoofed one) gets a challenge ACK, and a genuine
-            // peer answers that with an RST at the right seq.
-            if (in->seq == f->rcv_nxt) {
-                f->state = TF_FAILED;
-                st->failed++;
-                st->failed_est++;
-            } else {
-                tcp_rx_reply(r, f->snd_max, f->rcv_nxt, TCPF_ACK);
-                st->challenge_acks++;
-            }
-        }
-        goto out;
-    }
-
+    st->rst_rcvd++;
     if (state == TF_SYN_SENT) {
-        if ((flags & (TCPF_SYN | TCPF_ACK)) == (TCPF_SYN | TCPF_ACK) && in->ack == f->iss + 1) {
-            if (timestamps) {
-                f->ts_enabled = ts->has_timestamp;
-                if (ts->has_timestamp) {
-                    f->ts_recent = ts->tsval;
-                    f->ts_recent_ns = now;
-                }
-            }
-            f->rcv_nxt = in->seq + 1;
-            f->snd_una = f->iss + 1;
-            f->wscale = (in->wscale == 0xFF) ? 0 : in->wscale;
-            // RFC 7323 2.2: the window of a SYN / SYN-ACK is never scaled
-            f->snd_wnd = (__u32)in->win;
-            // Never send more than the peer can take (tunnel paths advertise
-            // a smaller MSS). Without the option keep ours: every Linux peer
-            // sends it.
-            f->mss = (in->mss && in->mss < cfg_mss) ? in->mss : cfg_mss;
-            f->state = TF_ESTABLISHED;
-            f->last_ack_ns = now;
-            f->dup_acks = 0;
-            st->synack_rcvd++;
-            st->established++;
-            tcp_rx_reply(r, f->snd_max, f->rcv_nxt, TCPF_ACK);
-        } else if (flags & TCPF_ACK) {
-            // An ACK that does not ack our SYN: the peer still holds a
-            // connection on this 4-tuple (an earlier, aborted run) and sends a
-            // challenge ACK. RFC 9293: reply <SEQ=SEG.ACK><CTL=RST>, then let
-            // TX resend the SYN once immediately.
-            tcp_rx_reply(r, in->ack, 0, TCPF_RST);
-            st->rst_sent++;
-            if (!(f->syn_rst & 2))
-                f->syn_rst = 1;
+        // RFC 9293 3.10.7.3: in SYN-SENT a RST is acceptable only if it
+        // acknowledges our SYN; leftovers of an earlier run are ignored.
+        if ((flags & TCPF_ACK) && in->ack == f->iss + 1) {
+            f->state = TF_FAILED;
+            st->failed++;
+        }
+    } else if (tcp_flow_open(state)) {
+        // RFC 5961 3.2: only an RST at exactly rcv_nxt resets the flow;
+        // any other (a stale RST from an earlier connection on this
+        // 4-tuple, a spoofed one) gets a challenge ACK, and a genuine
+        // peer answers that with an RST at the right seq.
+        if (in->seq == f->rcv_nxt) {
+            f->state = TF_FAILED;
+            st->failed++;
+            st->failed_est++;
         } else {
-            st->unexpected++;
-        }
-        goto out;
-    }
-
-    if (state == TF_DONE) {
-        // The peer retransmits its FIN when our final ACK was lost (no
-        // TIME_WAIT here): answer it again, otherwise it stays in LAST-ACK.
-        if ((flags & (TCPF_FIN | TCPF_ACK)) == (TCPF_FIN | TCPF_ACK) && in->seq + in->payload_len + 1 == f->rcv_nxt &&
-            in->ack == f->snd_max) {
-            f->closed_ns = now;
             tcp_rx_reply(r, f->snd_max, f->rcv_nxt, TCPF_ACK);
+            st->challenge_acks++;
         }
-        goto out;
     }
-    if (!tcp_flow_open(state)) {
-        // CLOSED / FAILED / SKIPPED: the peer still talks to a flow we gave
-        // up on. Reset it (exact seq from its ACK) so it does not linger into
-        // the next run.
-        if (flags & TCPF_ACK) {
-            tcp_rx_reply(r, in->ack, 0, TCPF_RST);
-            st->rst_sent++;
+}
+
+static __always_inline void tcp_rx_syn_sent(struct tcp_flow *f, struct tcp_stats *st, const struct tcp_rx_info *in, __u8 flags,
+                                            __u16 cfg_mss, __u64 now, struct tcp_rx_resp *r, const struct tcp_rx_timestamp *ts,
+                                            const int timestamps)
+{
+    if ((flags & (TCPF_SYN | TCPF_ACK)) == (TCPF_SYN | TCPF_ACK) && in->ack == f->iss + 1) {
+        if (timestamps) {
+            f->ts_enabled = ts->has_timestamp;
+            if (ts->has_timestamp) {
+                f->ts_recent = ts->tsval;
+                f->ts_recent_ns = now;
+            }
         }
-        goto out;
-    }
-    if (!(flags & TCPF_ACK)) {
+        f->rcv_nxt = in->seq + 1;
+        f->snd_una = f->iss + 1;
+        f->wscale = (in->wscale == 0xFF) ? 0 : in->wscale;
+        // RFC 7323 2.2: the window of a SYN / SYN-ACK is never scaled
+        f->snd_wnd = (__u32)in->win;
+        // Never send more than the peer can take (tunnel paths advertise
+        // a smaller MSS). Without the option keep ours: every Linux peer
+        // sends it.
+        f->mss = (in->mss && in->mss < cfg_mss) ? in->mss : cfg_mss;
+        f->state = TF_ESTABLISHED;
+        f->last_ack_ns = now;
+        f->dup_acks = 0;
+        st->synack_rcvd++;
+        st->established++;
+        tcp_rx_reply(r, f->snd_max, f->rcv_nxt, TCPF_ACK);
+    } else if (flags & TCPF_ACK) {
+        // An ACK that does not ack our SYN: the peer still holds a
+        // connection on this 4-tuple (an earlier, aborted run) and sends a
+        // challenge ACK. RFC 9293: reply <SEQ=SEG.ACK><CTL=RST>, then let
+        // TX resend the SYN once immediately.
+        tcp_rx_reply(r, in->ack, 0, TCPF_RST);
+        st->rst_sent++;
+        if (!(f->syn_rst & 2))
+            f->syn_rst = 1;
+    } else {
         st->unexpected++;
-        goto out;
     }
+}
+
+static __always_inline void tcp_rx_data(struct tcp_flow *f, struct tcp_stats *st, const struct tcp_rx_info *in, __u8 state,
+                                        __u8 until_fin, __u64 now)
+{
+    __u32 end = in->seq + in->payload_len;
+    if (!seq_after(in->seq, f->rcv_nxt) && seq_after(end, f->rcv_nxt)) {
+        if (tcp_flow_exchange(mixed_has_exchange, f, until_fin)) {
+            __u32 fresh = end - f->rcv_nxt;
+            f->rx_bytes += fresh;
+            f->last_rx_ns = now;
+            st->resp_bytes += fresh;
+            // Still receiving a response after our FIN (drain): TX
+            // restarts the FIN_WAIT_2 probe timer from last_rx_ns.
+            if (state == TF_FIN_WAIT_2)
+                f->fin_retries = 0;
+            if (f->resp_target) {
+                __u64 done = f->rx_bytes / f->resp_target;
+                if (f->rounds_target && done > f->rounds_target)
+                    done = f->rounds_target;
+                if (done > 0xffffffff)
+                    done = 0xffffffff;
+                if (done > f->rounds_done)
+                    tcp_xchg_complete(f, st, done, now);
+            }
+        }
+        f->rcv_nxt = end; // only the part beyond rcv_nxt is new
+    }
+}
+
+static __always_inline void tcp_rx_fin(struct tcp_flow *f, struct tcp_stats *st, const struct tcp_rx_info *in, __u8 state,
+                                       __u8 until_fin, __u64 now)
+{
+    // accept the FIN only at its place in the sequence space
+    if (!f->peer_fin && in->seq + in->payload_len == f->rcv_nxt) {
+        f->peer_fin = 1;
+        f->rcv_nxt += 1;
+        // Only a FIN that ends our rounds early says anything about the
+        // peer: after our own FIN (drain) the peer is just answering it.
+        if (state == TF_ESTABLISHED && tcp_flow_exchange(mixed_has_exchange, f, until_fin)) {
+            if (until_fin) {
+                if (!f->rounds_done)
+                    tcp_xchg_complete(f, st, 1, now); // the FIN ends the response
+            } else if (!tcp_xchg_all_rounds(f)) {
+                if (f->rx_bytes % f->resp_target)
+                    st->short_responses++;
+                else
+                    st->peer_closed_early++;
+            }
+        }
+    }
+}
+
+static __always_inline void tcp_rx_fin_wait(struct tcp_flow *f, struct tcp_stats *st, __u8 state, __u64 now)
+{
+    if (state == TF_FIN_WAIT_1 && f->snd_una == f->snd_max) {
+        if (f->peer_fin) {
+            f->state = TF_DONE;
+            st->done++;
+        } else {
+            f->state = TF_FIN_WAIT_2;
+            f->fin_retries = 0;
+            f->last_send_ns = now; // FIN_WAIT_2 probe timer
+        }
+    } else if (state == TF_FIN_WAIT_2 && f->peer_fin) {
+        f->state = TF_DONE;
+        st->done++;
+    }
+}
+
+// A segment with ACK on an open flow.
+static __always_inline void tcp_rx_open(struct tcp_flow *f, struct tcp_stats *st, const struct tcp_rx_info *in, __u8 flags,
+                                        __u8 state, __u8 until_fin, __u64 now, struct tcp_rx_resp *r)
+{
+    __u8 need_ack = 0;
     if (flags & TCPF_SYN) {
         // Retransmitted SYN-ACK: our handshake ACK was lost. Ack it again,
         // otherwise the peer keeps retransmitting and eventually resets.
@@ -1352,7 +1470,7 @@ static __always_inline void tcp_rx_update(struct tcp_flow *f, struct tcp_stats *
             tcp_rx_reply(r, f->snd_max, f->rcv_nxt, TCPF_ACK);
         else
             st->unexpected++;
-        goto out;
+        return;
     }
 
     st->acks_rcvd++;
@@ -1389,70 +1507,88 @@ static __always_inline void tcp_rx_update(struct tcp_flow *f, struct tcp_stats *
 
     if (in->payload_len > 0) {
         // the peer sent data: swallow it, acknowledge it
-        __u32 end = in->seq + in->payload_len;
-        if (!seq_after(in->seq, f->rcv_nxt) && seq_after(end, f->rcv_nxt)) {
-            if (tcp_flow_exchange(mixed_has_exchange, f, until_fin)) {
-                __u32 fresh = end - f->rcv_nxt;
-                f->rx_bytes += fresh;
-                f->last_rx_ns = now;
-                st->resp_bytes += fresh;
-                // Still receiving a response after our FIN (drain): TX
-                // restarts the FIN_WAIT_2 probe timer from last_rx_ns.
-                if (state == TF_FIN_WAIT_2)
-                    f->fin_retries = 0;
-                if (f->resp_target) {
-                    __u64 done = f->rx_bytes / f->resp_target;
-                    if (f->rounds_target && done > f->rounds_target)
-                        done = f->rounds_target;
-                    if (done > 0xffffffff)
-                        done = 0xffffffff;
-                    if (done > f->rounds_done)
-                        tcp_xchg_complete(f, st, done, now);
-                }
-            }
-            f->rcv_nxt = end; // only the part beyond rcv_nxt is new
-        }
+        tcp_rx_data(f, st, in, state, until_fin, now);
         need_ack = 1;
     }
     if (flags & TCPF_FIN) {
-        // accept the FIN only at its place in the sequence space
-        if (!f->peer_fin && in->seq + in->payload_len == f->rcv_nxt) {
-            f->peer_fin = 1;
-            f->rcv_nxt += 1;
-            // Only a FIN that ends our rounds early says anything about the
-            // peer: after our own FIN (drain) the peer is just answering it.
-            if (state == TF_ESTABLISHED && tcp_flow_exchange(mixed_has_exchange, f, until_fin)) {
-                if (until_fin) {
-                    if (!f->rounds_done)
-                        tcp_xchg_complete(f, st, 1, now); // the FIN ends the response
-                } else if (!tcp_xchg_all_rounds(f)) {
-                    if (f->rx_bytes % f->resp_target)
-                        st->short_responses++;
-                    else
-                        st->peer_closed_early++;
-                }
-            }
-        }
+        tcp_rx_fin(f, st, in, state, until_fin, now);
         need_ack = 1;
     }
 
-    if (state == TF_FIN_WAIT_1 && f->snd_una == f->snd_max) {
-        if (f->peer_fin) {
-            f->state = TF_DONE;
-            st->done++;
-        } else {
-            f->state = TF_FIN_WAIT_2;
-            f->fin_retries = 0;
-            f->last_send_ns = now; // FIN_WAIT_2 probe timer
-        }
-    } else if (state == TF_FIN_WAIT_2 && f->peer_fin) {
-        f->state = TF_DONE;
-        st->done++;
-    }
+    tcp_rx_fin_wait(f, st, state, now);
     if (need_ack)
         tcp_rx_reply(r, f->snd_max, f->rcv_nxt, TCPF_ACK);
+}
 
-out:
+static __always_inline void tcp_rx_segment(struct tcp_flow *f, struct tcp_stats *st, const struct tcp_rx_info *in, __u8 flags,
+                                           __u8 state, __u16 cfg_mss, __u8 until_fin, __u64 now, struct tcp_rx_resp *r,
+                                           const struct tcp_rx_timestamp *ts, const int timestamps)
+{
+    if (timestamps && f->ts_enabled && !(flags & TCPF_RST)) {
+        if (!ts->has_timestamp)
+            return;
+        if ((__s32)(ts->tsval - f->ts_recent) < 0 && (now <= f->ts_recent_ns || now - f->ts_recent_ns < 2073600000000000ULL)) {
+            tcp_rx_reply(r, f->snd_max, f->rcv_nxt, TCPF_ACK);
+            return;
+        }
+        if (seq_leq(in->seq, f->rcv_nxt) && (flags & TCPF_ACK) && seq_leq(f->snd_una, in->ack) && seq_leq(in->ack, f->snd_max)) {
+            f->ts_recent = ts->tsval;
+            f->ts_recent_ns = now;
+        }
+    }
+
+    if (flags & TCPF_RST) {
+        tcp_rx_rst(f, st, in, flags, state, r);
+        return;
+    }
+
+    if (state == TF_SYN_SENT) {
+        tcp_rx_syn_sent(f, st, in, flags, cfg_mss, now, r, ts, timestamps);
+        return;
+    }
+
+    if (state == TF_DONE) {
+        // The peer retransmits its FIN when our final ACK was lost (no
+        // TIME_WAIT here): answer it again, otherwise it stays in LAST-ACK.
+        if ((flags & (TCPF_FIN | TCPF_ACK)) == (TCPF_FIN | TCPF_ACK) && in->seq + in->payload_len + 1 == f->rcv_nxt &&
+            in->ack == f->snd_max) {
+            f->closed_ns = now;
+            tcp_rx_reply(r, f->snd_max, f->rcv_nxt, TCPF_ACK);
+        }
+        return;
+    }
+    if (!tcp_flow_open(state)) {
+        // CLOSED / FAILED / SKIPPED: the peer still talks to a flow we gave
+        // up on. Reset it (exact seq from its ACK) so it does not linger into
+        // the next run.
+        if (flags & TCPF_ACK) {
+            tcp_rx_reply(r, in->ack, 0, TCPF_RST);
+            st->rst_sent++;
+        }
+        return;
+    }
+    if (!(flags & TCPF_ACK)) {
+        st->unexpected++;
+        return;
+    }
+    tcp_rx_open(f, st, in, flags, state, until_fin, now, r);
+}
+
+// State machine under the flow lock; fills *r when a reply is needed.
+// Replies (ACK / RST) use seq = snd_max: after a go-back-N rewind snd_nxt may
+// lie below the peer's RCV.NXT, which would make the segment unacceptable.
+static __always_inline void tcp_rx_update(struct tcp_flow *f, struct tcp_stats *st, const struct tcp_rx_info *in, __u16 cfg_mss,
+                                          __u8 until_fin, __u64 now, struct tcp_rx_resp *r, const struct tcp_rx_timestamp *ts,
+                                          struct tcp_tx_extra *extra, const int timestamps, const int track_closed)
+{
+    __u8 flags = in->flags;
+    __u32 zero = 0;
+    struct tcp_load *load = bpf_map_lookup_elem(&tcp_load_map, &zero);
+
+    bpf_spin_lock(&f->lock);
+    __u8 state = f->state;
+    tcp_rx_segment(f, st, in, flags, state, cfg_mss, until_fin, now, r, ts, timestamps);
+
     if (timestamps && f->ts_enabled && r->flags) {
         extra->timestamps = 1;
         extra->tsval = tcp_timestamp_clock(f, now);
