@@ -2,6 +2,10 @@ package plugin
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"strings"
 	"testing"
 )
@@ -71,5 +75,65 @@ func TestGeneratorResponseNesting(t *testing.T) {
 		if (err != nil) != (depth >= 10000) {
 			t.Fatalf("depth %d: %v", depth, err)
 		}
+	}
+}
+
+func TestCheckGeneratorJSONLimits(t *testing.T) {
+	array := func(n int) string {
+		return "[" + strings.TrimSuffix(strings.Repeat(`0,`, n), ",") + "]"
+	}
+	object := func(n int) string {
+		members := make([]string, n)
+		for i := range members {
+			members[i] = fmt.Sprintf(`"k%d":0`, i)
+		}
+		return "{" + strings.Join(members, ",") + "}"
+	}
+	for _, tt := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"scalar root", `0`, ""},
+		{"variants at limit", `{"variants":` + array(16) + `}`, ""},
+		{"variants over limit", `{"variants":` + array(17) + `}`, `generator array "variants" exceeds 16 entries`},
+		{"folded variants over limit", `{"VARIANTS":` + array(17) + `}`, `generator array "VARIANTS" exceeds 16 entries`},
+		{"raw template over limit", `{"raw_packet_templatE":` + array(17) + `}`, `generator array "raw_packet_templatE" exceeds 16 entries`},
+		{"unnamed array keeps default limit", `{"variants":[` + array(17) + `]}`, ""},
+		{"other field keeps default limit", `{"variantz":` + array(17) + `}`, ""},
+		{"members at limit", object(16), ""},
+		{"members over limit", object(17), "generator JSON object exceeds member limit"},
+		{"nested members over limit", `{"a":` + object(17) + `}`, "generator JSON object exceeds member limit"},
+		{"duplicate key", `{"a":1,"b":{"x":1},"A":2}`, `duplicate generator JSON key "A"`},
+		{"unicode duplicate key", `{"byteſ":1,"bytes":2}`, `duplicate generator JSON key "bytes"`},
+		{"same key in sibling objects", `{"a":{"k":1},"b":{"k":1}}`, ""},
+		{"17 empty nested arrays", strings.Repeat(`[`, 17) + strings.Repeat(`]`, 17), ""},
+		{"scalar at depth 17", strings.Repeat(`[`, 17) + `0` + strings.Repeat(`]`, 17), "generator JSON exceeds nesting limit"},
+		{"18 nested arrays", strings.Repeat(`[`, 18) + strings.Repeat(`]`, 18), "generator JSON exceeds nesting limit"},
+		{"object at depth 16", strings.Repeat(`{"a":`, 16) + `{}` + strings.Repeat(`}`, 16), ""},
+		{"object value at depth 17", strings.Repeat(`{"a":`, 16) + `{"a":0}` + strings.Repeat(`}`, 16), "generator JSON exceeds nesting limit"},
+		{"trailing value", `{} 0`, "trailing data in plugin response"},
+		{"empty", ``, "EOF"},
+		{"unterminated object", `{"a":0`, "EOF"},
+		{"mismatched close", `{"a":[0}`, "invalid character '}' after array element"},
+		{"missing value", `{"a":}`, "invalid character '}' looking for beginning of value"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkGeneratorJSON([]byte(tt.in))
+			got := ""
+			if err != nil {
+				got = err.Error()
+			}
+			if got != tt.want {
+				t.Fatalf("checkGeneratorJSON(%.60q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+	if err := checkGeneratorJSON(nil); !errors.Is(err, io.EOF) {
+		t.Fatalf("empty input = %v, want io.EOF", err)
+	}
+	var syntax *json.SyntaxError
+	if err := checkGeneratorJSON([]byte(`{"a":}`)); !errors.As(err, &syntax) {
+		t.Fatalf("syntax error = %T, want *json.SyntaxError", err)
 	}
 }

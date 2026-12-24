@@ -97,6 +97,38 @@ func newVariantState(params []guest.VariableParams) *variantState {
 	return state
 }
 
+func paramLabel(p guest.VariableParams, j int) string {
+	if p.ByteStart == guest.ByteStartPacketLength {
+		return "packet length"
+	}
+	return fmt.Sprintf("param %d", j)
+}
+
+// nextParamValue returns the value of param j for the next entry and advances
+// its sequential state.
+func nextParamValue(p guest.VariableParams, j int, state *variantState) (uint64, error) {
+	switch p.PatternType {
+	case guest.ValuePatternTypeSequential:
+		if p.ByteRange.Start > p.ByteRange.End {
+			return 0, fmt.Errorf("%s: invalid range: start %d > end %d", paramLabel(p, j), p.ByteRange.Start, p.ByteRange.End)
+		}
+		value := state.currentValues[j]
+		state.currentValues[j]++
+		if state.currentValues[j] > p.ByteRange.End {
+			state.currentValues[j] = p.ByteRange.Start
+		}
+		return value, nil
+	case guest.ValuePatternTypeMixed:
+		value, err := randomInRange(p.ByteRange.Start, p.ByteRange.End)
+		if err != nil {
+			return 0, fmt.Errorf("%s range error: %w", paramLabel(p, j), err)
+		}
+		return value, nil
+	default:
+		return p.ByteRange.Start, nil
+	}
+}
+
 // generateSingleEntry generates a single diff entry from a variant using the given state
 func generateSingleEntry(variant guest.PacketVariant, state *variantState, baseIdx uint8) (DiffEntry, error) {
 	entry := DiffEntry{
@@ -109,25 +141,9 @@ func generateSingleEntry(variant guest.PacketVariant, state *variantState, baseI
 		// Check if this is a packet length variation
 		if p.ByteStart == guest.ByteStartPacketLength {
 			// Packet length uses uint64 range
-			var value uint64
-			var err error
-			switch p.PatternType {
-			case guest.ValuePatternTypeSequential:
-				if p.ByteRange.Start > p.ByteRange.End {
-					return entry, fmt.Errorf("packet length: invalid range: start %d > end %d", p.ByteRange.Start, p.ByteRange.End)
-				}
-				value = state.currentValues[j]
-				state.currentValues[j]++
-				if state.currentValues[j] > p.ByteRange.End {
-					state.currentValues[j] = p.ByteRange.Start
-				}
-			case guest.ValuePatternTypeMixed:
-				value, err = randomInRange(p.ByteRange.Start, p.ByteRange.End)
-				if err != nil {
-					return entry, fmt.Errorf("packet length range error: %w", err)
-				}
-			default:
-				value = p.ByteRange.Start
+			value, err := nextParamValue(p, j, state)
+			if err != nil {
+				return entry, err
 			}
 			if value > math.MaxUint16 {
 				return entry, fmt.Errorf("packet length %d exceeds max uint16", value)
@@ -150,28 +166,11 @@ func generateSingleEntry(variant guest.PacketVariant, state *variantState, baseI
 			return entry, fmt.Errorf("failed to read bytes at offset %d: %w", p.ByteStart, err)
 		}
 
-		var newValue [8]byte
-		var value uint64
-		switch p.PatternType {
-		case guest.ValuePatternTypeSequential:
-			if p.ByteRange.Start > p.ByteRange.End {
-				return entry, fmt.Errorf("param %d: invalid range: start %d > end %d", j, p.ByteRange.Start, p.ByteRange.End)
-			}
-			value = state.currentValues[j]
-			state.currentValues[j]++
-			if state.currentValues[j] > p.ByteRange.End {
-				state.currentValues[j] = p.ByteRange.Start
-			}
-		case guest.ValuePatternTypeMixed:
-			var rangeErr error
-			value, rangeErr = randomInRange(p.ByteRange.Start, p.ByteRange.End)
-			if rangeErr != nil {
-				return entry, fmt.Errorf("param %d range error: %w", j, rangeErr)
-			}
-		default:
-			value = p.ByteRange.Start
+		value, err := nextParamValue(p, j, state)
+		if err != nil {
+			return entry, err
 		}
-		newValue, err = valueToBytes(value, uint8(p.ByteSize))
+		newValue, err := valueToBytes(value, uint8(p.ByteSize))
 		if err != nil {
 			return entry, fmt.Errorf("failed to convert value to bytes for param %d: %w", j, err)
 		}
@@ -233,78 +232,95 @@ func generateDiffEntriesFromVariantSetWith(rng *rand.Rand, variantSet guest.Pack
 	// Pre-allocate slice to avoid reallocations during append
 	allEntries := make([]DiffEntry, 0, totalCount)
 
+	var err error
 	switch variantSet.Pattern {
 	case guest.VariantSelectionModeSequential:
-		// Distribute count across variants based on weight
-		remaining := totalCount
-		for i, v := range variantSet.Variants {
-			var variantCount int
-			if i == len(variantSet.Variants)-1 {
-				variantCount = remaining
-			} else {
-				variantCount = int(float64(totalCount) * float64(weights[i]) / float64(totalWeight))
-				remaining -= variantCount
-			}
-
-			if variantCount > 0 {
-				state := newVariantState(v.Params)
-				for j := 0; j < variantCount; j++ {
-					entry, err := generateSingleEntry(v, state, uint8(i))
-					if err != nil {
-						return nil, nil, fmt.Errorf("variant %d entry %d: %w", i, j, err)
-					}
-					allEntries = append(allEntries, entry)
-				}
-			}
-		}
-
+		allEntries, err = appendSequentialEntries(allEntries, variantSet.Variants, weights, totalWeight, totalCount)
 	case guest.VariantSelectionModeMixed:
-		// Create state for each variant (to maintain sequential values across selections)
-		variantStates := make([]*variantState, len(variantSet.Variants))
-		for i, v := range variantSet.Variants {
-			variantStates[i] = newVariantState(v.Params)
-		}
-
-		// Generate entries with weighted random variant selection
-		for i := 0; i < totalCount; i++ {
-			// Select variant based on weight
-			var r int64
-			if rng != nil {
-				r = rng.Int63n(int64(totalWeight))
-			} else {
-				r = rand.Int63n(int64(totalWeight))
-			}
-			var cumulative uint32
-			selectedIdx := 0
-			for j := range variantSet.Variants {
-				cumulative += weights[j]
-				if uint32(r) < cumulative {
-					selectedIdx = j
-					break
-				}
-			}
-
-			// Generate single entry from selected variant using its state
-			entry, err := generateSingleEntry(variantSet.Variants[selectedIdx], variantStates[selectedIdx], uint8(selectedIdx))
-			if err != nil {
-				return nil, nil, fmt.Errorf("mixed mode entry %d (variant %d): %w", i, selectedIdx, err)
-			}
-			allEntries = append(allEntries, entry)
-		}
-
+		allEntries, err = appendMixedEntries(allEntries, rng, variantSet.Variants, weights, totalWeight, totalCount)
 	default:
 		// Default to first variant
-		state := newVariantState(variantSet.Variants[0].Params)
-		for i := 0; i < totalCount; i++ {
-			entry, err := generateSingleEntry(variantSet.Variants[0], state, 0)
-			if err != nil {
-				return nil, nil, fmt.Errorf("default mode entry %d: %w", i, err)
-			}
-			allEntries = append(allEntries, entry)
-		}
+		allEntries, err = appendDefaultEntries(allEntries, variantSet.Variants[0], totalCount)
+	}
+	if err != nil {
+		return nil, nil, err
 	}
 
 	return bases, allEntries, nil
+}
+
+func appendSequentialEntries(allEntries []DiffEntry, variants []guest.PacketVariant, weights []uint32, totalWeight uint32, totalCount int) ([]DiffEntry, error) {
+	// Distribute count across variants based on weight
+	remaining := totalCount
+	for i, v := range variants {
+		var variantCount int
+		if i == len(variants)-1 {
+			variantCount = remaining
+		} else {
+			variantCount = int(float64(totalCount) * float64(weights[i]) / float64(totalWeight))
+			remaining -= variantCount
+		}
+
+		if variantCount > 0 {
+			state := newVariantState(v.Params)
+			for j := 0; j < variantCount; j++ {
+				entry, err := generateSingleEntry(v, state, uint8(i))
+				if err != nil {
+					return nil, fmt.Errorf("variant %d entry %d: %w", i, j, err)
+				}
+				allEntries = append(allEntries, entry)
+			}
+		}
+	}
+	return allEntries, nil
+}
+
+func appendMixedEntries(allEntries []DiffEntry, rng *rand.Rand, variants []guest.PacketVariant, weights []uint32, totalWeight uint32, totalCount int) ([]DiffEntry, error) {
+	// Create state for each variant (to maintain sequential values across selections)
+	variantStates := make([]*variantState, len(variants))
+	for i, v := range variants {
+		variantStates[i] = newVariantState(v.Params)
+	}
+
+	// Generate entries with weighted random variant selection
+	for i := 0; i < totalCount; i++ {
+		// Select variant based on weight
+		var r int64
+		if rng != nil {
+			r = rng.Int63n(int64(totalWeight))
+		} else {
+			r = rand.Int63n(int64(totalWeight))
+		}
+		var cumulative uint32
+		selectedIdx := 0
+		for j := range variants {
+			cumulative += weights[j]
+			if uint32(r) < cumulative {
+				selectedIdx = j
+				break
+			}
+		}
+
+		// Generate single entry from selected variant using its state
+		entry, err := generateSingleEntry(variants[selectedIdx], variantStates[selectedIdx], uint8(selectedIdx))
+		if err != nil {
+			return nil, fmt.Errorf("mixed mode entry %d (variant %d): %w", i, selectedIdx, err)
+		}
+		allEntries = append(allEntries, entry)
+	}
+	return allEntries, nil
+}
+
+func appendDefaultEntries(allEntries []DiffEntry, variant guest.PacketVariant, totalCount int) ([]DiffEntry, error) {
+	state := newVariantState(variant.Params)
+	for i := 0; i < totalCount; i++ {
+		entry, err := generateSingleEntry(variant, state, 0)
+		if err != nil {
+			return nil, fmt.Errorf("default mode entry %d: %w", i, err)
+		}
+		allEntries = append(allEntries, entry)
+	}
+	return allEntries, nil
 }
 
 // GenerateVariableEntries generates packet entries from a variable template response

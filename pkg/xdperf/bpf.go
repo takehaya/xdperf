@@ -149,6 +149,44 @@ func diffAffectsChecksum(dv DiffValue, cs guest.ChecksumSpec, pktData []byte, pk
 	return diffStart < pktLen && diffEnd > cs.HeaderStart
 }
 
+func bpfDiffEntry(e DiffEntry, baseInfo BasePacketInfo, maxDiffsPerPacket, maxChecksumEntriesPerBase int) coreelf.BpfDiffEntry {
+	var lenChanged uint8
+	if e.LenChanged {
+		lenChanged = 1
+	}
+	entry := coreelf.BpfDiffEntry{
+		BaseIdx:    e.BaseIdx,
+		DiffCount:  uint8(len(e.Diffs)),
+		PktLen:     e.PacketLen,
+		LenChanged: lenChanged,
+	}
+
+	// Copy diff values (up to maxDiffsPerPacket)
+	// Pre-compute affects_csum bitmask for each diff
+	for i, dv := range e.Diffs {
+		if i >= maxDiffsPerPacket {
+			break
+		}
+		entry.Diffs[i].Offset = dv.Offset
+		entry.Diffs[i].Size = dv.Size
+		entry.Diffs[i].OldValue = dv.OldValue
+		entry.Diffs[i].NewValue = dv.NewValue
+
+		// Compute which checksums this diff affects
+		var affectsCsum uint8
+		for csIdx, cs := range baseInfo.Checksums {
+			if csIdx >= maxChecksumEntriesPerBase {
+				break
+			}
+			if diffAffectsChecksum(dv, cs, baseInfo.Base.Data, e.PacketLen) {
+				affectsCsum |= 1 << csIdx
+			}
+		}
+		entry.Diffs[i].AffectsCsum = affectsCsum
+	}
+	return entry
+}
+
 // initDiffMap initializes the diff map with pre-computed diff entries
 func (x *Xdperf) initDiffMap(entries []DiffEntry, bases []BasePacketInfo, countsPerCPU []uint32, numCpus int) error {
 	if len(entries) == 0 {
@@ -191,41 +229,7 @@ func (x *Xdperf) initDiffMap(entries []DiffEntry, bases []BasePacketInfo, counts
 				}
 
 				e := entries[globalIdx]
-				var lenChanged uint8
-				if e.LenChanged {
-					lenChanged = 1
-				}
-				entrylist[cpu] = coreelf.BpfDiffEntry{
-					BaseIdx:    e.BaseIdx,
-					DiffCount:  uint8(len(e.Diffs)),
-					PktLen:     e.PacketLen,
-					LenChanged: lenChanged,
-				}
-
-				// Copy diff values (up to maxDiffsPerPacket)
-				// Pre-compute affects_csum bitmask for each diff
-				baseInfo := bases[e.BaseIdx]
-				for i, dv := range e.Diffs {
-					if i >= maxDiffsPerPacket {
-						break
-					}
-					entrylist[cpu].Diffs[i].Offset = dv.Offset
-					entrylist[cpu].Diffs[i].Size = dv.Size
-					entrylist[cpu].Diffs[i].OldValue = dv.OldValue
-					entrylist[cpu].Diffs[i].NewValue = dv.NewValue
-
-					// Compute which checksums this diff affects
-					var affectsCsum uint8
-					for csIdx, cs := range baseInfo.Checksums {
-						if csIdx >= maxChecksumEntriesPerBase {
-							break
-						}
-						if diffAffectsChecksum(dv, cs, baseInfo.Base.Data, e.PacketLen) {
-							affectsCsum |= 1 << csIdx
-						}
-					}
-					entrylist[cpu].Diffs[i].AffectsCsum = affectsCsum
-				}
+				entrylist[cpu] = bpfDiffEntry(e, bases[e.BaseIdx], maxDiffsPerPacket, maxChecksumEntriesPerBase)
 			}
 			// else: CPU not using this index, leave as zero value
 		}
