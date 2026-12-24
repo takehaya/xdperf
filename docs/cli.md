@@ -259,7 +259,12 @@ Workers wait inside the XDP program, so each uses a full CPU even at a low rate;
 Each worker ends its `bpf_prog_run` call about once a second and enters a new one, so that the kernel's RCU grace periods can complete; the workers do this at different times.
 A call ends right after a packet that is followed by a gap of about 0.4 ms or more (0.3 ms must be left when the departure is seen), which covers the renewal (about 0.25 ms). When the schedule has no such gap, the packets due during the renewal leave late (one after another, or with `late_policy: "shift"` the schedule moves).
 A worker that is alone in its call (a run with one worker, or the other workers asleep in a long gap) uses a helper thread on a spare CPU for the renewal; without a spare CPU each renewal pauses sending for 10 to 30 ms.
-On a kernel with lazy or full preemption, anything else on the host that changes the XDP dispatcher during the run can pause the workers for about a second each time (longer when several changes follow each other): an XDP attach or detach, another xdperf run starting or ending, or one that enters `bpf_prog_run` repeatedly (`--infinite`, TCP or mixed). Do not run those beside a scheduled run on such a kernel.
+On a kernel with lazy or full preemption, anything else on the host that changes the XDP dispatcher during the run pauses workers: an XDP attach or detach, another xdperf run starting or ending, or one that enters `bpf_prog_run` repeatedly (`--infinite`, TCP or mixed).
+In a run with two or more workers, a worker that has released nothing for about 20 ms although a packet is due (15 to 25 ms after the packet was due) makes the other workers end their calls at once, which lets the change complete. The packets due meanwhile leave late, in one burst. Each time this happens a warning is logged and `pacing.stall_reactions` in the summary goes up.
+For one attach followed by one detach, packets were then 31 to 41 ms late at most, instead of 0.5 to 0.9 s (measured at 1000 pps with 2 to 8 workers on veth, kernel 7.0, with a spare CPU for the helper thread).
+The pause is longer when a second change is already queued, when changes follow each other closely, or when no CPU is spare (54 to 71 ms in a test build that did not use the helper thread for this).
+Another process that stays in `bpf_prog_run` for long, such as a second scheduled xdperf, can extend it to a second or so, because this run cannot end that process's calls. On such kernels only one scheduled run per host is supported.
+Do not change XDP programs or start other xdperf runs beside a scheduled run when its spacing matters, and check `pacing.late_max_ns` afterwards.
 A run starts about 100 ms after setup, which leaves time to enter `bpf_prog_run`.
 For bursts, Poisson arrivals or other patterns, let the plugin return a schedule; see [Departure times](../plugins/README.md#departure-times).
 To check the actual spacing, see the [measurement guide](ja/tx_schedule_measurement.md) (Japanese).
@@ -463,6 +468,8 @@ CPS uses the load-period snapshot divided by `load_seconds`, excluding establish
 For `--tcp-server`, `tcp_server` contains its final counters, including `accepted`, `closed`, `closed_implicit`, `active`, `bytes` (received payload), and errors; the top-level packet counters and rates are zero because this mode uses a separate statistics map.
 `pacing` is included for packet-only runs with `--pps` or a plugin schedule. `late_mean_ns` and `late_max_ns` compare each packet's release in XDP with its scheduled time; delays in the driver, the NIC and on the wire are not included.
 `pacing.late_overflow` is present and true only when the sum of the delays reached its limit (a run far above the rate it can reach); `late_mean_ns` is then a lower bound.
+`pacing.stall_reactions` counts how often a stuck worker made the other workers end their calls (see [`--pps`](#--pps)). Above zero, something changed the host's XDP dispatcher during the run or a worker lost its CPU, and packets left late.
+It counts these reactions, not pauses, so zero does not prove an undisturbed run: a run with one worker never reacts, and neither does one whose other workers are asleep or have finished. Use `pacing.late_max_ns` to see whether sending paused.
 `nic` is included when the packet client uses `--show-nic-stats`, with the same interface-wide counters as its final log.
 Sections that do not apply are omitted; zero counters within a section are included.
 
