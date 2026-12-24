@@ -128,6 +128,7 @@ sudo xdperf run --tcp-server --device eth0 --tcp-listen :5201 --tcp-ack-every 2
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |
 | `--tcp-sweep-after` | `max(65 * --tcp-rto, 2s)` | 最終 ACK が来ない LAST_ACK や完了しない SYN_RCVD のエントリを、最後のパケットからこの時間で片付ける (下記)。相手の FIN / SYN 再送間隔 (最大 `rto << 6`) より長くないと、生きているフローを消して RST を返してしまう |
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | 802.1Q VLAN ID と PCP |
+| `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, 単一ラベル MPLS) 内側の TCP に XDP でそのまま折り返し応答する。非対称トンネル (SRv6, stateful GRE, GTP-U 拡張ヘッダ, 多段 MPLS) は `XDP_PASS` |
 | `--duration` | | 指定時間で終了。無指定なら SIGINT / SIGTERM まで |
 
 1 秒ごとの表示と、終了時の `tcp server final statistics` (`accepted` / `closed` / `bytes` は `xdperf-sink` の JSON と同じ意味):
@@ -159,8 +160,8 @@ veth やコンテナで VLAN を使う場合、この指定は事実上必須で
 
 指定時は、その VID のタグ付きフレームとタグなしフレームを受け付け、タグなしで届いたフレームへの応答にはタグを押し戻します。
 挿入するタグの PCP は `--tcp-vlan-pcp` (既定 0) で指定し、自動設定する広告 MSS からはタグの 4 バイトを引きます。
-VID 未指定 (0) では、タグ付きフレームは XDP_PASS でカーネルへ渡します。
-指定できる VID は 1 つで、QinQ / 802.1ad は扱いません。
+VID 未指定 (0) では、`--tcp-tunnel` 未指定時にタグ付きフレームを XDP_PASS でカーネルへ渡します（`--tcp-tunnel` 指定時は単一 VLAN・QinQ の両タグがフレーム内にある場合に応答します）。
+指定できる VID は 1 つで、`--tcp-tunnel` 未指定時は QinQ / 802.1ad を扱いません（`--tcp-tunnel` 指定時は QinQ や VXLAN [UDP 4789] / GENEVE [UDP 6081, オプション最大 64B] / GTP-U [UDP 2152] / stateless GRE / IPIP・SIT / 単一ラベル MPLS の内側 TCP にそのまま折り返し応答し、VNI・TEID・MPLS ラベル・VLAN 対でフローを分離します）。
 
 相手の設定を変えられる場合は、送信側で `ethtool -K <dev> txvlan off` としてタグをフレーム内に入れる方法もあります (レスポンダ側の VID 指定は必要です)。
 送信側 (`tcpflow.go` などのプラグイン) の VLAN は、経路が 802.1Q の子を通れば自動で付き、それ以外は `base_packet` で指定します。

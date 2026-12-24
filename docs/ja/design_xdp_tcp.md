@@ -297,7 +297,7 @@ DPDK 系のステートフル負荷ツール (TRex ASTF、WARP17、dperf) はい
 
 | 項目 | 範囲 |
 |---|---|
-| L3 / L2 | クライアントと同じ (IPv4 または IPv6、任意で 802.1Q)。受信側 NIC の rx-vlan-offload / veth hwaccel でタグが剥がれたフレームも受け付け、返信にタグを押し戻す |
+| L3 / L2 | クライアントと同じ (IPv4 または IPv6、任意で 802.1Q)。受信側 NIC の rx-vlan-offload / veth hwaccel でタグが剥がれたフレームも受け付け、返信にタグを押し戻す。`--tcp-tunnel` 指定時は対称トンネル (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, 単一ラベル MPLS) の内側 TCP にも応答する (SRv6 等の非対称トンネルは `XDP_PASS`) |
 | 待ち受け | `--tcp-listen [ip]:<port\|lo-hi>[,<port\|lo-hi>...]`（64K ビットのポートビットマップで単一・複数・範囲ポートに対応）。IP を省略 (`:5201`) すると IPv4 の全アドレス、`[::]:5201` で IPv6 の全アドレス。`--tcp-listen 10.0.0.2:80,443,5201-5216` のように指定すれば宛先アドレスも一致条件に入る |
 | 方向 | クライアント→サーバの一方向データ。受けたデータは捨てる。サーバからデータは送らない (固定レスポンス送信は将来) |
 | ACK | 既定は 1 セグメントごとに ACK (`--tcp-ack-every 1`)。N を指定すると N セグメントごと。PSH / FIN 付き、順序外、重複セグメントには即 ACK |
@@ -310,11 +310,13 @@ DPDK 系のステートフル負荷ツール (TRex ASTF、WARP17、dperf) はい
 ### 12.3 データ構造 (src/xdp_tcp_server.h)
 
 ```c
-struct tcp_srv_key {            // (相手の IP, 相手のポート, 自分の IP, 自分のポート)。IPv4 は [0] のみ
+struct tcp_srv_key {            // (内側 4-tuple + テナント識別子)。IPv4 は [0] のみ
     __u32 addr[4];
     __u32 local[4];             // 待ち受けがワイルドカードでも宛先 IP ごとに別フロー
+    __u32 encap_id;             // VNI / TEID / MPLS ラベル / VLAN 対
     __u16 port;
     __u16 local_port;           // 複数ポート待ち受け時にポート単位で分離
+    __u32 encap_kind;           // enum tcp_srv_encap_kind (0=裸/設定VLAN一致)
 };
 
 enum tcp_srv_state { TS_SYN_RCVD = 1, TS_ESTABLISHED, TS_LAST_ACK };
@@ -335,8 +337,8 @@ struct tcp_srv_flow {
 };
 
 struct tcp_srv_cfg {
-    __u16 vlan_id, mss;   // SYN-ACK で広告する MSS
-    __u8  vlan_pcp, ip_version, ack_every, any_addr;
+    __u16 vlan_id, mss, mtu; // SYN-ACK で広告する MSS、トンネル動的クランプ用 MTU
+    __u8  vlan_pcp, ip_version, ack_every, any_addr, tunnel, pad;
     __u32 listen_ip[4];
     __u32 listen_ports[2048]; // 65536-bit ポートビットマップ
 };
@@ -365,7 +367,7 @@ TCP の再送に委ねる。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` 
    `dport` が `listen_ports` ビットマップに立っているかのどれかが外れたら XDP_PASS。ここを通ったパケットは絶対に PASS しない。
 2. IP の申告長 (IPv4 `tot_len` / IPv6 `payload_len`) がフレームに収まり、TCP ヘッダ長 (`doff`) が IP の申告長に収まること、
    および TCP オプション長 (WS / TSopt) が正当であることを確認する。外れたら状態を変えずに DROP (`bad_len++`)。フレーム末尾の Ethernet パディングは許す。
-3. キー = (saddr, sport, daddr, dport) で `tcp_srv_flow_map` を引く。
+3. キー = (saddr, sport, daddr, dport, encap_kind, encap_id) で `tcp_srv_flow_map` を引く。
 
    | 受信 | エントリ | 処理 | 応答 |
    |---|---|---|---|
@@ -389,7 +391,7 @@ TCP の再送に委ねる。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` 
    | 非 RST, `ts_ok` で `TSval < ts_recent` (PAWS) | あり | RFC 7323 5.2 (24 日超アイドルは除外)。`paws_drops++`、`acks_sent++` | ACK (現在の `snd_nxt` / `rcv_nxt`、TSopt 付き) |
 
 4. 応答は受信フレームをその場で書き換えて XDP_TX する。`tcp_srv_reply_map` (PERCPU_ARRAY 1) に応答パラメータを書き、
-   global `__noinline` 関数 `tcp_srv_reply_inplace` に渡すことで verifier 検証を 1 回に抑える。
+   global `__noinline` 関数 `tcp_srv_reply_inner` / `tcp_srv_reply_outer` (および外側 IPv6 UDP 用の `tcp_srv_outer_udp6_lco`) に渡すことで verifier 検証を 1 回に抑えつつ累積スタックを 512B 未満に保つ。
    MAC / IP / ポートの入れ替え、長さ、IPv4 ヘッダチェックサム、TCP チェックサムを再計算し、
    オプション込みの TCP ヘッダ長は定数サイズ 20 / 28 / 32 / 40B (`TCP_SRV_OPT_NONE` / `SYN` / `TS` / `SYN_TS`) で書き込む。
    VLAN 設定時にタグ無しで届いたフレームには `bpf_xdp_adjust_head` でタグを最後に押し戻す。
@@ -409,6 +411,7 @@ RTO を待たずに FIN に進めるため。
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |
 | `--tcp-sweep-after` | `max(65 * --tcp-rto, 2s)` | この時間より古い LAST_ACK / SYN_RCVD エントリを回収する |
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | クライアントと同じ |
+| `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, 単一ラベル MPLS) 内側の TCP へ応答。外側 UDP ポートは保持し、外側 IPv6 UDP チェックサムは LCO で O(1) 計算、SYN-ACK MSS は MTU から動的にクランプする |
 | `--duration` | | 指定時間で終了。無指定なら SIGINT / SIGTERM まで |
 
 処理: 待ち受けアドレスの解釈 → `tcp_srv_cfg` 書込 → `xdp_rx_tcp_server` を `--device` に attach → 1 秒ごとに統計表示と
@@ -444,7 +447,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 - 自前の再送タイマーが無いので、相手が再送してこない限り SYN-ACK / FIN+ACK は再送されない。Linux クライアントは
   SYN / FIN を再送するので実用上は問題ない。
 - `--tcp-listen` でカンマ区切り・範囲指定による複数ポートを 1 プロセスで待ち受けできる (`listen_ports[2048]`)。
-- 固定レスポンス (HTTP 風) の送信、SACK、QinQ、IPv6 拡張ヘッダは未対応。
+- 固定レスポンス (HTTP 風) の送信、SACK、非対称トンネル (SRv6、stateful GRE、GTP-U 拡張ヘッダ、多段 MPLS)、IPv6 拡張ヘッダは未対応 (`XDP_PASS`)。
 - 受信した TCP / IPv4 ヘッダのチェックサムは検証しない (クライアント RX も同じ)。ペイロード全体の和を XDP で取ると
   100G でのレスポンダのコストが数倍になるため。壊れたセグメントを ACK すると相手は再送しないので、バイト数は
   「届いたと主張された量」になる。NIC の RX チェックサムオフロード結果を XDP から読めるようになれば
@@ -574,7 +577,7 @@ TCP グループ別の base_packet、カプセル化、Timestamps、ペイロー
 TCP 送信をプラグイン設定と混合エンジンへ統合し、単独クライアントと混合クライアントの実装重複を解消した。
 `tcpflow.go` は宛先とフロー設定を返し、ホストが経路からテンプレートを生成する。
 `xdp_tx_tcp`、`xdp_rx_tcp` と専用の `tcp_tx_build` は削除した。
-`tcp_tx_run`、`tcp_rx_update`、`tcp_parse_syn_opts` は `xdp_tcp.h` に残し、responder の `tcp_srv_reply_inplace` は `xdp_tcp_server.h` に配置する。
+`tcp_tx_run`、`tcp_rx_update`、`tcp_parse_syn_opts` は `xdp_tcp.h` に残し、responder の `tcp_srv_reply_inner` / `tcp_srv_reply_outer` は `xdp_tcp_server.h` に配置する。
 count の共有予算と lease、完了フローの照合、duration とシグナルの drain は混合経路で維持する。
 `--tcp-flow-report` は引き続きフロー別の CSV を出力する。
 

@@ -281,10 +281,13 @@ type BpfTcpSrvCfg struct {
 	_           structs.HostLayout
 	VlanId      uint16
 	Mss         uint16
+	Mtu         uint16
 	VlanPcp     uint8
 	IpVersion   uint8
 	AckEvery    uint8
 	AnyAddr     uint8
+	Tunnel      uint8
+	Pad         uint8
 	ListenIp    [4]uint32
 	ListenPorts [2048]uint32
 }
@@ -311,29 +314,54 @@ type BpfTcpSrvKey struct {
 	_         structs.HostLayout
 	Addr      [4]uint32
 	Local     [4]uint32
+	EncapId   uint32
 	Port      uint16
 	LocalPort uint16
+	EncapKind uint32
 }
 
 type BpfTcpSrvReply struct {
-	_         structs.HostLayout
-	Seq       uint32
-	Ack       uint32
-	Tsval     uint32
-	Tsecr     uint32
-	L3Off     uint32
-	Mss       uint16
-	VlanId    uint16
-	Flags     uint8
-	OptKind   uint8
-	Wscale    uint8
-	IpVersion uint8
-	PushVlan  uint8
-	VlanPcp   uint8
-	OptWs     uint8
-	OptHasTs  uint8
-	OptTsval  uint32
-	Pad       uint32
+	_           structs.HostLayout
+	Seq         uint32
+	Ack         uint32
+	Tsval       uint32
+	Tsecr       uint32
+	Mss         uint16
+	VlanId      uint16
+	Flags       uint8
+	OptKind     uint8
+	Wscale      uint8
+	IpVersion   uint8
+	PushVlan    uint8
+	VlanPcp     uint8
+	OptWs       uint8
+	OptHasTs    uint8
+	OptTsval    uint32
+	OuterL3Off  uint32
+	OuterUdpOff uint32
+	GtpuOff     uint32
+	MplsOff     uint32
+	InnerEthOff uint32
+	L3Off       uint32
+	L4Off       uint32
+	IpEnd       uint32
+	InnerLimit  uint32
+	PayloadLen  uint32
+	EncapId     uint32
+	EncapKind   uint32
+	SrcIp       [4]uint32
+	DstIp       [4]uint32
+	OuterPseudo uint64
+	InnerPseudo uint64
+	HdrLen      uint32
+	OuterIpVer  uint8
+	Tagged      uint8
+	OuterVlans  uint8
+	ReplyTcpLen uint8
+	Key         BpfTcpSrvKey
+	_           [4]byte
+	NewFlow     BpfTcpSrvFlow
+	Scratch     [64]uint8
 }
 
 type BpfTcpSrvStats struct {

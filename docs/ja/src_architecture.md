@@ -21,7 +21,7 @@ src/
 ├── xdp_tcp_template_ext.h Timestampsとパターン用の拡張builder
 ├── xdp_tcp_timestamp.h TCP Timestampの状態とオプション処理
 ├── xdp_tcp_payload.h 繰り返しペイロードのチェックサムと書き込み
-├── xdp_tcp_server.h XDP TCP レスポンダ（xdp_rx_tcp_server、tcp_srv_reply_inplace、--tcp-server、LRU_HASH のフローテーブル）
+├── xdp_tcp_server.h XDP TCP レスポンダ（xdp_rx_tcp_server、tcp_srv_reply_inner/outer、--tcp-server、LRU_HASH のフローテーブル）
 └── xdp_prog.c      XDPプログラム本体（TX/RX/チェックサム）
 ```
 

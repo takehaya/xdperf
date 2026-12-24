@@ -35,7 +35,7 @@ A required option such as `--device` can be supplied through its environment var
 
 Values use the same formats and validation as CLI flags, including count/PPS suffixes and Go durations.
 Set booleans to `true` or `false`; a CLI flag such as `--recv=false` overrides an environment value of `true`.
-Explicit `--tcp-mss`, `--tcp-rto`, `--tcp-vlan-id`, or `--tcp-vlan-pcp` requires `--tcp-server`, including when supplied through `XDPERF_TCP_*`.
+Explicit `--tcp-mss`, `--tcp-rto`, `--tcp-vlan-id`, `--tcp-vlan-pcp`, or `--tcp-tunnel` requires `--tcp-server`, including when supplied through `XDPERF_TCP_*`.
 Even explicit zero or default values are rejected without the responder.
 
 ```shell
@@ -235,7 +235,8 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 | `--tcp-ack-every` | `1` | ACK every N in-order data segments (1..255); PSH/FIN/out-of-order get immediate ACKs |
 | `--tcp-mss` | MTU-sized, 1448 IPv4 / 1428 IPv6 | Responder only: advertised MSS, minimum 64 |
 | `--tcp-rto` | `200ms` | Responder only: stale-flow retention timeout basis |
-| `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | Responder only: 802.1Q VID and PCP; with a nonzero VID, tag replies even to untagged frames (veth/rx offload). VID 0 passes tagged frames to the kernel |
+| `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | Responder only: 802.1Q VID and PCP; with a nonzero VID, tag replies even to untagged frames (veth/rx offload). VID 0 passes tagged frames to the kernel unless `--tcp-tunnel` is set |
+| `--tcp-tunnel` | `false` | Responder only: parse and reply inside symmetric outer tunnels (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, single-label MPLS); asymmetric tunnels pass via `XDP_PASS` |
 
 The responder accepts duration without PPS and rejects `--swap-resp`,
 `--rx-device`, `--count`, and `--infinite`.

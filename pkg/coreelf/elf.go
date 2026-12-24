@@ -59,9 +59,10 @@ func ReadCollectionWithSizes(constants map[string]any, sizes map[string]uint32, 
 	return readCollection(constants, sizes, true, debug...)
 }
 
-// ReadBaseCollectionWithSizes defers mixed TCP programs until the plugin returns
-// a mixed variant set. Ordinary packet and TCP responder startup avoid their
-// verifier cost. ReadCollectionWithSizes still loads everything for load tests.
+// ReadBaseCollectionWithSizes defers mixed TCP programs (until a plugin
+// returns mixed variants) and xdp_rx_tcp_server (until LoadTCPServerProgram is
+// called in --tcp-server mode) so ordinary startup avoids their verifier cost.
+// ReadCollectionWithSizes still loads everything for load tests.
 func ReadBaseCollectionWithSizes(constants map[string]any, sizes map[string]uint32, debug ...bool) (*BpfObjects, *ebpf.CollectionSpec, error) {
 	return readCollection(constants, sizes, false, debug...)
 }
@@ -129,7 +130,7 @@ func readCollection(constants map[string]any, sizes map[string]uint32, mixed boo
 			MaxDiffsPerPacket: base.MaxDiffsPerPacket, MaxPacketSize: base.MaxPacketSize,
 			MinPacketSize: base.MinPacketSize, SwapResp: base.SwapResp,
 		}
-		objs.XdpPassDummy, objs.XdpRx, objs.XdpRxTcpServer = base.XdpPassDummy, base.XdpRx, base.XdpRxTcpServer
+		objs.XdpPassDummy, objs.XdpRx = base.XdpPassDummy, base.XdpRx
 		objs.XdpTx, objs.XdpTxChecksum, objs.XdpTxCsumDiff, objs.XdpTxCsumRecalc = base.XdpTx, base.XdpTxChecksum, base.XdpTxCsumDiff, base.XdpTxCsumRecalc
 	}
 
@@ -225,9 +226,17 @@ func LoadDummyProgram() (*ebpf.Program, func(), error) {
 // Only called in debug mode — instruction-level verifier logging is expensive and
 // can OOM in memory-constrained CI VMs (especially on older kernels like 6.1).
 func loadWithVerifierLog(spec *ebpf.CollectionSpec, objs any) error {
-	err := spec.LoadAndAssign(objs, &ebpf.CollectionOptions{
+	return loadWithVerifierLogOpts(spec, objs, nil)
+}
+
+func loadWithVerifierLogOpts(spec *ebpf.CollectionSpec, objs any, base *ebpf.CollectionOptions) error {
+	opts := ebpf.CollectionOptions{
 		Programs: ebpf.ProgramOptions{LogSizeStart: 1 << 30, LogLevel: ebpf.LogLevelInstruction},
-	})
+	}
+	if base != nil {
+		opts.MapReplacements = base.MapReplacements
+	}
+	err := spec.LoadAndAssign(objs, &opts)
 	if err == nil {
 		return nil
 	}
@@ -239,8 +248,8 @@ func loadWithVerifierLog(spec *ebpf.CollectionSpec, objs any) error {
 	return err
 }
 
-// Only the programs needed before a plugin selects mixed mode are assigned.
-// Maps remain shared with programs loaded later.
+// Only the programs needed before a plugin selects mixed mode or --tcp-server
+// is requested are assigned. Maps remain shared with programs loaded later.
 type baseObjects struct {
 	BpfMaps
 	// Do not embed BpfVariables: assigning a mixed variable also loads its
@@ -253,11 +262,43 @@ type baseObjects struct {
 	SwapResp           *ebpf.Variable `ebpf:"swap_resp"`
 	XdpPassDummy       *ebpf.Program  `ebpf:"xdp_pass_dummy"`
 	XdpRx              *ebpf.Program  `ebpf:"xdp_rx"`
-	XdpRxTcpServer     *ebpf.Program  `ebpf:"xdp_rx_tcp_server"`
 	XdpTx              *ebpf.Program  `ebpf:"xdp_tx"`
 	XdpTxChecksum      *ebpf.Program  `ebpf:"xdp_tx_checksum"`
 	XdpTxCsumDiff      *ebpf.Program  `ebpf:"xdp_tx_csum_diff"`
 	XdpTxCsumRecalc    *ebpf.Program  `ebpf:"xdp_tx_csum_recalc"`
+}
+
+func mapReplacements(objs *BpfObjects) map[string]*ebpf.Map {
+	replacements := make(map[string]*ebpf.Map)
+	maps := reflect.ValueOf(objs.BpfMaps)
+	for i := 0; i < maps.NumField(); i++ {
+		name := maps.Type().Field(i).Tag.Get("ebpf")
+		if m, ok := maps.Field(i).Interface().(*ebpf.Map); ok && m != nil {
+			replacements[name] = m
+		}
+	}
+	return replacements
+}
+
+// LoadTCPServerProgram loads xdp_rx_tcp_server on demand for --tcp-server,
+// sharing maps with the base collection so other modes skip its verifier cost.
+func LoadTCPServerProgram(objs *BpfObjects, spec *ebpf.CollectionSpec, debug ...bool) error {
+	if objs.XdpRxTcpServer != nil {
+		return nil
+	}
+	debugMode := len(debug) > 0 && debug[0]
+	var srv struct {
+		XdpRxTcpServer *ebpf.Program `ebpf:"xdp_rx_tcp_server"`
+	}
+	opts := &ebpf.CollectionOptions{MapReplacements: mapReplacements(objs)}
+	if err := spec.LoadAndAssign(&srv, opts); err != nil {
+		if debugMode {
+			return fmt.Errorf("load tcp server program: %w", loadWithVerifierLogOpts(spec, &srv, opts))
+		}
+		return fmt.Errorf("load tcp server program: %w", err)
+	}
+	objs.XdpRxTcpServer = srv.XdpRxTcpServer
+	return nil
 }
 
 // LoadMixedPrograms adds mixed dispatch/TCP programs to an existing collection.
@@ -326,14 +367,7 @@ func LoadMixedProgramsWithFeatures(objs *BpfObjects, spec *ebpf.CollectionSpec, 
 			return fmt.Errorf("set %s: %w", name, err)
 		}
 	}
-	replacements := make(map[string]*ebpf.Map)
-	maps := reflect.ValueOf(objs.BpfMaps)
-	for i := 0; i < maps.NumField(); i++ {
-		name := maps.Type().Field(i).Tag.Get("ebpf")
-		if m, ok := maps.Field(i).Interface().(*ebpf.Map); ok && m != nil {
-			replacements[name] = m
-		}
-	}
+	replacements := mapReplacements(objs)
 	if features.Timestamps || features.Payload || features.Exchange {
 		spec.Programs["xdp_tx_tcp_mixed"] = spec.Programs["xdp_tx_tcp_mixed_ext"]
 		spec.Programs["xdp_rx_tcp_mixed"] = spec.Programs["xdp_rx_tcp_mixed_ext"]
