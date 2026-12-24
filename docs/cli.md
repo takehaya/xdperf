@@ -293,8 +293,10 @@ Finite TCP-only sets can omit both; sets containing packets require one.
 **Note**: When `--infinite` is set, `--count` specifies the number of packet pools (packet templates) instead of total packets to send.
 
 For finite packet mode, the total is preserved across workers and, in TCP and mixed runs with `--pps`, across PPS batches, including any remainder in the final batch.
-This count guarantee applies when no signals are delivered during transmission.
-If a signal interrupts a BPF run, the underlying library may retry the batch after sending some packets, exceeding the requested count; cancellation can also stop transmission before the budget is exhausted.
+In a packet-only run (no TCP flows), SIGINT or SIGTERM stops the run at once, before the budget is exhausted; the final statistics and the summary then show the packets actually sent.
+In such a run, other signals that interrupt a BPF run do not change the count: xdperf reads how many packets were sent and continues with the rest.
+Each such interruption pauses the worker while it enters the next run (up to tens of milliseconds on veth).
+The count is exact as long as no iteration aborts (`XDP_ABORTED`): an interrupted call sends its aborted iterations again, while a call that completes counts them as spent.
 Mixed TCP enforces the frame budget in BPF, including batch retries. Duration/signal drain and abort can send closing frames outside the budget (see above).
 
 ```shell
@@ -400,7 +402,7 @@ For every mode **except an explicit CPU list**, the number of CPUs selected is g
 | `local` | Pin **only** to the NIC's local NUMA node. Errors if `--parallelism` exceeds the CPUs on that node. |
 | `balanced` | Distribute threads round-robin across all NUMA nodes. |
 | `node:<N>` | Pin to CPUs on NUMA node `N` (e.g., `node:1`). Errors if the node does not exist or has too few CPUs. |
-| `<cpu list>` | Pin to an explicit set of CPUs in Linux cpulist format (e.g., `0,2,4,6` or `8-15`). **This overrides `--parallelism`** — the thread count becomes the number of CPUs listed. |
+| `<cpu list>` | Pin to an explicit set of CPUs in Linux cpulist format (e.g., `0,2,4,6` or `8-15`). The list must not repeat a CPU: `0,0` and `0-2,1` are rejected. **This overrides `--parallelism`** — the thread count becomes the number of CPUs listed. |
 
 **Note:** On single-node (non-NUMA) systems, or when the NIC reports no NUMA affinity (`numa_node` = `-1`), `auto` and `local` fall back to the first `--parallelism` CPUs.
 
@@ -583,7 +585,7 @@ sudo xdperf run --device eth0 --count 100 --debugmode 1
 
 #### `--infinite`
 
-Enable infinite mode. In this mode, packets are sent continuously until interrupted with Ctrl-C: at maximum speed, or at the times of the plugin's schedule when it returns one.
+Enable infinite mode. In this mode, packets are sent continuously, at maximum speed or at the times of the plugin's schedule when it returns one, until Ctrl-C (SIGINT) or SIGTERM stops the run at once.
 
 **Constraints:**
 - Requires `--send` mode (enabled by default)
@@ -722,6 +724,7 @@ in [TCP and mixed modes](#tcp-and-mixed-modes).
 | `--parallelism` <= CPU cores | Cannot exceed available CPU cores |
 | `--cpu-mode local`/`node:<N>` fits the node | `--parallelism` must not exceed the CPUs on the target NUMA node |
 | `--cpu-mode <cpu list>` overrides `--parallelism` | Thread count is taken from the listed CPUs |
+| `--cpu-mode <cpu list>` lists each CPU once | A CPU may not appear twice, also not through overlapping ranges (`0-2,1`) |
 | Plugin name format | Must be `<name>.<language>` unless `--plugin-language` is specified |
 | Plugin schedule excludes `--pps` and `--duration` | The schedule sets the rate; bound the run with `--count` or use `--infinite` |
 | `--infinite` requires `--count` | Packet pool size must be specified |

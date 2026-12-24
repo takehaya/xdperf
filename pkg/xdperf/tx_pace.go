@@ -169,13 +169,6 @@ func (x *Xdperf) initPacingMaps() error {
 	if err != nil {
 		return fmt.Errorf("failed to get possible CPU: %w", err)
 	}
-	seen := make(map[int]bool, len(x.cpus))
-	for _, cpu := range x.cpus {
-		if seen[cpu] {
-			return fmt.Errorf("CPU %d is listed twice; a scheduled run needs one worker per CPU", cpu)
-		}
-		seen[cpu] = true
-	}
 	entries := len(x.pacing.gapsPS[0]) // equal for all workers
 	if err := coreelf.LoadPacedProgram(x.bpfobjs, x.bpfSpec, uint32(entries)); err != nil {
 		return err
@@ -417,22 +410,8 @@ func (w *pacedWorker) runWatched(ctx context.Context) error {
 	watched := make(chan error, 1)
 	go func() {
 		err := w.watch(ctx, returned)
-		// A signal sent before the thread enters the call is lost, so repeat.
-		// Waiting on returned, not sleeping, lets the worker enter its next
-		// call at once.
-		for {
-			select {
-			case <-returned:
-				watched <- err
-				return
-			default:
-			}
-			w.interrupt()
-			select {
-			case <-returned:
-			case <-time.After(time.Millisecond):
-			}
-		}
+		interruptUntil(returned, w.interrupt)
+		watched <- err
 	}()
 	if w.live != nil {
 		w.live.Add(1)
@@ -679,19 +658,7 @@ func (k *paceKeeper) loop(ctx context.Context, run func() error, interrupt func(
 			case <-ctx.Done():
 			case <-returned:
 			}
-			// A signal sent before the thread enters the call is lost, so repeat.
-			for {
-				select {
-				case <-returned:
-					return
-				default:
-				}
-				interrupt()
-				select {
-				case <-returned:
-				case <-time.After(time.Millisecond):
-				}
-			}
+			interruptUntil(returned, interrupt)
 		}()
 		select {
 		case k.entering <- struct{}{}:

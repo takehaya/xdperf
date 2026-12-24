@@ -327,6 +327,11 @@ func ParseCPUMode(s string) (mode string, nodeArg int, explicitCPUs []int, err e
 	if len(cpus) == 0 {
 		return "", -1, nil, fmt.Errorf("empty CPU list in %q", s)
 	}
+	for i := 1; i < len(cpus); i++ {
+		if cpus[i] == cpus[i-1] {
+			return "", -1, nil, fmt.Errorf("cpu-mode %q lists CPU %d twice; each worker needs its own CPU", s, cpus[i])
+		}
+	}
 	return "list", -1, cpus, nil
 }
 

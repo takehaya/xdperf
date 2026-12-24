@@ -4,8 +4,12 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"runtime"
+	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/takehaya/xdperf/pkg/coreelf"
+	"golang.org/x/sys/unix"
 )
 
 type packetBatchPlan struct {
@@ -48,31 +52,101 @@ func (p packetBatchPlan) totalBatches() uint64 {
 	return batches
 }
 
-// runPacketBatches owns its RunOptions copy: workers must not share Repeat,
-// since the final batch can differ between workers. run is injectable so the
-// actual send loop can be tested without loading BPF programs. Rate-limited
-// runs use pacedWorker instead.
-func runPacketBatches(ctx context.Context, run func(*ebpf.RunOptions) (uint32, error), opts ebpf.RunOptions, plan packetBatchPlan) error {
-	opts.BatchSize = plan.batchSize
+type packetSender struct {
+	run       func(repeat, batchSize uint32) (interrupted bool, err error)
+	interrupt func()
+	cpuSent   func() (uint64, error)
+}
+
+func (s *packetSender) loop(ctx context.Context, plan packetBatchPlan) error {
+	returned := make(chan struct{})
+	watched := make(chan struct{})
+	go func() {
+		defer close(watched)
+		select {
+		case <-ctx.Done():
+			interruptUntil(returned, s.interrupt)
+		case <-returned:
+		}
+	}()
+	defer func() {
+		close(returned)
+		<-watched
+	}()
+
 	remaining := plan.packets
-	for plan.infinite || remaining > 0 {
-		if ctx.Err() != nil {
-			return nil
+	for ctx.Err() == nil && (plan.infinite || remaining > 0) {
+		if plan.infinite {
+			if _, err := s.run(plan.repeat, plan.batchSize); err != nil {
+				return fmt.Errorf("bpf_prog_run failed: %w", err)
+			}
+			continue
 		}
-		opts.Repeat = plan.repeat
-		if !plan.infinite {
-			opts.Repeat = uint32(min(uint64(plan.repeat), remaining))
-		}
-		ret, err := run(&opts)
+		done, err := s.call(uint32(min(uint64(plan.repeat), remaining)), plan.batchSize)
 		if err != nil {
-			return fmt.Errorf("bpf_prog_run failed: %w", err)
+			return err
 		}
-		if ret != 0 {
-			return fmt.Errorf("bpf_prog_run returned non-zero: %d", ret)
-		}
-		if !plan.infinite {
-			remaining -= uint64(opts.Repeat)
-		}
+		remaining -= done
 	}
 	return nil
+}
+
+// The kernel does not report how far an interrupted call got.
+func (s *packetSender) call(repeat, batchSize uint32) (uint64, error) {
+	before, err := s.cpuSent()
+	if err != nil {
+		return 0, err
+	}
+	interrupted, err := s.run(repeat, batchSize)
+	if err != nil {
+		return 0, fmt.Errorf("bpf_prog_run failed: %w", err)
+	}
+	if !interrupted {
+		return uint64(repeat), nil
+	}
+	after, err := s.cpuSent()
+	if err != nil {
+		return 0, err
+	}
+	if after < before || after-before > uint64(repeat) {
+		return 0, fmt.Errorf("packet counter went from %d to %d during a call for %d packets", before, after, repeat)
+	}
+	return after - before, nil
+}
+
+// A signal sent before the thread enters its call is lost.
+func interruptUntil(returned <-chan struct{}, interrupt func()) {
+	for {
+		select {
+		case <-returned:
+			return
+		default:
+		}
+		interrupt()
+		select {
+		case <-returned:
+		case <-time.After(time.Millisecond):
+		}
+	}
+}
+
+func (x *Xdperf) runMaxSpeed(ctx context.Context, cpu int, prog *ebpf.Program, data []byte, md coreelf.XdpMd, plan packetBatchPlan) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	recs := make([]coreelf.BpfDatarec, ebpf.MustPossibleCPU())
+	pid, tid := unix.Getpid(), unix.Gettid()
+	s := packetSender{
+		run: func(repeat, batchSize uint32) (bool, error) {
+			return coreelf.RunLiveUntilSignal(prog, data, md, repeat, batchSize)
+		},
+		// The Go runtime always handles SIGURG and ignores spurious ones.
+		interrupt: func() { _ = unix.Tgkill(pid, tid, unix.SIGURG) },
+		cpuSent: func() (uint64, error) {
+			if err := x.bpfobjs.TxStatsMap.Lookup(uint32(0), &recs); err != nil {
+				return 0, fmt.Errorf("read packet counter: %w", err)
+			}
+			return recs[cpu].Packets, nil
+		},
+	}
+	return s.loop(ctx, plan)
 }
