@@ -169,6 +169,8 @@ type BpfTcpCfg struct {
 	EndNs          uint64
 	TargetCps      uint32
 	RespTimeoutMs  uint32
+	StartBurst     uint32
+	StartPad       uint32
 	HdrTmpl        [64]uint8
 }
 

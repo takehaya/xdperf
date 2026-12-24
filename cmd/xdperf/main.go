@@ -202,6 +202,11 @@ func newApp(version string) *cli.App {
 			EnvVar: "XDPERF_TCP_FLOW_REPORT",
 			Usage:  "TCP stream or mixed variants: write each TCP flow's ledger (frames sent/received, data segments, retransmissions) to this CSV file at the end",
 		},
+		cli.DurationFlag{
+			Name:   "tcp-poll-interval",
+			EnvVar: "XDPERF_TCP_POLL_INTERVAL",
+			Usage:  "TCP flows with a cps target: sleep this long between TX runs to save CPU; every step of a connection may wait this long (250us per worker..10ms, 0 = poll continuously)",
+		},
 		cli.BoolFlag{
 			Name:   "tcp-server",
 			EnvVar: "XDPERF_TCP_SERVER",
@@ -314,6 +319,7 @@ func ParseArgs(ctx *cli.Context) (xdperf.Config, error) {
 	c.TCPVlanID = ctx.Int("tcp-vlan-id")
 	c.TCPVlanPCP = ctx.Int("tcp-vlan-pcp")
 	c.TCPFlowReport = ctx.String("tcp-flow-report")
+	c.TCPPollInterval = ctx.Duration("tcp-poll-interval")
 	c.TCPServer = ctx.Bool("tcp-server")
 	c.TCPListen = ctx.String("tcp-listen")
 	c.TCPMaxConns = ctx.Int("tcp-max-conns")

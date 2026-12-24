@@ -213,6 +213,7 @@ TIME_WAIT は持たない。DONE になったフローのポートに遅延パ�
    - 呼び出しの間は RCU の読み取りロックが続くため、長くするとホスト全体の猶予期間が延び、相手のサーバが `synchronize_rcu` で止まる。間を置かずに呼び直すだけでは猶予期間が進まないので、合間に `sched_yield` を呼ぶ。
    - 呼び出しごとに、カーネルは page pool を作って壊す。その一部はホスト全体で1つのロックを取るため、worker が増えたら1回を長くして、合計の呼び出し回数を増やさない。
    - 送信プログラムは、実行中だけ新しい network namespace の `lo` に取り付ける (`dispatcher_pin.go`)。こうしないと、1 worker の実行では呼び直すたびに XDP dispatcher が書き換わり、約 10 ms 止まる。UDP の送信スケジュールは同じ目的で keeper を使う ([design_tx_schedule.md](design_tx_schedule.md))。
+   - `--tcp-poll-interval` を指定すると、合間に眠る (`tcp_poll.go`)。眠りの間に来た開始機会は `tcp_cfg.start_burst` 個まで残し、`tcp_start_permit` が1反復に1つずつ渡す。空き枠が見つからなかった反復の機会も残す。使い方は [tcp_stream.md](tcp_stream.md#送信の合間に眠る---tcp-poll-interval)。
 5. 監視 goroutine: 1 秒ごとに `tcp_stats_map` を集計して表示。`done + failed == flows` で ctx をキャンセル。
    `--duration` 到達で `cfg.drain=1` を書き、`127*rto + 1s` を基本期限として drain し、完了しなければ abort する。
    完了後の `2*rto` は FIN 再送に ACK を返す linger であり、drain 期限とは異なる。

@@ -45,6 +45,7 @@ flowchart LR
 | `v4bigsrv` | `192.168.110.2:5201` | XDP on both ends, 1 flow of `BIG_BYTES` (5g), window `BIG_WINDOW` (64): more than 4 GiB on one connection, so the 32-bit sequence space wraps |
 | `v6manysrv` | `[fd00:110::2]:5201` | XDP on both ends, `MANY_FLOWS` (64) concurrent flows of `MANY_BYTES` (64m), window `BIG_WINDOW` (64) |
 | `v4cpssrv` | `192.168.110.2:5201` | one worker, target rate `CPS` (2000) connections/s for `CPS_SECONDS` (3); at least 80% of the target must start |
+| `v4cpspollsrv` | `192.168.110.2:5201` | the same with `--tcp-poll-interval 2ms`: each TX run has to make up several starts |
 
 The `v4cps*` cases pass when enough connections started and none failed.
 Every other `tcpflow.go` case sends `FLOWS` (16) connections of `BYTES` (1m) (the two large cases use their own sizes, see above) and passes

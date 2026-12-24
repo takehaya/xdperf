@@ -59,6 +59,9 @@ type Config struct {
 	// (frames sent, data, retransmissions, frames received, replies) is
 	// written there. Empty = no report.
 	TCPFlowReport string
+	// TCPPollInterval makes a TCP worker sleep this long between two TX runs
+	// instead of polling its flows continuously. 0 = continuous.
+	TCPPollInterval time.Duration
 
 	// TCP responder (--tcp-server): the TCP counterpart of --recv --swap-resp.
 	// Answers SYN / data / FIN from XDP on one or more listen ports; no kernel socket.
@@ -130,6 +133,15 @@ func (c *Config) Validate() error {
 
 	if c.TCPFlowReport != "" && (!c.Sender || c.PluginName == "") {
 		return fmt.Errorf("--tcp-flow-report requires TCP flow variants")
+	}
+
+	if c.TCPPollInterval != 0 {
+		if !c.Sender || c.PluginName == "" || c.TCPServer {
+			return fmt.Errorf("--tcp-poll-interval is for sending TCP flow variants")
+		}
+		if c.TCPPollInterval < tcpMinPollInterval || c.TCPPollInterval > tcpMaxPollInterval {
+			return fmt.Errorf("--tcp-poll-interval must be at least %v per TX worker and at most %v", tcpMinPollInterval, tcpMaxPollInterval)
+		}
 	}
 
 	if c.TCPServer {

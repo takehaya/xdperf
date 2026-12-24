@@ -415,6 +415,9 @@ func (x *Xdperf) StartClient(ctx context.Context) error {
 	if x.cfg.TCPFlowReport != "" {
 		return fmt.Errorf("--tcp-flow-report requires TCP flow variants")
 	}
+	if x.cfg.TCPPollInterval != 0 {
+		return fmt.Errorf("--tcp-poll-interval requires TCP flow variants")
+	}
 
 	// Initialize packet generation
 	if err := x.initPacketGeneration(resp); err != nil {

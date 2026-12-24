@@ -112,6 +112,7 @@ type tcpSummary struct {
 	PeakSlotsInUse         uint32  `json:"peak_slots_in_use"`
 	CPSUnmet               bool    `json:"cps_unmet"`
 	TargetCPS              uint32  `json:"target_cps"`
+	PollIntervalMicros     uint64  `json:"poll_interval_us"`
 	PortReuseDelayMillis   uint64  `json:"port_reuse_delay_ms"`
 	StartOpportunities     uint64  `json:"start_opportunities"`
 	StartPermits           uint64  `json:"start_permits"`

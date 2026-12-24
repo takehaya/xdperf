@@ -26,6 +26,8 @@
 #                                  x MANY_BYTES (64m) concurrently
 #     v4cpssrv                     tcpflow.go -> --tcp-server, one worker at CPS (2000)
 #                                  connections/s for CPS_SECONDS (3)
+#     v4cpspollsrv                 the same, sleeping 2 ms between TX runs, so that each
+#                                  run has to make up several starts
 #   LOSS_PCT (1) — loss for the *loss cases
 #   BIG_BYTES (5g) / MANY_FLOWS (64) / MANY_BYTES (64m) / BIG_WINDOW (64) —
 #   sizes of the large cases (they ignore FLOWS / BYTES / WINDOW)
@@ -55,7 +57,7 @@ BYTES="${BYTES:-1m}"
 WINDOW="${WINDOW:-16}"
 PARALLELISM="${PARALLELISM:-1}"
 DST_PORT="${DST_PORT:-5201}"
-CASES="${CASES:-v4 v6 v4vlan v6vlan v4srv v6srv v4vlansrv v6vlansrv v4ack2srv linux4 linux6 v4loss linux4loss v4bigsrv v6manysrv v4cpssrv}"
+CASES="${CASES:-v4 v6 v4vlan v6vlan v4srv v6srv v4vlansrv v6vlansrv v4ack2srv linux4 linux6 v4loss linux4loss v4bigsrv v6manysrv v4cpssrv v4cpspollsrv}"
 LOSS_PCT="${LOSS_PCT:-1}"
 BIG_BYTES="${BIG_BYTES:-5g}"
 MANY_FLOWS="${MANY_FLOWS:-64}"
@@ -546,6 +548,7 @@ run_tcp_test() {
                 FLOWS="${MANY_FLOWS}" BYTES="${MANY_BYTES}" WINDOW="${BIG_WINDOW}" \
                     run_tcp_server_case v6manysrv "[${RX_IP6}]:${DST_PORT}" "[${RX_IP6}]:${DST_PORT}" "" || failed=1 ;;
             v4cpssrv) run_tcp_cps_case v4cpssrv "${RX_IP4}:${DST_PORT}" "${RX_IP4}" || failed=1 ;;
+            v4cpspollsrv) run_tcp_cps_case v4cpspollsrv "${RX_IP4}:${DST_PORT}" "${RX_IP4}" --tcp-poll-interval 2ms || failed=1 ;;
             linux4loss)
                 add_loss "${NS_TX}" "${VETH_TX}"
                 run_linux_client_case linux4loss "${RX_IP4}:${DST_PORT}" "TCP4:${RX_IP4}:${DST_PORT}" || failed=1
