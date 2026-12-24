@@ -517,8 +517,9 @@ func (d *paceWatchdog) loop(ctx context.Context) {
 		if worst < 0 || !others || (!last.IsZero() && now.Sub(last) < paceStallEvery) {
 			continue
 		}
-		stuckIn := d.calls[worst].end.Load() // it may enter a new call during cover
-		// The others may have left by themselves during cover.
+		// Read before endOthers: the stuck worker may enter a new call while the
+		// keeper is asked for.
+		stuckIn := d.calls[worst].end.Load()
 		if d.endOthers(workers) {
 			w := &workers[worst]
 			last, w.served, w.servedIn = now, true, stuckIn
@@ -553,7 +554,8 @@ func (d *paceWatchdog) track(workers []paceStall, samples []paceSample, step tim
 }
 
 // endOthers asks for the keeper and then ends the calls of the workers that are
-// not stalled. It reports whether there was a call to end.
+// not stalled. It reports whether there was a call to end, which is false when
+// the others left their calls by themselves while the keeper was asked for.
 func (d *paceWatchdog) endOthers(workers []paceStall) bool {
 	if d.cover != nil {
 		d.cover()
