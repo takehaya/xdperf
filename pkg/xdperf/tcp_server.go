@@ -156,15 +156,31 @@ func (x *Xdperf) resolveTCPListen() (*tcpListen, error) {
 		l.ipVersion = 6
 	}
 
-	// The MSS we advertise is what we can receive: bounded by the device MTU.
+	mss, err := x.resolveTCPServerMSS(l.ipVersion)
+	if err != nil {
+		return nil, err
+	}
+	l.mss = mss
+
+	if !l.any {
+		x.warnMissingTCPListenAddr(ip, family)
+	}
+	return l, nil
+}
+
+// resolveTCPServerMSS computes the MSS to advertise for ipVersion. The MSS we
+// advertise is what we can receive, so the default is bounded by the device
+// MTU; an explicit --tcp-mss above that bound is kept, with a warning. It
+// fails when the result is below 1 (the MTU is too small for TCP).
+func (x *Xdperf) resolveTCPServerMSS(ipVersion uint8) (uint16, error) {
 	maxMSS := x.Device.MTU - tcpHeaderLen - 20
-	if l.ipVersion == 6 {
+	if ipVersion == 6 {
 		maxMSS = x.Device.MTU - tcpHeaderLen - 40
 	}
 	mss := x.cfg.TCPMSS
 	if mss == 0 {
 		mss = tcpDefaultMSSv4
-		if l.ipVersion == 6 {
+		if ipVersion == 6 {
 			mss = tcpDefaultMSSv6
 		}
 		if x.cfg.TCPVlanID != 0 {
@@ -178,46 +194,58 @@ func (x *Xdperf) resolveTCPListen() (*tcpListen, error) {
 			zap.Int("mss", mss), zap.Int("mtu", x.Device.MTU))
 	}
 	if mss < 1 {
-		return nil, fmt.Errorf("device MTU %d too small for TCP", x.Device.MTU)
+		return 0, fmt.Errorf("device MTU %d too small for TCP", x.Device.MTU)
 	}
-	l.mss = uint16(mss)
+	return uint16(mss), nil
+}
 
-	// The kernel must answer ARP/NDP for the listen address, so it should be
-	// configured on the device (or its VLAN sub-interface). Warn, don't fail:
-	// a sub-interface with another name is a legitimate setup.
-	if !l.any {
-		if link, err := netlink.LinkByName(x.Device.Name); err == nil {
-			found := false
-			if addrs, err := netlink.AddrList(link, family); err == nil {
-				for _, a := range addrs {
-					if a.IP.Equal(ip) {
-						found = true
-						break
-					}
-				}
-			}
-			if !found && x.cfg.TCPVlanID != 0 {
-				if links, err := netlink.LinkList(); err == nil {
-					for _, cand := range links {
-						if v, ok := cand.(*netlink.Vlan); ok && v.VlanId == x.cfg.TCPVlanID && v.ParentIndex == link.Attrs().Index {
-							if addrs, err := netlink.AddrList(cand, family); err == nil {
-								for _, a := range addrs {
-									if a.IP.Equal(ip) {
-										found = true
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-			if !found {
-				x.Logger.Warn("listen address is not configured on the device; ARP/NDP for it will go unanswered",
-					zap.String("ip", ip.String()), zap.String("device", x.Device.Name))
-			}
+// warnMissingTCPListenAddr warns when ip is not configured on the device (or
+// its VLAN sub-interface). The kernel must answer ARP/NDP for the listen
+// address, so it should be configured there. Warn, don't fail: a
+// sub-interface with another name is a legitimate setup.
+func (x *Xdperf) warnMissingTCPListenAddr(ip net.IP, family int) {
+	link, err := netlink.LinkByName(x.Device.Name)
+	if err != nil {
+		return
+	}
+	if linkHasIP(link, family, ip) {
+		return
+	}
+	if x.cfg.TCPVlanID != 0 && vlanSubinterfaceHasIP(link.Attrs().Index, x.cfg.TCPVlanID, family, ip) {
+		return
+	}
+	x.Logger.Warn("listen address is not configured on the device; ARP/NDP for it will go unanswered",
+		zap.String("ip", ip.String()), zap.String("device", x.Device.Name))
+}
+
+func vlanSubinterfaceHasIP(parentIndex, vlanID, family int, ip net.IP) bool {
+	links, err := netlink.LinkList()
+	if err != nil {
+		return false
+	}
+	for _, cand := range links {
+		v, ok := cand.(*netlink.Vlan)
+		if !ok || v.VlanId != vlanID || v.ParentIndex != parentIndex {
+			continue
+		}
+		if linkHasIP(cand, family, ip) {
+			return true
 		}
 	}
-	return l, nil
+	return false
+}
+
+func linkHasIP(link netlink.Link, family int, ip net.IP) bool {
+	addrs, err := netlink.AddrList(link, family)
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if a.IP.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {
