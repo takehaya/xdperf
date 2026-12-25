@@ -8,6 +8,113 @@ const volatile __u32 mixed_max_outer_ips SEC(".rodata.mixed") = 4;
 const volatile __u32 mixed_max_udps SEC(".rodata.mixed") = 4;
 const volatile __u32 mixed_has_lco SEC(".rodata.mixed") = 1;
 
+// Writes each length field of the template: its constant plus tcp_len.
+static __always_inline int tcp_encap_lengths(__u8 *data, void *end, const struct tcp_template *t, __u32 tcp_len, __u32 max_lengths)
+{
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        if (i < max_lengths && i < t->length_count) {
+            __u32 off = t->lengths[i].offset;
+            __u32 value = t->lengths[i].constant + tcp_len;
+            if (off > 254 || value > 65535 || (void *)(data + off + 2) > end)
+                return -1;
+            put_be16(data + off, value);
+        }
+    }
+    return 0;
+}
+
+// Sets the flow's UDP source port when the template spreads flows over
+// entropy_count ports.
+static __always_inline int tcp_encap_entropy(__u8 *data, void *end, const struct tcp_template *t, __u32 flow)
+{
+    __u32 entropy = t->entropy_offset;
+    if (t->entropy_count) {
+        if (entropy > 248 || (void *)(data + entropy + 8) > end)
+            return -1;
+        put_be16(data + entropy, t->entropy_base + flow % t->entropy_count);
+    }
+    return 0;
+}
+
+// Patches outer IP header i, loaded into ih: clears the ECN bits and, for
+// IPv4, sets the shared IP ID when the template shares it and recomputes the
+// header checksum.
+static __always_inline void tcp_encap_outer_ip(const struct tcp_template *t, int i, __u8 *ih, __u16 ip_id)
+{
+    if (t->outer_ips[i].version == 4) {
+        ih[1] &= 0xfc;
+        if (t->cfg.ip_id_shared)
+            put_be16(ih + 4, ip_id);
+        ih[10] = ih[11] = 0;
+        __u64 sum = 0;
+        SUM16_BUF(sum, ih, 20);
+        put_be16(ih + 10, tcp_csum_fold(sum));
+    } else {
+        ih[1] &= 0xcf;
+    }
+}
+
+// The inner TCP segment's share of an outer UDP checksum, byte-swapped when
+// the segment starts at an odd offset from the UDP header.
+static __always_inline __u16 tcp_encap_inner_sum(__u32 inner_pseudo, __u32 tcp_len, __u32 odd)
+{
+    // A valid inner TCP segment sums to the complement of its
+    // pseudo header. This remains true for odd payload lengths.
+    __u16 inner = tcp_csum_fold(inner_pseudo + IPPROTO_TCP + tcp_len);
+    if (odd)
+        inner = (inner >> 8) | (inner << 8);
+    return inner;
+}
+
+// Adds the frame's bytes from off to l4, as big-endian 16-bit words, to *sum.
+static __always_inline int tcp_encap_sum_headers(__u8 *data, void *end, __u32 off, __u32 l4, __u64 *sum)
+{
+#pragma unroll
+    for (int j = 0; j < 256; j += 2) {
+        if (j < l4 - off) {
+            __u32 at = off + j;
+            if (at > 255 || (void *)(data + at + 1) > end)
+                return -1;
+            __u16 word = (__u16)data[at] << 8;
+            if (j + 1 < l4 - off) {
+                if ((void *)(data + at + 2) > end)
+                    return -1;
+                word |= data[at + 1];
+            }
+            *sum += word;
+        }
+    }
+    return 0;
+}
+
+// Zeroes the checksum of each outer UDP header, innermost first, and fills it
+// in for the headers in local checksum offload mode.
+static __always_inline int tcp_encap_udps(__u8 *data, void *end, const struct tcp_template *t, __u32 tcp_len, __u32 inner_pseudo,
+                                          __u32 max_udps, __u32 has_lco)
+{
+#pragma unroll
+    for (int i = 3; i >= 0; i--) {
+        if (i < max_udps && i < t->udp_count) {
+            __u32 off = t->udps[i].offset;
+            __u32 l4 = t->cfg.l4_off;
+            if (off > 248 || l4 > 236 || l4 < off + 8 || (void *)(data + off + 8) > end)
+                return -1;
+            data[off + 6] = data[off + 7] = 0;
+            if (has_lco && t->udps[i].mode) {
+                __u32 udp_len = l4 - off + tcp_len;
+                __u64 sum = t->udps[i].pseudo_sum + IPPROTO_UDP + udp_len;
+                sum += tcp_encap_inner_sum(inner_pseudo, tcp_len, (l4 - off) & 1);
+                if (tcp_encap_sum_headers(data, end, off, l4, &sum) < 0)
+                    return -1;
+                __u16 check = tcp_csum_fold(sum);
+                put_be16(data + off + 6, check ? check : 0xffff);
+            }
+        }
+    }
+    return 0;
+}
+
 // Outer headers use a validated fixup table, independent of tunnel protocol.
 // A global function, so the verifier checks the unrolled fixups once instead of
 // once per caller state: 15k-37k fewer RX instructions on 6.1 with nested
@@ -32,22 +139,10 @@ __noinline int tcp_encap_patch(struct xdp_md *ctx, const struct tcp_template *t,
     // Read each frozen bound once. Repeating volatile loads in an unrolled
     // loop leaves unnecessary map reads even after verifier pruning.
     const __u32 max_lengths = mixed_max_lengths;
-#pragma unroll
-    for (int i = 0; i < 8; i++) {
-        if (i < max_lengths && i < t->length_count) {
-            __u32 off = t->lengths[i].offset;
-            __u32 value = t->lengths[i].constant + tcp_len;
-            if (off > 254 || value > 65535 || (void *)(data + off + 2) > end)
-                return -1;
-            put_be16(data + off, value);
-        }
-    }
-    __u32 entropy = t->entropy_offset;
-    if (t->entropy_count) {
-        if (entropy > 248 || (void *)(data + entropy + 8) > end)
-            return -1;
-        put_be16(data + entropy, t->entropy_base + flow % t->entropy_count);
-    }
+    if (tcp_encap_lengths(data, end, t, tcp_len, max_lengths) < 0)
+        return -1;
+    if (tcp_encap_entropy(data, end, t, flow) < 0)
+        return -1;
     const __u32 max_outer_ips = mixed_max_outer_ips;
 #pragma unroll
     for (int i = 0; i < 4; i++) {
@@ -58,17 +153,7 @@ __noinline int tcp_encap_patch(struct xdp_md *ctx, const struct tcp_template *t,
             __u8 ih[20];
             if (bpf_xdp_load_bytes(ctx, off, ih, 20) < 0)
                 return -1;
-            if (t->outer_ips[i].version == 4) {
-                ih[1] &= 0xfc;
-                if (t->cfg.ip_id_shared)
-                    put_be16(ih + 4, ip_id);
-                ih[10] = ih[11] = 0;
-                __u64 sum = 0;
-                SUM16_BUF(sum, ih, 20);
-                put_be16(ih + 10, tcp_csum_fold(sum));
-            } else {
-                ih[1] &= 0xcf;
-            }
+            tcp_encap_outer_ip(t, i, ih, ip_id);
             if (bpf_xdp_store_bytes(ctx, off, ih, 20) < 0)
                 return -1;
         }
@@ -78,43 +163,6 @@ __noinline int tcp_encap_patch(struct xdp_md *ctx, const struct tcp_template *t,
     // Innermost UDP first: outer UDP includes the already final inner checksum.
     const __u32 max_udps = mixed_max_udps;
     const __u32 has_lco = mixed_has_lco;
-#pragma unroll
-    for (int i = 3; i >= 0; i--) {
-        if (i < max_udps && i < t->udp_count) {
-            __u32 off = t->udps[i].offset;
-            __u32 l4 = t->cfg.l4_off;
-            if (off > 248 || l4 > 236 || l4 < off + 8 || (void *)(data + off + 8) > end)
-                return -1;
-            data[off + 6] = data[off + 7] = 0;
-            if (has_lco && t->udps[i].mode) {
-                __u32 udp_len = l4 - off + tcp_len;
-                __u64 sum = t->udps[i].pseudo_sum + IPPROTO_UDP + udp_len;
-                // A valid inner TCP segment sums to the complement of its
-                // pseudo header. This remains true for odd payload lengths.
-                __u16 inner = tcp_csum_fold(inner_pseudo + IPPROTO_TCP + tcp_len);
-                if ((l4 - off) & 1)
-                    inner = (inner >> 8) | (inner << 8);
-                sum += inner;
-#pragma unroll
-                for (int j = 0; j < 256; j += 2) {
-                    if (j < l4 - off) {
-                        __u32 at = off + j;
-                        if (at > 255 || (void *)(data + at + 1) > end)
-                            return -1;
-                        __u16 word = (__u16)data[at] << 8;
-                        if (j + 1 < l4 - off) {
-                            if ((void *)(data + at + 2) > end)
-                                return -1;
-                            word |= data[at + 1];
-                        }
-                        sum += word;
-                    }
-                }
-                __u16 check = tcp_csum_fold(sum);
-                put_be16(data + off + 6, check ? check : 0xffff);
-            }
-        }
-    }
-    return 0;
+    return tcp_encap_udps(data, end, t, tcp_len, inner_pseudo, max_udps, has_lco);
 }
 #endif
