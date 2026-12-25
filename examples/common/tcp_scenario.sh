@@ -24,6 +24,8 @@
 #                                  past 4 GiB, the 32-bit sequence space wraps
 #     v6manysrv                    tcpflow.go -> --tcp-server over IPv6, MANY_FLOWS (64)
 #                                  x MANY_BYTES (64m) concurrently
+#     v4cpssrv                     tcpflow.go -> --tcp-server, one worker at CPS (2000)
+#                                  connections/s for CPS_SECONDS (3)
 #   LOSS_PCT (1) — loss for the *loss cases
 #   BIG_BYTES (5g) / MANY_FLOWS (64) / MANY_BYTES (64m) / BIG_WINDOW (64) —
 #   sizes of the large cases (they ignore FLOWS / BYTES / WINDOW)
@@ -53,12 +55,14 @@ BYTES="${BYTES:-1m}"
 WINDOW="${WINDOW:-16}"
 PARALLELISM="${PARALLELISM:-1}"
 DST_PORT="${DST_PORT:-5201}"
-CASES="${CASES:-v4 v6 v4vlan v6vlan v4srv v6srv v4vlansrv v6vlansrv v4ack2srv linux4 linux6 v4loss linux4loss v4bigsrv v6manysrv}"
+CASES="${CASES:-v4 v6 v4vlan v6vlan v4srv v6srv v4vlansrv v6vlansrv v4ack2srv linux4 linux6 v4loss linux4loss v4bigsrv v6manysrv v4cpssrv}"
 LOSS_PCT="${LOSS_PCT:-1}"
 BIG_BYTES="${BIG_BYTES:-5g}"
 MANY_FLOWS="${MANY_FLOWS:-64}"
 MANY_BYTES="${MANY_BYTES:-64m}"
 BIG_WINDOW="${BIG_WINDOW:-64}"
+CPS="${CPS:-2000}"
+CPS_SECONDS="${CPS_SECONDS:-3}"
 
 SINK_BIN="${SINK_BIN:-${REPO_ROOT}/out/bin/xdperf-sink}"
 SINK_PID_FILE="${SINK_PID_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-sink.pid}"
@@ -406,6 +410,35 @@ run_tcp_server_case() {
     return 1
 }
 
+# One worker must start connections at the target rate. A worker that pauses
+# between two bpf_prog_run calls loses about 40% of the starts, at any rate.
+# Usage: run_tcp_cps_case <name> <listen> <dst_ip> [xdperf args...]
+run_tcp_cps_case() {
+    local name="$1" listen="$2" dst_ip="$3" config want started failed
+    shift 3
+    print_info "case ${name}: ${CPS} connections/s for ${CPS_SECONDS}s, one worker -> ${dst_ip}:${DST_PORT}"
+    start_xdp_server "$listen" || return 1
+    config="{\"dst_ip\":\"${dst_ip}\",\"tcp_port\":${DST_PORT},\"flows\":256,\"bytes\":\"64\",\"connections\":0,\"cps\":${CPS},\"port_reuse_delay_ms\":1000}"
+    if ! ip netns exec "${NS_TX}" "${XDPERF_BIN}" run --device "${VETH_TX}" \
+        --plugin tcpflow.go --plugin-path "${PLUGIN_PATH}" --plugin-config "$config" \
+        --parallelism 1 --duration "${CPS_SECONDS}s" "$@" > "${TX_LOG}" 2>&1; then
+        print_error "xdperf TCP flow failed (log: ${TX_LOG})"
+        tail -n 20 "${TX_LOG}"
+        stop_xdp_server
+        return 1
+    fi
+    stop_xdp_server
+    started="$(tx_field started)"; failed="$(tx_field failed)"
+    want=$(( CPS * CPS_SECONDS * 8 / 10 ))
+    echo "  sender:    started=${started} failed=${failed} (target $(( CPS * CPS_SECONDS )), at least ${want})"
+    if [ "${started:-0}" -ge "$want" ] && [ "${failed:-1}" -eq 0 ]; then
+        print_success "case ${name}: PASS"
+        return 0
+    fi
+    print_error "case ${name}: FAIL (log: ${TX_LOG})"
+    return 1
+}
+
 # Inject ~LOSS_PCT% loss in both directions on one veth end, seen from the
 # kernel side of <ns>/<dev>: egress via netem (frames the kernel sends) and
 # ingress via a tc gact random drop (frames XDP_PASSes up). XDP_TX and live
@@ -512,6 +545,7 @@ run_tcp_test() {
             v6manysrv)
                 FLOWS="${MANY_FLOWS}" BYTES="${MANY_BYTES}" WINDOW="${BIG_WINDOW}" \
                     run_tcp_server_case v6manysrv "[${RX_IP6}]:${DST_PORT}" "[${RX_IP6}]:${DST_PORT}" "" || failed=1 ;;
+            v4cpssrv) run_tcp_cps_case v4cpssrv "${RX_IP4}:${DST_PORT}" "${RX_IP4}" || failed=1 ;;
             linux4loss)
                 add_loss "${NS_TX}" "${VETH_TX}"
                 run_linux_client_case linux4loss "${RX_IP4}:${DST_PORT}" "TCP4:${RX_IP4}:${DST_PORT}" || failed=1

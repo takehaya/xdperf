@@ -141,7 +141,7 @@ func newApp(version string) *cli.App {
 			Name:   "batch-size",
 			EnvVar: "XDPERF_BATCH_SIZE",
 			Value:  256,
-			Usage:  "syscall batch size tuning (frames per bpf_prog_run in infinite/max-speed mode; 1 to disable batching, 256 is the kernel maximum)",
+			Usage:  "syscall batch size tuning (frames per bpf_prog_run in infinite/max-speed mode; 1 to disable batching, 256 is the kernel maximum; TCP runs with a cps target in every variant default to 8 on veth)",
 		},
 		cli.StringFlag{
 			Name:   "wasm-cache-dir",
@@ -300,6 +300,7 @@ func ParseArgs(ctx *cli.Context) (xdperf.Config, error) {
 	c.SummaryJSON = ctx.String("summary-json")
 	c.Infinite = ctx.Bool("infinite")
 	c.BatchSize = uint32(ctx.Int("batch-size"))
+	c.BatchSizeSet = ctx.IsSet("batch-size")
 	c.WasmCacheDir = ctx.String("wasm-cache-dir")
 	c.CPUMode = ctx.String("cpu-mode")
 	c.XDPMode = ctx.String("xdp-mode")
