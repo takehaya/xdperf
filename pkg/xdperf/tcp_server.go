@@ -322,6 +322,11 @@ func monotonicNow() (uint64, error) {
 	return uint64(ts.Nano()), nil
 }
 
+type tcpSrvFlowVictim struct {
+	key coreelf.BpfTcpSrvKey
+	val coreelf.BpfTcpSrvFlow
+}
+
 // sweepTCPServerFlows walks the flow table once and retires entries the data
 // plane can never finish by itself: a LAST_ACK flow whose final ACK was lost
 // (the peer is done, so it counts as closed) and a SYN_RCVD flow whose
@@ -343,59 +348,79 @@ func (x *Xdperf) sweepTCPServerFlows(sw *tcpServerSweep, stale uint64) error {
 		return err
 	}
 	m := x.bpfobjs.TcpSrvFlowMap
-	type victim struct {
-		key coreelf.BpfTcpSrvKey
-		val coreelf.BpfTcpSrvFlow
+	victims, err := collectStaleTCPServerFlows(m, now, stale)
+	if err != nil {
+		return err
 	}
-	var victims []victim
-	consider := func(k coreelf.BpfTcpSrvKey, v coreelf.BpfTcpSrvFlow) {
-		if stale > 0 && v.Busy != 0 {
-			return
-		}
-		if v.State != tcpSrvLastAck && v.State != tcpSrvSynRcvd {
-			return
-		}
-		if stale > 0 && (now < v.LastNs || now-v.LastNs < stale) {
-			return
-		}
-		victims = append(victims, victim{k, v})
-	}
+	return retireTCPServerFlows(m, victims, sw, stale)
+}
 
+// isStaleTCPServerFlow reports whether v is a LAST_ACK or SYN_RCVD entry
+// ready to retire: not busy in live sweeps (stale > 0) and idle for at least
+// stale (with stale == 0, every LAST_ACK or SYN_RCVD entry qualifies).
+func isStaleTCPServerFlow(v coreelf.BpfTcpSrvFlow, now, stale uint64) bool {
+	if stale > 0 && v.Busy != 0 {
+		return false
+	}
+	if v.State != tcpSrvLastAck && v.State != tcpSrvSynRcvd {
+		return false
+	}
+	if stale > 0 && (now < v.LastNs || now-v.LastNs < stale) {
+		return false
+	}
+	return true
+}
+
+func collectStaleTCPServerFlows(m *ebpf.Map, now, stale uint64) ([]tcpSrvFlowVictim, error) {
 	const chunk = 4096
 	keys := make([]coreelf.BpfTcpSrvKey, chunk)
 	vals := make([]coreelf.BpfTcpSrvFlow, chunk)
 	var cursor ebpf.MapBatchCursor
-	batched := true
+	var victims []tcpSrvFlowVictim
 	for {
 		n, err := m.BatchLookup(&cursor, keys, vals, nil)
 		for i := 0; i < n; i++ {
-			consider(keys[i], vals[i])
+			if isStaleTCPServerFlow(vals[i], now, stale) {
+				victims = append(victims, tcpSrvFlowVictim{keys[i], vals[i]})
+			}
 		}
 		if err == nil {
 			continue
 		}
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			break
+			return victims, nil
 		}
 		if errors.Is(err, ebpf.ErrNotSupported) || errors.Is(err, unix.EINVAL) {
-			batched = false
-			victims = victims[:0]
-			break
+			return iterateStaleTCPServerFlows(m, now, stale)
 		}
-		return err
+		return nil, err
 	}
-	if !batched {
-		// Kernels without batch lookup: one syscall pair per entry.
-		var k coreelf.BpfTcpSrvKey
-		var v coreelf.BpfTcpSrvFlow
-		it := m.Iterate()
-		for it.Next(&k, &v) {
-			consider(k, v)
-		}
-		if err := it.Err(); err != nil {
-			return err
+}
+
+// iterateStaleTCPServerFlows handles kernels without batch lookup: one syscall
+// pair per entry.
+func iterateStaleTCPServerFlows(m *ebpf.Map, now, stale uint64) ([]tcpSrvFlowVictim, error) {
+	var victims []tcpSrvFlowVictim
+	var k coreelf.BpfTcpSrvKey
+	var v coreelf.BpfTcpSrvFlow
+	it := m.Iterate()
+	for it.Next(&k, &v) {
+		if isStaleTCPServerFlow(v, now, stale) {
+			victims = append(victims, tcpSrvFlowVictim{k, v})
 		}
 	}
+	if err := it.Err(); err != nil {
+		return nil, err
+	}
+	return victims, nil
+}
+
+// retireTCPServerFlows deletes victims whose map entry has not changed since
+// collection (see sweepTCPServerFlows for the concurrency rationale): a fresh
+// lookup must match State, Iss and LastNs, and in live sweeps (stale > 0) also
+// see Busy == 0. An entry is counted only after Delete succeeds, because
+// ENOENT means the data plane closed it first.
+func retireTCPServerFlows(m *ebpf.Map, victims []tcpSrvFlowVictim, sw *tcpServerSweep, stale uint64) error {
 	for i := range victims {
 		vc := &victims[i]
 		var cur coreelf.BpfTcpSrvFlow
