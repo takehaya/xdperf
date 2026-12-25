@@ -727,42 +727,16 @@ func (x *Xdperf) tcpWorker(ctx context.Context, cpu int, prog *ebpf.Program, run
 
 // runTCP drives TCP flow variants through the mixed engine.
 func (x *Xdperf) runTCP(ctx context.Context) error {
-	var t *tcpTarget
-	var template []byte
-	var err error
-	if len(x.mixed.groups[0].variant.Base.Data) != 0 {
-		t, err = parseTCPVariant(x.mixed.groups[0].variant)
-		if err == nil {
-			err = x.templateMSS(t, x.mixed.groups[0].mss, 0)
-		}
-		template = append([]byte(nil), x.mixed.groups[0].variant.Base.Data...)
-	} else {
-		t, err = x.resolveTCPTarget(x.mixed.destination, x.mixed.groups[0].mss)
-		if err == nil {
-			template, err = buildTCPTemplate(t, uint16(x.mixed.portBase))
-		}
-	}
+	t, template, err := x.tcpRunTarget()
 	if err != nil {
 		return err
 	}
 	if err := x.initTCPMaps(t, template); err != nil {
 		return fmt.Errorf("failed to init TCP maps: %w", err)
 	}
-
-	mss := make([]int, len(x.mixed.groups))
-	for id := uint32(0); id < uint32(len(x.mixed.groups)); id++ {
-		var v coreelf.BpfTcpTemplate
-		if err := x.bpfobjs.TcpTemplateMap.Lookup(id, &v); err != nil {
-			return err
-		}
-		mss[id] = int(v.Cfg.Mss)
-		n := int(v.Cfg.HdrLen) + max(int(v.DataLen)+int(v.Cfg.Mss), int(v.SynLen))
-		if v.Timestamps != 0 {
-			n += 12
-		}
-		if n > len(template) {
-			template = append(template, make([]byte, n-len(template))...)
-		}
+	template, mss, err := x.growTCPFrame(template)
+	if err != nil {
+		return err
 	}
 	window, rto := x.mixed.groups[0].window, x.mixed.groups[0].rto
 	x.Logger.Info("TCP stream target resolved",
@@ -793,57 +767,18 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 	}
 	defer lrx.Close()
 
-	// Rate limiting: --pps caps the number of TX iterations (segments) per second.
-	// --infinite runs at maximum speed and ignores --pps, matching packet mode.
-	unpin, err := pinInDispatcher(x.bpfobjs.XdpTxMixed)
-	pinned := err == nil
+	unpin, pinErr := pinInDispatcher(x.bpfobjs.XdpTxMixed)
+	pinned := pinErr == nil
 	if pinned {
 		defer unpin()
 	} else {
-		x.Logger.Warn("could not keep the TX program in the XDP dispatcher (needs CAP_SYS_ADMIN): with --parallelism 1 sending pauses for about 10 ms after every bpf_prog_run call and the target rate may not be reached; use --parallelism 2 or more", zap.Error(err))
+		x.Logger.Warn("could not keep the TX program in the XDP dispatcher (needs CAP_SYS_ADMIN): with --parallelism 1 sending pauses for about 10 ms after every bpf_prog_run call and the target rate may not be reached; use --parallelism 2 or more", zap.Error(pinErr))
 	}
-	repeat := tcpTxRepeat(len(x.cpus), pinned)
-	var interval time.Duration
-	if x.cfg.PPS > 0 && !x.cfg.Infinite {
-		// Fractional per-worker rate: with --pps below the worker count each
-		// worker runs less than once per second instead of being rounded
-		// up to 1 pps (which would exceed the total).
-		ppsPerCPU := float64(x.cfg.PPS) / float64(len(x.cpus))
-		repeat = uint32(ppsPerCPU / 100) // 10ms batches
-		if repeat < 1 {
-			repeat = 1
-		}
-		interval = time.Duration(float64(repeat) * float64(time.Second) / ppsPerCPU)
-		if interval < time.Millisecond {
-			interval = time.Millisecond
-		}
+	repeat, interval, sleep, err := x.tcpTxPacing(mss, pinned, pinErr)
+	if err != nil {
+		return err
 	}
-	sleep := x.cfg.TCPPollInterval
-	if sleep > 0 {
-		if !pinned {
-			return fmt.Errorf("--tcp-poll-interval needs the TX program in the XDP dispatcher: %w", err)
-		}
-		var enough bool
-		if repeat, enough = x.mixed.tcpPollRepeat(mss, len(x.cpus), sleep); !enough {
-			x.Logger.Warn("the cps targets need more frames per wakeup than one TX run may send and may not be reached; shorten --tcp-poll-interval or leave it out", zap.Duration("poll_interval", sleep), zap.Uint32("repeat", repeat))
-		}
-	}
-	// The live frame is one byte longer than the largest segment, so every
-	// segment resizes it with bpf_xdp_adjust_tail. The kernel refreshes the
-	// xdp_frame length after a run only when the program changed data_end;
-	// a full-size segment on an unresized frame would otherwise go out with
-	// whatever length the previous user of the recycled page left (on veth,
-	// the peer's XDP program shrinking it in place into an ACK), i.e. a
-	// header-only frame claiming mss bytes of payload.
-	// The SYN (headers + options) must not hit that length either.
-	liveFrame := append([]byte(nil), template...)
-	if synLen := int(t.hdrLen) + tcpSynOptLen; synLen > len(liveFrame) {
-		liveFrame = append(liveFrame, make([]byte, synLen-len(liveFrame))...)
-	}
-	if len(liveFrame) < 2048 {
-		liveFrame = append(liveFrame, make([]byte, 2048-len(liveFrame))...)
-	}
-	liveFrame = append(liveFrame, 0)
+	liveFrame := tcpLiveFrame(t, template)
 	_, veth := vethRxQueues(x.cfg.Device)
 	runOpts := &ebpf.RunOptions{
 		Data:      liveFrame,
@@ -876,9 +811,8 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 	}
 	go func() { defer close(statsDone); x.showTCPStats(ctx, started) }()
 
+	stop := x.newTCPRunStop(started, repeat, interval, sleep)
 	var wg sync.WaitGroup
-	var once sync.Once
-	var firstErr error
 	for k, cpu := range x.cpus {
 		txProg := x.bpfobjs.XdpTxMixed
 		p, err := txProg.Clone()
@@ -893,7 +827,7 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 			defer p.Close()
 			if err := x.tcpWorker(ctx, cpu, p, runOpts, interval, sleep); err != nil {
 				x.Logger.Error("tcp worker failed", zap.Int("cpu", cpu), zap.Int("slot", slot), zap.Error(err))
-				once.Do(func() { firstErr = err; cancel() })
+				stop.once.Do(func() { stop.firstErr = err; cancel() })
 			}
 		}(k, cpu, p)
 	}
@@ -905,184 +839,15 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sig)
 
-	recs := make([]coreelf.BpfTcpStats, ebpf.MustPossibleCPU())
-	flows := uint64(x.mixed.flows)
-	budgetStates := make([]coreelf.BpfPktState, len(recs))
-	packetCounts := make([]coreelf.BpfDatarec, len(recs))
-	countReached := false
-	allClosed := func() bool {
-		s, err := x.readTCPStats(recs)
-		if err != nil {
-			return false
-		}
-		if !x.mixed.repeat {
-			return s.Done+s.Failed+s.Skipped >= flows
-		}
-		for owner := range x.cpus {
-			var closed uint32
-			if err := x.bpfobjs.MixedClosedMap.Lookup(uint32(owner), &closed); err != nil {
-				return false
-			}
-			count := (x.mixed.flows + len(x.cpus) - 1 - owner) / len(x.cpus)
-			if closed < uint32(count) {
-				return false
-			}
-		}
-		return true
-	}
-	var durationCh <-chan time.Time
 	if x.cfg.Duration > 0 {
-		durationCh = time.After(time.Until(started.Add(x.cfg.Duration)))
+		stop.durationCh = time.After(time.Until(started.Add(x.cfg.Duration)))
 	}
 	poll := time.NewTicker(50 * time.Millisecond)
 	defer poll.Stop()
-
-	draining := false
-	var loadEnded time.Time
-	var loadStats coreelf.BpfTcpStats
-	stopReason := "worker stopped"
-	var drainDeadline <-chan time.Time
-	// After the last flow closes, keep the RX program attached for a while so
-	// that a retransmitted FIN from the peer is still answered instead of
-	// hitting the kernel (which would reply with RST and leave the peer in
-	// LAST-ACK).
-	var lingerCh <-chan time.Time
-	linger := 2 * x.tcpRTO()
-	// Covers the longest retry sequence after drain starts (FIN backoff, or
-	// the FIN_WAIT_2 ACK probes), plus slack.
-	drainTimeout := tcpBackoffSpan*x.tcpRTO() + time.Second
-	pause := max(interval, sleep)
-	drainTimeout += mixedDrainSchedulingGrace(flows, uint64(len(x.cpus)), uint64(repeat), pause)
-	// Abort: reset every open flow with RST (so the peer does not keep the
-	// connection into the next run), give the workers a moment to send them.
-	aborting := false
-	var abortDeadline <-chan time.Time
-	startAbort := func(reason string) {
-		if aborting {
-			return
-		}
-		aborting = true
-		stopReason = reason
-		x.Logger.Warn("aborting: resetting open flows", zap.String("reason", reason))
-		if err := x.updateTCPCfg(func(c *coreelf.BpfTcpCfg) { c.Drain = 1; c.Abort = 1 }); err != nil {
-			x.Logger.Warn("failed to set abort flag", zap.Error(err))
-		}
-		// One RST per TX iteration: with --pps or a poll interval a worker runs
-		// `repeat` iterations every `pause`, and in the worst case one worker
-		// owns every flow, so it needs ceil(flows/repeat) runs. One more
-		// run covers an abort that lands right after a run, and the whole
-		// is doubled for slack.
-		grace := tcpAbortGrace
-		if pause > 0 {
-			runs := (flows + uint64(repeat) - 1) / uint64(repeat)
-			if need := 2 * time.Duration(runs+1) * pause; need > grace {
-				grace = need
-			}
-		}
-		abortDeadline = time.After(grace)
-	}
-	startDrain := func(reason string) {
-		if draining {
-			return
-		}
-		var err error
-		draining = true
-		if loadEnded.IsZero() {
-			loadEnded = time.Now()
-			loadStats, err = x.readTCPStats(recs)
-			if err != nil {
-				x.Logger.Warn("failed to read load statistics", zap.Error(err))
-				once.Do(func() { firstErr = err })
-			}
-			stopReason = reason
-		}
-		if countReached {
-			lingerCh = nil
-		}
-		x.Logger.Info("draining: closing all flows", zap.String("reason", reason))
-		if err := x.drainTCP(); err != nil {
-			x.Logger.Warn("failed to set drain flag", zap.Error(err))
-		}
-		drainDeadline = time.After(drainTimeout)
-	}
 	workersDone := make(chan struct{})
 	go func() { wg.Wait(); close(workersDone) }()
+	stop.wait(ctx, poll.C, sig, workersDone)
 
-loop:
-	for {
-		select {
-		case <-poll.C:
-			if x.mixedCountLimited() && !draining && !countReached {
-				var remaining int64
-				if err := x.bpfobjs.MixedBudgetMap.Lookup(uint32(0), &remaining); err != nil {
-					once.Do(func() { firstErr = fmt.Errorf("read TX count pool: %w", err) })
-					break loop
-				}
-				if err := x.bpfobjs.PktStateMap.Lookup(uint32(0), &budgetStates); err != nil {
-					once.Do(func() { firstErr = fmt.Errorf("read TX budgets: %w", err) })
-					break loop
-				}
-				if x.mixedCountReached(remaining, budgetStates) {
-					// Pool and per-CPU reads can catch a reservation in transit.
-					if err := x.bpfobjs.TxStatsMap.Lookup(uint32(0), &packetCounts); err != nil {
-						once.Do(func() { firstErr = err })
-						break loop
-					}
-					tcpStats, err := x.readTCPStats(recs)
-					if err != nil {
-						once.Do(func() { firstErr = err })
-						break loop
-					}
-					sent := tcpStats.TxPkts
-					for _, p := range packetCounts {
-						sent += p.Packets
-					}
-					if sent < x.cfg.Count {
-						continue
-					}
-					countReached = true
-					loadEnded = time.Now()
-					loadStats = tcpStats
-					stopReason = "count reached"
-					x.Logger.Info("count reached", zap.Uint64("count", x.cfg.Count))
-					lingerCh = time.After(linger)
-					durationCh, drainDeadline, abortDeadline = nil, nil, nil
-				}
-			}
-			if lingerCh == nil && allClosed() {
-				reason := "all flows closed"
-				if x.cfg.Duration > 0 && !time.Now().Before(started.Add(x.cfg.Duration)) {
-					reason = "duration elapsed"
-				}
-				startDrain(reason)
-				lingerCh = time.After(linger)
-			}
-		case <-lingerCh:
-			break loop
-		case <-durationCh:
-			durationCh = nil
-			startDrain("duration elapsed")
-		case <-sig:
-			if aborting {
-				x.Logger.Warn("third signal: exiting immediately")
-				break loop
-			}
-			if draining {
-				startAbort("second signal")
-				continue
-			}
-			startDrain("signal")
-		case <-drainDeadline:
-			drainDeadline = nil
-			startAbort("drain timeout: some flows did not close cleanly")
-		case <-abortDeadline:
-			break loop
-		case <-workersDone:
-			break loop
-		case <-ctx.Done():
-			break loop
-		}
-	}
 	cancel()
 	wg.Wait()
 	<-statsDone // no periodic line after (or interleaved with) the final one
@@ -1092,37 +857,20 @@ loop:
 		x.Logger.Warn("failed to detach TCP RX program", zap.Error(err))
 	}
 
-	s, statsErr := x.showTCPFinalStats(recs)
-	ended := time.Now()
-	if loadEnded.IsZero() {
-		loadEnded, loadStats = ended, s
-	}
-	x.showTCPConnectionRates(loadStats, loadEnded.Sub(started), ended.Sub(loadEnded), stopReason)
-	if err := x.showMixedStats(); err != nil && statsErr == nil {
-		statsErr = err
-	}
+	s, statsErr := stop.showFinalStats()
 	// The report is written even when flows failed: that is when the
 	// per-flow view matters most.
-	var reportErr error
-	if flowReport != nil {
-		reportErr = flowReport.finish(x)
-		flowReport = nil
-	} else {
-		reportErr = x.writeTCPFlowReport()
+	if err := x.finishTCPFlowReport(flowReport); err != nil && statsErr == nil {
+		statsErr = err
 	}
-	if reportErr != nil {
-		x.Logger.Error("tcp flow report failed", zap.Error(reportErr))
-		if statsErr == nil {
-			statsErr = reportErr
-		}
-	}
-	if firstErr != nil {
-		return fmt.Errorf("worker failed: %w", firstErr)
+	flowReport = nil
+	if stop.firstErr != nil {
+		return fmt.Errorf("worker failed: %w", stop.firstErr)
 	}
 	if statsErr != nil {
 		return statsErr
 	}
-	if countReached {
+	if stop.countReached {
 		unfinished, err := x.unfinishedTCPAtCount(s)
 		if err != nil {
 			x.Logger.Warn("failed to count unfinished flows at --count", zap.Error(err))
@@ -1131,6 +879,366 @@ loop:
 		}
 	}
 	return x.finishTCPRun(s)
+}
+
+func (x *Xdperf) tcpRunTarget() (*tcpTarget, []byte, error) {
+	var t *tcpTarget
+	var template []byte
+	var err error
+	if len(x.mixed.groups[0].variant.Base.Data) != 0 {
+		t, err = parseTCPVariant(x.mixed.groups[0].variant)
+		if err == nil {
+			err = x.templateMSS(t, x.mixed.groups[0].mss, 0)
+		}
+		template = append([]byte(nil), x.mixed.groups[0].variant.Base.Data...)
+	} else {
+		t, err = x.resolveTCPTarget(x.mixed.destination, x.mixed.groups[0].mss)
+		if err == nil {
+			template, err = buildTCPTemplate(t, uint16(x.mixed.portBase))
+		}
+	}
+	return t, template, err
+}
+
+func (x *Xdperf) growTCPFrame(template []byte) ([]byte, []int, error) {
+	mss := make([]int, len(x.mixed.groups))
+	for id := uint32(0); id < uint32(len(x.mixed.groups)); id++ {
+		var v coreelf.BpfTcpTemplate
+		if err := x.bpfobjs.TcpTemplateMap.Lookup(id, &v); err != nil {
+			return nil, nil, err
+		}
+		mss[id] = int(v.Cfg.Mss)
+		n := int(v.Cfg.HdrLen) + max(int(v.DataLen)+int(v.Cfg.Mss), int(v.SynLen))
+		if v.Timestamps != 0 {
+			n += 12
+		}
+		if n > len(template) {
+			template = append(template, make([]byte, n-len(template))...)
+		}
+	}
+	return template, mss, nil
+}
+
+func (x *Xdperf) tcpTxPacing(mss []int, pinned bool, pinErr error) (repeat uint32, interval, sleep time.Duration, err error) {
+	// Rate limiting: --pps caps the number of TX iterations (segments) per second.
+	// --infinite runs at maximum speed and ignores --pps, matching packet mode.
+	repeat = tcpTxRepeat(len(x.cpus), pinned)
+	if x.cfg.PPS > 0 && !x.cfg.Infinite {
+		// Fractional per-worker rate: with --pps below the worker count each
+		// worker runs less than once per second instead of being rounded
+		// up to 1 pps (which would exceed the total).
+		ppsPerCPU := float64(x.cfg.PPS) / float64(len(x.cpus))
+		repeat = uint32(ppsPerCPU / 100) // 10ms batches
+		if repeat < 1 {
+			repeat = 1
+		}
+		interval = time.Duration(float64(repeat) * float64(time.Second) / ppsPerCPU)
+		if interval < time.Millisecond {
+			interval = time.Millisecond
+		}
+	}
+	sleep = x.cfg.TCPPollInterval
+	if sleep > 0 {
+		if !pinned {
+			return 0, 0, 0, fmt.Errorf("--tcp-poll-interval needs the TX program in the XDP dispatcher: %w", pinErr)
+		}
+		var enough bool
+		if repeat, enough = x.mixed.tcpPollRepeat(mss, len(x.cpus), sleep); !enough {
+			x.Logger.Warn("the cps targets need more frames per wakeup than one TX run may send and may not be reached; shorten --tcp-poll-interval or leave it out", zap.Duration("poll_interval", sleep), zap.Uint32("repeat", repeat))
+		}
+	}
+	return repeat, interval, sleep, nil
+}
+
+func tcpLiveFrame(t *tcpTarget, template []byte) []byte {
+	// The live frame is one byte longer than the largest segment, so every
+	// segment resizes it with bpf_xdp_adjust_tail. The kernel refreshes the
+	// xdp_frame length after a run only when the program changed data_end;
+	// a full-size segment on an unresized frame would otherwise go out with
+	// whatever length the previous user of the recycled page left (on veth,
+	// the peer's XDP program shrinking it in place into an ACK), i.e. a
+	// header-only frame claiming mss bytes of payload.
+	// The SYN (headers + options) must not hit that length either.
+	liveFrame := append([]byte(nil), template...)
+	if synLen := int(t.hdrLen) + tcpSynOptLen; synLen > len(liveFrame) {
+		liveFrame = append(liveFrame, make([]byte, synLen-len(liveFrame))...)
+	}
+	if len(liveFrame) < 2048 {
+		liveFrame = append(liveFrame, make([]byte, 2048-len(liveFrame))...)
+	}
+	return append(liveFrame, 0)
+}
+
+// tcpRunStop is the state of runTCP's main loop: how the load phase ended,
+// which deadlines are armed, and the first worker or loop error.
+type tcpRunStop struct {
+	x            *Xdperf
+	started      time.Time
+	repeat       uint32
+	pause        time.Duration
+	recs         []coreelf.BpfTcpStats
+	flows        uint64
+	budgetStates []coreelf.BpfPktState
+	packetCounts []coreelf.BpfDatarec
+	linger       time.Duration
+	drainTimeout time.Duration
+
+	// once and firstErr are shared with the worker goroutines: firstErr is
+	// written only inside once.Do and read only after wg.Wait. Every other
+	// field belongs to the goroutine that runs wait.
+	once     sync.Once
+	firstErr error
+
+	countReached  bool
+	draining      bool
+	aborting      bool
+	loadEnded     time.Time
+	loadStats     coreelf.BpfTcpStats
+	stopReason    string
+	durationCh    <-chan time.Time
+	lingerCh      <-chan time.Time
+	drainDeadline <-chan time.Time
+	abortDeadline <-chan time.Time
+}
+
+func (x *Xdperf) newTCPRunStop(started time.Time, repeat uint32, interval, sleep time.Duration) *tcpRunStop {
+	recs := make([]coreelf.BpfTcpStats, ebpf.MustPossibleCPU())
+	flows := uint64(x.mixed.flows)
+	// Covers the longest retry sequence after drain starts (FIN backoff, or
+	// the FIN_WAIT_2 ACK probes), plus slack.
+	drainTimeout := tcpBackoffSpan*x.tcpRTO() + time.Second
+	pause := max(interval, sleep)
+	drainTimeout += mixedDrainSchedulingGrace(flows, uint64(len(x.cpus)), uint64(repeat), pause)
+	return &tcpRunStop{
+		x:            x,
+		started:      started,
+		repeat:       repeat,
+		pause:        pause,
+		recs:         recs,
+		flows:        flows,
+		budgetStates: make([]coreelf.BpfPktState, len(recs)),
+		packetCounts: make([]coreelf.BpfDatarec, len(recs)),
+		// After the last flow closes, keep the RX program attached for a while so
+		// that a retransmitted FIN from the peer is still answered instead of
+		// hitting the kernel (which would reply with RST and leave the peer in
+		// LAST-ACK).
+		linger:       2 * x.tcpRTO(),
+		drainTimeout: drainTimeout,
+		stopReason:   "worker stopped",
+	}
+}
+
+func (r *tcpRunStop) wait(ctx context.Context, tick <-chan time.Time, sig <-chan os.Signal, workersDone <-chan struct{}) {
+	for {
+		select {
+		case <-tick:
+			if r.poll() {
+				return
+			}
+		case <-r.lingerCh:
+			return
+		case <-r.durationCh:
+			r.durationCh = nil
+			r.startDrain("duration elapsed")
+		case <-sig:
+			if r.onSignal() {
+				return
+			}
+		case <-r.drainDeadline:
+			r.drainDeadline = nil
+			r.startAbort("drain timeout: some flows did not close cleanly")
+		case <-r.abortDeadline:
+			return
+		case <-workersDone:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// poll runs the checks of one tick. It returns true when the loop must stop:
+// a read on the --count path failed; its error is recorded through once, so
+// a worker's earlier error wins.
+func (r *tcpRunStop) poll() (stop bool) {
+	x := r.x
+	if x.mixedCountLimited() && !r.draining && !r.countReached {
+		inTransit, err := r.pollCount()
+		if err != nil {
+			r.once.Do(func() { r.firstErr = err })
+			return true
+		}
+		if inTransit {
+			return false
+		}
+	}
+	if r.lingerCh == nil && r.allClosed() {
+		reason := "all flows closed"
+		if x.cfg.Duration > 0 && !time.Now().Before(r.started.Add(x.cfg.Duration)) {
+			reason = "duration elapsed"
+		}
+		r.startDrain(reason)
+		r.lingerCh = time.After(r.linger)
+	}
+	return false
+}
+
+// pollCount ends the load phase when the TX count pool is used up. inTransit
+// means the pool looks empty while fewer than --count segments were sent:
+// the caller skips the rest of this tick and checks again on the next one.
+// It returns false, nil both when the count is not reached and when it has
+// just been reached.
+func (r *tcpRunStop) pollCount() (inTransit bool, err error) {
+	x := r.x
+	var remaining int64
+	if err := x.bpfobjs.MixedBudgetMap.Lookup(uint32(0), &remaining); err != nil {
+		return false, fmt.Errorf("read TX count pool: %w", err)
+	}
+	if err := x.bpfobjs.PktStateMap.Lookup(uint32(0), &r.budgetStates); err != nil {
+		return false, fmt.Errorf("read TX budgets: %w", err)
+	}
+	if !x.mixedCountReached(remaining, r.budgetStates) {
+		return false, nil
+	}
+	// Pool and per-CPU reads can catch a reservation in transit.
+	if err := x.bpfobjs.TxStatsMap.Lookup(uint32(0), &r.packetCounts); err != nil {
+		return false, err
+	}
+	tcpStats, err := x.readTCPStats(r.recs)
+	if err != nil {
+		return false, err
+	}
+	sent := tcpStats.TxPkts
+	for _, p := range r.packetCounts {
+		sent += p.Packets
+	}
+	if sent < x.cfg.Count {
+		return true, nil
+	}
+	r.countReached = true
+	r.loadEnded = time.Now()
+	r.loadStats = tcpStats
+	r.stopReason = "count reached"
+	x.Logger.Info("count reached", zap.Uint64("count", x.cfg.Count))
+	r.lingerCh = time.After(r.linger)
+	r.durationCh, r.drainDeadline, r.abortDeadline = nil, nil, nil
+	return false, nil
+}
+
+func (r *tcpRunStop) allClosed() bool {
+	x := r.x
+	s, err := x.readTCPStats(r.recs)
+	if err != nil {
+		return false
+	}
+	if !x.mixed.repeat {
+		return s.Done+s.Failed+s.Skipped >= r.flows
+	}
+	for owner := range x.cpus {
+		var closed uint32
+		if err := x.bpfobjs.MixedClosedMap.Lookup(uint32(owner), &closed); err != nil {
+			return false
+		}
+		count := (x.mixed.flows + len(x.cpus) - 1 - owner) / len(x.cpus)
+		if closed < uint32(count) {
+			return false
+		}
+	}
+	return true
+}
+
+// onSignal returns true when the loop must exit at once: the signal came
+// after the abort had started.
+func (r *tcpRunStop) onSignal() (stop bool) {
+	if r.aborting {
+		r.x.Logger.Warn("third signal: exiting immediately")
+		return true
+	}
+	if r.draining {
+		r.startAbort("second signal")
+		return false
+	}
+	r.startDrain("signal")
+	return false
+}
+
+// startAbort resets every open flow with RST (so the peer does not keep the
+// connection into the next run) and gives the workers a moment to send them.
+func (r *tcpRunStop) startAbort(reason string) {
+	if r.aborting {
+		return
+	}
+	r.aborting = true
+	r.stopReason = reason
+	r.x.Logger.Warn("aborting: resetting open flows", zap.String("reason", reason))
+	if err := r.x.updateTCPCfg(func(c *coreelf.BpfTcpCfg) { c.Drain = 1; c.Abort = 1 }); err != nil {
+		r.x.Logger.Warn("failed to set abort flag", zap.Error(err))
+	}
+	// One RST per TX iteration: with --pps or a poll interval a worker runs
+	// `repeat` iterations every `pause`, and in the worst case one worker
+	// owns every flow, so it needs ceil(flows/repeat) runs. One more
+	// run covers an abort that lands right after a run, and the whole
+	// is doubled for slack.
+	grace := tcpAbortGrace
+	if r.pause > 0 {
+		runs := (r.flows + uint64(r.repeat) - 1) / uint64(r.repeat)
+		if need := 2 * time.Duration(runs+1) * r.pause; need > grace {
+			grace = need
+		}
+	}
+	r.abortDeadline = time.After(grace)
+}
+
+func (r *tcpRunStop) startDrain(reason string) {
+	if r.draining {
+		return
+	}
+	var err error
+	r.draining = true
+	if r.loadEnded.IsZero() {
+		r.loadEnded = time.Now()
+		r.loadStats, err = r.x.readTCPStats(r.recs)
+		if err != nil {
+			r.x.Logger.Warn("failed to read load statistics", zap.Error(err))
+			r.once.Do(func() { r.firstErr = err })
+		}
+		r.stopReason = reason
+	}
+	if r.countReached {
+		r.lingerCh = nil
+	}
+	r.x.Logger.Info("draining: closing all flows", zap.String("reason", reason))
+	if err := r.x.drainTCP(); err != nil {
+		r.x.Logger.Warn("failed to set drain flag", zap.Error(err))
+	}
+	r.drainDeadline = time.After(r.drainTimeout)
+}
+
+func (r *tcpRunStop) showFinalStats() (coreelf.BpfTcpStats, error) {
+	x := r.x
+	s, statsErr := x.showTCPFinalStats(r.recs)
+	ended := time.Now()
+	if r.loadEnded.IsZero() {
+		r.loadEnded, r.loadStats = ended, s
+	}
+	x.showTCPConnectionRates(r.loadStats, r.loadEnded.Sub(r.started), ended.Sub(r.loadEnded), r.stopReason)
+	if err := x.showMixedStats(); err != nil && statsErr == nil {
+		statsErr = err
+	}
+	return s, statsErr
+}
+
+func (x *Xdperf) finishTCPFlowReport(flowReport *tcpFlowReportStreamer) error {
+	var reportErr error
+	if flowReport != nil {
+		reportErr = flowReport.finish(x)
+	} else {
+		reportErr = x.writeTCPFlowReport()
+	}
+	if reportErr != nil {
+		x.Logger.Error("tcp flow report failed", zap.Error(reportErr))
+	}
+	return reportErr
 }
 
 func tcpFlowTerminal(state uint8) bool {
