@@ -640,17 +640,9 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 	// Parallelism. Each worker gets its own plan below.
 	logPlan := calculatePacketBatchPlan(x.cfg, 0)
 
-	// Get NIC stats before sending (only if flag is set)
-	var nicStatsBefore NICStats
-	if x.cfg.ShowNICStats {
-		if x.cfg.SummaryJSON != "" {
-			nicStatsBefore, err = x.readNICStats()
-			if err != nil {
-				return fmt.Errorf("initial NIC stats: %w", err)
-			}
-		} else {
-			nicStatsBefore = x.GetNICStats()
-		}
+	nicStatsBefore, err := x.initialNICStats()
+	if err != nil {
+		return err
 	}
 
 	x.beginSummary()
@@ -681,27 +673,7 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 		prog = x.bpfobjs.XdpTxPaced
 	}
 
-	mode := "max speed"
-	if x.cfg.Infinite {
-		mode = "infinite"
-	}
-	if x.pacing != nil {
-		mode = "scheduled"
-	}
-	fields := []zap.Field{
-		zap.Int("parallelism", x.cfg.Parallelism),
-		zap.Uint64("packet_pool_size", x.cfg.Count),
-		zap.Uint64("target_pps", x.cfg.PPS),
-		zap.Bool("infinite_mode", x.cfg.Infinite),
-	}
-	if x.pacing == nil {
-		fields = append(fields,
-			zap.Uint32("repeat_per_batch_slot0", logPlan.repeat),
-			zap.Uint32("batch_size", logPlan.batchSize),
-			zap.Uint64("total_batches_slot0", logPlan.totalBatches()),
-		)
-	}
-	x.Logger.Info("TX packet processing started ("+mode+")", fields...)
+	x.logTXPacketStart(logPlan)
 
 	// Fail Fast: cancel all goroutines on first error
 	var once sync.Once
@@ -740,7 +712,53 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 		}(cpu)
 	}
 
-	// Wait for either signal or all goroutines to complete
+	x.waitTXPacket(&wg, &firstErr)
+	stop()
+	return x.finishTXPacket(rxLink, nicStatsBefore, firstErr)
+}
+
+// initialNICStats gets the NIC stats before sending, only if the flag is set.
+func (x *Xdperf) initialNICStats() (NICStats, error) {
+	if !x.cfg.ShowNICStats {
+		return NICStats{}, nil
+	}
+	if x.cfg.SummaryJSON != "" {
+		stats, err := x.readNICStats()
+		if err != nil {
+			return NICStats{}, fmt.Errorf("initial NIC stats: %w", err)
+		}
+		return stats, nil
+	}
+	return x.GetNICStats(), nil
+}
+
+func (x *Xdperf) logTXPacketStart(logPlan packetBatchPlan) {
+	mode := "max speed"
+	if x.cfg.Infinite {
+		mode = "infinite"
+	}
+	if x.pacing != nil {
+		mode = "scheduled"
+	}
+	fields := []zap.Field{
+		zap.Int("parallelism", x.cfg.Parallelism),
+		zap.Uint64("packet_pool_size", x.cfg.Count),
+		zap.Uint64("target_pps", x.cfg.PPS),
+		zap.Bool("infinite_mode", x.cfg.Infinite),
+	}
+	if x.pacing == nil {
+		fields = append(fields,
+			zap.Uint32("repeat_per_batch_slot0", logPlan.repeat),
+			zap.Uint32("batch_size", logPlan.batchSize),
+			zap.Uint64("total_batches_slot0", logPlan.totalBatches()),
+		)
+	}
+	x.Logger.Info("TX packet processing started ("+mode+")", fields...)
+}
+
+// waitTXPacket waits for either a signal or all workers to complete. It reads
+// firstErr only after every worker has returned.
+func (x *Xdperf) waitTXPacket(wg *sync.WaitGroup, firstErr *error) {
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -758,14 +776,16 @@ func (x *Xdperf) runTXPacket(ctx context.Context) error {
 			x.Logger.Info("Received signal. Shutting down client...")
 		}
 	case <-done:
-		if firstErr != nil {
+		if *firstErr != nil {
 			x.Logger.Error("Shutting down due to worker error...")
 		} else {
 			x.Logger.Info("All packets sent. Shutting down client...")
 		}
 	}
-	stop()
+}
 
+// finishTXPacket reports a run whose goroutines have all stopped.
+func (x *Xdperf) finishTXPacket(rxLink link.Link, nicStatsBefore NICStats, firstErr error) error {
 	if x.summary != nil && rxLink != nil {
 		if err := rxLink.Close(); err != nil {
 			return fmt.Errorf("detach RX before summary JSON: %w", err)
