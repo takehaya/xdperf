@@ -2,6 +2,7 @@ package xdperf
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"github.com/takehaya/xdperf/pkg/guest"
 	"github.com/takehaya/xdperf/pkg/logger"
 	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
 
@@ -201,6 +203,32 @@ func needPlugin(t *testing.T, name string) {
 func vxlanPluginConfig() string {
 	return `{"src_mac":"02:00:00:00:00:01","dst_mac":"02:00:00:00:00:02","src_ip":"10.0.0.1","dst_ip":"10.0.0.2",` +
 		`"inner_src_ip":"172.16.0.1","inner_dst_ip":"172.16.0.2","inner_flows":4}`
+}
+
+// A failed load still returns the caller's list with the manager's close
+// appended. This needs no root and no built plugin.
+func TestStartPluginFailedLoadKeepsClose(t *testing.T) {
+	dir := t.TempDir()
+	calls := 0
+	in := []CancelFunc{func(context.Context) error { calls++; return nil }}
+	pm, out, err := startPlugin(Config{PluginPath: dir, PluginName: "missing", WasmCacheDir: filepath.Join(dir, "wasm")}, zap.NewNop(), in)
+	if pm != nil {
+		t.Error("got a plugin manager with the error")
+	}
+	if want := fmt.Sprintf("failed load plugin: failed to read plugin file: open %s/missing.wasm: no such file or directory", dir); err == nil || err.Error() != want {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+	if len(out) != len(in)+1 {
+		t.Fatalf("cleanup list has %d entries, want %d with the manager's close", len(out), len(in)+1)
+	}
+	for i, fn := range out {
+		if err := fn(context.Background()); err != nil {
+			t.Errorf("cleanup %d: %v", i, err)
+		}
+	}
+	if calls != 1 {
+		t.Errorf("the caller's cleanup ran %d times, want 1", calls)
+	}
 }
 
 // Each case returns before the BPF objects are loaded.

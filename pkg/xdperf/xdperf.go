@@ -189,28 +189,10 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	}
 	var pm *plugin.Manager
 	if cfg.Sender {
-		managerOpts := []plugin.ManagerOption{plugin.WithLogger(logger)}
-		if cfg.WasmCacheDir != "" {
-			managerOpts = append(managerOpts, plugin.WithCacheDir(cfg.WasmCacheDir))
-		}
-		pm, err = plugin.NewManager(cfg.PluginPath, cfg.PluginConfig, cfg.PluginLanguage, managerOpts...)
+		pm, cleanupFnList, err = startPlugin(cfg, logger, cleanupFnList)
 		if err != nil {
-			return nil, fmt.Errorf("failed init plugin manager: %w", err)
+			return nil, err
 		}
-
-		loadCtx, cancelLoad := context.WithTimeout(context.Background(), 30*time.Second)
-		closePlugin := func(ctx context.Context) error {
-			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			return pm.Close(ctx)
-		}
-		cleanupFnList = append(cleanupFnList, closePlugin)
-		err = pm.LoadPlugin(loadCtx, cfg.PluginName)
-		cancelLoad()
-		if err != nil {
-			return nil, fmt.Errorf("failed load plugin: %w", err)
-		}
-		logger.Info("xdperf wasm plugin loader initialized")
 	}
 
 	// Generate once before loading maps so TCP-only plugins do not allocate an
@@ -224,52 +206,9 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 		}
 	}
 
-	consts := map[string]interface{}{
-		"swap_resp": func() uint32 {
-			if cfg.Receiver && cfg.SwapResp {
-				return 1
-			}
-			return 0
-		}(),
-	}
-
-	// Calculate diff_map size based on mode. The kernel hard-caps the per-CPU
-	// round-robin pool to coreelf.MaxDiffEntries (= MAX_DIFF_ENTRIES); sizing the
-	// map beyond that just wastes entries the data plane never reads, so clamp here.
-	diffMapSize := calculateDiffMapSize(cfg, resp)
-	logger.Info("calculated diff_map size",
-		zap.Uint32("diff_map_size", diffMapSize),
-		zap.Uint32("max_diff_entries", coreelf.MaxDiffEntries),
-	)
-
-	// The --tcp-server flow table is an LRU hash preallocated at load time:
-	// size it only in that mode so the other modes do not pay for it.
-	tcpSrvFlows := uint32(1)
-	if cfg.TCPServer {
-		tcpSrvFlows = uint32(cfg.TCPMaxConns)
-	}
-	tcpFlowRB := uint32(65536)
-	if cfg.Sender && cfg.TCPFlowReport != "" {
-		tcpFlowRB = 16 * 1024 * 1024
-	}
-	tcpFlows, tcpSlots, tcpSrcIPs, tcpRxIPs := calculateTCPMapSizes(cfg, resp)
-	obj, bpfSpec, err := coreelf.ReadBaseCollectionWithSizes(consts, map[string]uint32{
-		"diff_map":         diffMapSize,
-		"tcp_srv_flow_map": tcpSrvFlows,
-		"tcp_flow_map":     tcpFlows,
-		"tcp_slot_map":     tcpSlots,
-		"tcp_src_ip_map":   tcpSrcIPs,
-		"tcp_rx_ip_map":    tcpRxIPs,
-		"tcp_flow_rb":      tcpFlowRB,
-	}, cfg.DebugMode > 0)
+	obj, bpfSpec, err := loadBaseObjects(cfg, resp, logger)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load eBPF objects: %w", err)
-	}
-	if cfg.TCPServer {
-		if err := coreelf.LoadTCPServerProgram(obj, bpfSpec, cfg.DebugMode > 0); err != nil {
-			obj.Close()
-			return nil, fmt.Errorf("failed to load TCP responder eBPF program: %w", err)
-		}
+		return nil, err
 	}
 	cleanupFnList = append(cleanupFnList, func(ctx context.Context) error {
 		return obj.Close()
@@ -321,6 +260,89 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	}
 
 	return xd, nil
+}
+
+// startPlugin starts the plugin manager and loads the plugin. Once the manager
+// exists, the returned list is cleanupFnList with the manager's close appended,
+// even when err is non-nil. The caller must keep the returned list, so that its
+// cleanup also closes the manager after a failed load.
+func startPlugin(cfg Config, logger *zap.Logger, cleanupFnList []CancelFunc) (*plugin.Manager, []CancelFunc, error) {
+	managerOpts := []plugin.ManagerOption{plugin.WithLogger(logger)}
+	if cfg.WasmCacheDir != "" {
+		managerOpts = append(managerOpts, plugin.WithCacheDir(cfg.WasmCacheDir))
+	}
+	pm, err := plugin.NewManager(cfg.PluginPath, cfg.PluginConfig, cfg.PluginLanguage, managerOpts...)
+	if err != nil {
+		return nil, cleanupFnList, fmt.Errorf("failed init plugin manager: %w", err)
+	}
+
+	loadCtx, cancelLoad := context.WithTimeout(context.Background(), 30*time.Second)
+	closePlugin := func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		return pm.Close(ctx)
+	}
+	cleanupFnList = append(cleanupFnList, closePlugin)
+	err = pm.LoadPlugin(loadCtx, cfg.PluginName)
+	cancelLoad()
+	if err != nil {
+		return nil, cleanupFnList, fmt.Errorf("failed load plugin: %w", err)
+	}
+	logger.Info("xdperf wasm plugin loader initialized")
+	return pm, cleanupFnList, nil
+}
+
+// loadBaseObjects loads the base BPF collection with its maps sized for this
+// run, and in --tcp-server mode the responder program.
+func loadBaseObjects(cfg Config, resp *guest.GeneratorProcessResponse, logger *zap.Logger) (*coreelf.BpfObjects, *ebpf.CollectionSpec, error) {
+	consts := map[string]interface{}{
+		"swap_resp": func() uint32 {
+			if cfg.Receiver && cfg.SwapResp {
+				return 1
+			}
+			return 0
+		}(),
+	}
+
+	// Calculate diff_map size based on mode. The kernel hard-caps the per-CPU
+	// round-robin pool to coreelf.MaxDiffEntries (= MAX_DIFF_ENTRIES); sizing the
+	// map beyond that just wastes entries the data plane never reads, so clamp here.
+	diffMapSize := calculateDiffMapSize(cfg, resp)
+	logger.Info("calculated diff_map size",
+		zap.Uint32("diff_map_size", diffMapSize),
+		zap.Uint32("max_diff_entries", coreelf.MaxDiffEntries),
+	)
+
+	// The --tcp-server flow table is an LRU hash preallocated at load time:
+	// size it only in that mode so the other modes do not pay for it.
+	tcpSrvFlows := uint32(1)
+	if cfg.TCPServer {
+		tcpSrvFlows = uint32(cfg.TCPMaxConns)
+	}
+	tcpFlowRB := uint32(65536)
+	if cfg.Sender && cfg.TCPFlowReport != "" {
+		tcpFlowRB = 16 * 1024 * 1024
+	}
+	tcpFlows, tcpSlots, tcpSrcIPs, tcpRxIPs := calculateTCPMapSizes(cfg, resp)
+	obj, bpfSpec, err := coreelf.ReadBaseCollectionWithSizes(consts, map[string]uint32{
+		"diff_map":         diffMapSize,
+		"tcp_srv_flow_map": tcpSrvFlows,
+		"tcp_flow_map":     tcpFlows,
+		"tcp_slot_map":     tcpSlots,
+		"tcp_src_ip_map":   tcpSrcIPs,
+		"tcp_rx_ip_map":    tcpRxIPs,
+		"tcp_flow_rb":      tcpFlowRB,
+	}, cfg.DebugMode > 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to load eBPF objects: %w", err)
+	}
+	if cfg.TCPServer {
+		if err := coreelf.LoadTCPServerProgram(obj, bpfSpec, cfg.DebugMode > 0); err != nil {
+			obj.Close()
+			return nil, nil, fmt.Errorf("failed to load TCP responder eBPF program: %w", err)
+		}
+	}
+	return obj, bpfSpec, nil
 }
 
 // setupOTLPMetrics wires the OTLP push exporter. Shutdown goes through
