@@ -808,90 +808,61 @@ __noinline int tcp_srv_outer_udp6_lco(struct xdp_md *ctx, __u32 outer_udp_off, _
     return 0;
 }
 
-// Rewrites the inner IP + TCP headers in place using tcp_srv_reply_map[0]
-// (adjust_tail -> inner IP swap/len/csum -> inner TCP 20/28/32/40B header).
-// Global function using per-CPU scratch buffer to keep cumulative stack small.
-__noinline int tcp_srv_reply_inner(struct xdp_md *ctx)
+static __always_inline __u32 tcp_srv_opt_len(__u8 opt_kind)
 {
-    __u32 zero = 0;
-    struct tcp_srv_reply *r = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
-    if (!r)
-        return -1;
-
-    __u32 l3_off = r->l3_off;
-    __u8 ip_version = r->ip_version;
-    __u8 opt_kind = r->opt_kind;
-    if (l3_off > TCP_SRV_MAX_L3_OFF || (ip_version != 4 && ip_version != 6) || opt_kind > TCP_SRV_OPT_SYN_TS)
-        return -1;
-
-    __u32 opt_len = 0;
     if (opt_kind == TCP_SRV_OPT_SYN)
-        opt_len = TCP_SYN_OPT_LEN;
-    else if (opt_kind == TCP_SRV_OPT_TS)
-        opt_len = TCP_TS_OPT_LEN;
-    else if (opt_kind == TCP_SRV_OPT_SYN_TS)
-        opt_len = TCP_SYN_OPT_LEN + TCP_TS_OPT_LEN;
+        return TCP_SYN_OPT_LEN;
+    if (opt_kind == TCP_SRV_OPT_TS)
+        return TCP_TS_OPT_LEN;
+    if (opt_kind == TCP_SRV_OPT_SYN_TS)
+        return TCP_SYN_OPT_LEN + TCP_TS_OPT_LEN;
+    return 0;
+}
 
-    __u32 tcp_len = TCP_HDR_LEN + opt_len;
-    __u32 inner_ip_hdr = (ip_version == 4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr));
-    __u32 l4_off = l3_off + inner_ip_hdr;
-    if (l4_off > TCP_SRV_MAX_L4_OFF)
+// Swaps the addresses of the IPv4 header at off and sets its total length to
+// len, its TTL to 64 and a fresh checksum. The rewritten header stays in
+// r->scratch[0..19] (swap temp [44..47]). scratch[40..43] is left alone
+// (tcp_srv_reply_inner keeps the received ports there).
+static __always_inline int tcp_srv_swap_ip4(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 off, __u32 len)
+{
+    if (bpf_xdp_load_bytes(ctx, off, r->scratch, 20) < 0)
         return -1;
-    __u32 hdr_len = l4_off + tcp_len;
-
-    // Ports first into scratch[40..43]: the frame is truncated below, but TCP survives.
-    if (bpf_xdp_load_bytes(ctx, l4_off, r->scratch + 40, 4) < 0)
+    __builtin_memcpy(r->scratch + 44, r->scratch + 12, 4);
+    __builtin_memcpy(r->scratch + 12, r->scratch + 16, 4);
+    __builtin_memcpy(r->scratch + 16, r->scratch + 44, 4);
+    put_be16(r->scratch + 2, len);
+    r->scratch[8] = 64; // TTL
+    r->scratch[10] = r->scratch[11] = 0;
+    __u64 isum = 0;
+    SUM16_BUF(isum, r->scratch, 20);
+    put_be16(r->scratch + 10, tcp_csum_fold(isum));
+    if (bpf_xdp_store_bytes(ctx, off, r->scratch, 20) < 0)
         return -1;
+    return 0;
+}
 
-    void *data = (void *)(long)ctx->data;
-    void *data_end = (void *)(long)ctx->data_end;
-    __u32 cur_len = data_end - data;
-    if (cur_len != hdr_len) {
-        if (bpf_xdp_adjust_tail(ctx, (int)hdr_len - (int)cur_len) < 0)
-            return -1;
-    }
+// Swaps the addresses of the IPv6 header at off and sets its payload length
+// to len and its hop limit to 64. The rewritten header stays in
+// r->scratch[0..39] (swap temp [44..59]). scratch[40..43] is left alone
+// (tcp_srv_reply_inner keeps the received ports there).
+static __always_inline int tcp_srv_swap_ip6(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 off, __u32 len)
+{
+    if (bpf_xdp_load_bytes(ctx, off, r->scratch, 40) < 0)
+        return -1;
+    __builtin_memcpy(r->scratch + 44, r->scratch + 8, 16);
+    __builtin_memcpy(r->scratch + 8, r->scratch + 24, 16);
+    __builtin_memcpy(r->scratch + 24, r->scratch + 44, 16);
+    put_be16(r->scratch + 4, len);
+    r->scratch[7] = 64; // hop_limit
+    if (bpf_xdp_store_bytes(ctx, off, r->scratch, 40) < 0)
+        return -1;
+    return 0;
+}
 
-    // Rewrite inner IP header in scratch[0..39] and compute inner TCP pseudo-header sum.
-    __u64 inner_pseudo = 0;
-    if (ip_version == 4) {
-        if (bpf_xdp_load_bytes(ctx, l3_off, r->scratch, 20) < 0)
-            return -1;
-        __builtin_memcpy(r->scratch + 44, r->scratch + 12, 4);
-        __builtin_memcpy(r->scratch + 12, r->scratch + 16, 4);
-        __builtin_memcpy(r->scratch + 16, r->scratch + 44, 4);
-        put_be16(r->scratch + 2, sizeof(struct iphdr) + tcp_len);
-        r->scratch[8] = 64; // TTL
-        r->scratch[10] = r->scratch[11] = 0;
-        __u64 isum = 0;
-        SUM16_BUF(isum, r->scratch, 20);
-        put_be16(r->scratch + 10, tcp_csum_fold(isum));
-        SUM16_BUF(inner_pseudo, r->scratch + 12, 8);
-        if (bpf_xdp_store_bytes(ctx, l3_off, r->scratch, 20) < 0)
-            return -1;
-    } else {
-        if (bpf_xdp_load_bytes(ctx, l3_off, r->scratch, 40) < 0)
-            return -1;
-        __builtin_memcpy(r->scratch + 44, r->scratch + 8, 16);
-        __builtin_memcpy(r->scratch + 8, r->scratch + 24, 16);
-        __builtin_memcpy(r->scratch + 24, r->scratch + 44, 16);
-        put_be16(r->scratch + 4, tcp_len);
-        r->scratch[7] = 64; // hop_limit
-        SUM16_BUF(inner_pseudo, r->scratch + 8, 32);
-        if (bpf_xdp_store_bytes(ctx, l3_off, r->scratch, 40) < 0)
-            return -1;
-    }
-
-    __u64 tsum = inner_pseudo + IPPROTO_TCP + tcp_len;
-    __builtin_memset(r->scratch, 0, 40);
-    r->scratch[0] = r->scratch[42]; // source <- received destination
-    r->scratch[1] = r->scratch[43];
-    r->scratch[2] = r->scratch[40];
-    r->scratch[3] = r->scratch[41];
-    put_be32(r->scratch + 4, r->seq);
-    put_be32(r->scratch + 8, r->ack);
-    r->scratch[12] = (__u8)((tcp_len / 4) << 4);
-    r->scratch[13] = r->flags;
-    put_be16(r->scratch + 14, 65535);
+// Writes the options of opt_kind into r->scratch[20..39]: MSS and window
+// scale (or four NOPs) for a SYN-ACK, then Timestamps.
+static __always_inline void tcp_srv_reply_opts(struct tcp_srv_reply *r, __u8 opt_kind)
+{
     if (opt_kind == TCP_SRV_OPT_SYN || opt_kind == TCP_SRV_OPT_SYN_TS) {
         r->scratch[20] = 2; // MSS
         r->scratch[21] = 4;
@@ -923,24 +894,197 @@ __noinline int tcp_srv_reply_inner(struct xdp_md *ctx)
         put_be32(r->scratch + 32, r->tsval);
         put_be32(r->scratch + 36, r->tsecr);
     }
+}
+
+// Stores the TCP header of opt_kind's length, staged in r->scratch, at l4_off.
+static __always_inline long tcp_srv_store_tcp(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 l4_off, __u8 opt_kind)
+{
+    if (opt_kind == TCP_SRV_OPT_SYN_TS)
+        return bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 40);
+    if (opt_kind == TCP_SRV_OPT_TS)
+        return bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 32);
+    if (opt_kind == TCP_SRV_OPT_SYN)
+        return bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 28);
+    return bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 20);
+}
+
+// Rewrites the inner IP + TCP headers in place using tcp_srv_reply_map[0]
+// (adjust_tail -> inner IP swap/len/csum -> inner TCP 20/28/32/40B header).
+// Global function using per-CPU scratch buffer to keep cumulative stack small.
+__noinline int tcp_srv_reply_inner(struct xdp_md *ctx)
+{
+    __u32 zero = 0;
+    struct tcp_srv_reply *r = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
+    if (!r)
+        return -1;
+
+    __u32 l3_off = r->l3_off;
+    __u8 ip_version = r->ip_version;
+    __u8 opt_kind = r->opt_kind;
+    if (l3_off > TCP_SRV_MAX_L3_OFF || (ip_version != 4 && ip_version != 6) || opt_kind > TCP_SRV_OPT_SYN_TS)
+        return -1;
+
+    __u32 tcp_len = TCP_HDR_LEN + tcp_srv_opt_len(opt_kind);
+    __u32 inner_ip_hdr = (ip_version == 4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr));
+    __u32 l4_off = l3_off + inner_ip_hdr;
+    if (l4_off > TCP_SRV_MAX_L4_OFF)
+        return -1;
+    __u32 hdr_len = l4_off + tcp_len;
+
+    // Ports first into scratch[40..43]: the frame is truncated below, but TCP survives.
+    if (bpf_xdp_load_bytes(ctx, l4_off, r->scratch + 40, 4) < 0)
+        return -1;
+
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    __u32 cur_len = data_end - data;
+    if (cur_len != hdr_len) {
+        if (bpf_xdp_adjust_tail(ctx, (int)hdr_len - (int)cur_len) < 0)
+            return -1;
+    }
+
+    // Rewrite inner IP header in scratch[0..39] and compute inner TCP pseudo-header sum.
+    __u64 inner_pseudo = 0;
+    if (ip_version == 4) {
+        if (tcp_srv_swap_ip4(ctx, r, l3_off, sizeof(struct iphdr) + tcp_len) < 0)
+            return -1;
+        SUM16_BUF(inner_pseudo, r->scratch + 12, 8);
+    } else {
+        if (tcp_srv_swap_ip6(ctx, r, l3_off, tcp_len) < 0)
+            return -1;
+        SUM16_BUF(inner_pseudo, r->scratch + 8, 32);
+    }
+
+    __u64 tsum = inner_pseudo + IPPROTO_TCP + tcp_len;
+    __builtin_memset(r->scratch, 0, 40);
+    r->scratch[0] = r->scratch[42]; // source <- received destination
+    r->scratch[1] = r->scratch[43];
+    r->scratch[2] = r->scratch[40];
+    r->scratch[3] = r->scratch[41];
+    put_be32(r->scratch + 4, r->seq);
+    put_be32(r->scratch + 8, r->ack);
+    r->scratch[12] = (__u8)((tcp_len / 4) << 4);
+    r->scratch[13] = r->flags;
+    put_be16(r->scratch + 14, 65535);
+    tcp_srv_reply_opts(r, opt_kind);
     SUM16_BUF(tsum, r->scratch, 40); // unused trailing bytes are zero
     put_be16(r->scratch + 16, tcp_csum_fold(tsum));
 
-    long store_err;
-    if (opt_kind == TCP_SRV_OPT_SYN_TS)
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 40);
-    else if (opt_kind == TCP_SRV_OPT_TS)
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 32);
-    else if (opt_kind == TCP_SRV_OPT_SYN)
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 28);
-    else
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 20);
-    if (store_err < 0)
+    if (tcp_srv_store_tcp(ctx, r, l4_off, opt_kind) < 0)
         return -1;
 
     r->inner_pseudo = inner_pseudo;
     r->reply_tcp_len = (__u8)tcp_len;
     r->hdr_len = hdr_len;
+    return 0;
+}
+
+// Swaps the destination and source MACs of the Ethernet header at off,
+// staged in r->scratch[0..23].
+static __always_inline int tcp_srv_swap_macs(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 off)
+{
+    if (bpf_xdp_load_bytes(ctx, off, r->scratch, 12) < 0)
+        return -1;
+    __builtin_memcpy(r->scratch + 12, r->scratch + 6, 6);
+    __builtin_memcpy(r->scratch + 18, r->scratch, 6);
+    if (bpf_xdp_store_bytes(ctx, off, r->scratch + 12, 12) < 0)
+        return -1;
+    return 0;
+}
+
+// Swap inner Ethernet MACs for L2 tunnels (VXLAN, GENEVE TEB, GRE TEB).
+static __always_inline int tcp_srv_reply_inner_eth(struct xdp_md *ctx, struct tcp_srv_reply *r)
+{
+    __u32 inner_eth_off = r->inner_eth_off;
+    if (inner_eth_off == 0)
+        return 0;
+    if (inner_eth_off > 192)
+        return -1;
+    return tcp_srv_swap_macs(ctx, r, inner_eth_off);
+}
+
+// Update MPLS TTL (preserve label, TC, BOS).
+static __always_inline int tcp_srv_reply_mpls(struct xdp_md *ctx, struct tcp_srv_reply *r)
+{
+    __u32 mpls_off = r->mpls_off;
+    if (mpls_off == 0)
+        return 0;
+    if (mpls_off > 22)
+        return -1;
+    r->scratch[0] = 64;
+    if (bpf_xdp_store_bytes(ctx, mpls_off + 3, r->scratch, 1) < 0)
+        return -1;
+    return 0;
+}
+
+// Update GTP-U payload length (inner IP total length) at gtpu_off + 2 (= udp_off + 10).
+static __always_inline int tcp_srv_reply_gtpu(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 inner_len)
+{
+    __u32 gtpu_off = r->gtpu_off;
+    if (gtpu_off == 0)
+        return 0;
+    if (gtpu_off > 136)
+        return -1;
+    put_be16(r->scratch, inner_len);
+    if (bpf_xdp_store_bytes(ctx, gtpu_off + 2, r->scratch, 2) < 0)
+        return -1;
+    return 0;
+}
+
+// Rewrite outer IP header (for IP-in-IP, GRE, VXLAN, GENEVE, GTP-U). The
+// caller bounds outer_l3_off. An IPv6 outer also saves its address sum in
+// r->outer_pseudo for tcp_srv_outer_udp6_lco.
+static __always_inline int tcp_srv_reply_outer_ip(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 outer_l3_off, __u32 hdr_len)
+{
+    __u8 outer_ip_ver = r->outer_ip_ver;
+    if (outer_ip_ver == 4) {
+        if (tcp_srv_swap_ip4(ctx, r, outer_l3_off, hdr_len - outer_l3_off) < 0)
+            return -1;
+    } else if (outer_ip_ver == 6) {
+        if (tcp_srv_swap_ip6(ctx, r, outer_l3_off, hdr_len - (outer_l3_off + 40)) < 0)
+            return -1;
+        __u64 outer_pseudo = 0;
+        SUM16_BUF(outer_pseudo, r->scratch + 8, 32);
+        r->outer_pseudo = outer_pseudo;
+    }
+    return 0;
+}
+
+// Rewrite outer UDP header: preserve sport/dport, zero check (the IPv6 LCO runs in tcp_srv_build_reply).
+static __always_inline int tcp_srv_reply_outer_udp(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 hdr_len)
+{
+    __u32 outer_udp_off = r->outer_udp_off;
+    if (outer_udp_off == 0)
+        return 0;
+    if (outer_udp_off > 96 || hdr_len < outer_udp_off + 8)
+        return -1;
+    if (bpf_xdp_load_bytes(ctx, outer_udp_off, r->scratch, 8) < 0)
+        return -1;
+    put_be16(r->scratch + 4, hdr_len - outer_udp_off);
+    r->scratch[6] = r->scratch[7] = 0;
+    if (bpf_xdp_store_bytes(ctx, outer_udp_off, r->scratch, 8) < 0)
+        return -1;
+    return 0;
+}
+
+// Re-insert the 802.1Q tag the receive path stripped.
+static __always_inline int tcp_srv_push_vlan(struct xdp_md *ctx, struct tcp_srv_reply *r)
+{
+    if (bpf_xdp_adjust_head(ctx, -(int)sizeof(struct vlan_hdr)) < 0)
+        return -1;
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    if (data + sizeof(struct ethhdr) + sizeof(struct vlan_hdr) > data_end)
+        return -1;
+    __u8 *p = data;
+    __builtin_memcpy(r->scratch, p + sizeof(struct vlan_hdr), 2 * ETH_ALEN);
+    __builtin_memcpy(p, r->scratch, 2 * ETH_ALEN);
+    struct vlan_hdr *vh = data + 2 * ETH_ALEN + 2;
+    __u16 *tpid = data + 2 * ETH_ALEN;
+    *tpid = bpf_htons(ETH_P_8021Q);
+    // The original ethertype already sits at offset 16, which is exactly
+    // h_vlan_encapsulated_proto of the new tag: only the TCI is written.
+    vh->h_vlan_TCI = bpf_htons(((__u16)r->vlan_pcp << 13) | r->vlan_id);
     return 0;
 }
 
@@ -963,450 +1107,552 @@ __noinline int tcp_srv_reply_outer(struct xdp_md *ctx)
         return -1;
 
     // Swap outer Ethernet MACs.
-    if (bpf_xdp_load_bytes(ctx, 0, r->scratch, 12) < 0)
+    if (tcp_srv_swap_macs(ctx, r, 0) < 0)
         return -1;
-    __builtin_memcpy(r->scratch + 12, r->scratch + 6, 6);
-    __builtin_memcpy(r->scratch + 18, r->scratch, 6);
-    if (bpf_xdp_store_bytes(ctx, 0, r->scratch + 12, 12) < 0)
+    if (tcp_srv_reply_inner_eth(ctx, r) < 0)
         return -1;
-
-    // Swap inner Ethernet MACs for L2 tunnels (VXLAN, GENEVE TEB, GRE TEB).
-    __u32 inner_eth_off = r->inner_eth_off;
-    if (inner_eth_off != 0) {
-        if (inner_eth_off > 192)
-            return -1;
-        if (bpf_xdp_load_bytes(ctx, inner_eth_off, r->scratch, 12) < 0)
-            return -1;
-        __builtin_memcpy(r->scratch + 12, r->scratch + 6, 6);
-        __builtin_memcpy(r->scratch + 18, r->scratch, 6);
-        if (bpf_xdp_store_bytes(ctx, inner_eth_off, r->scratch + 12, 12) < 0)
-            return -1;
-    }
-
-    // Update MPLS TTL (preserve label, TC, BOS).
-    __u32 mpls_off = r->mpls_off;
-    if (mpls_off != 0) {
-        if (mpls_off > 22)
-            return -1;
-        r->scratch[0] = 64;
-        if (bpf_xdp_store_bytes(ctx, mpls_off + 3, r->scratch, 1) < 0)
-            return -1;
-    }
-
-    // Update GTP-U payload length (inner IP total length) at gtpu_off + 2 (= udp_off + 10).
-    __u32 gtpu_off = r->gtpu_off;
-    if (gtpu_off != 0) {
-        if (gtpu_off > 136)
-            return -1;
-        put_be16(r->scratch, inner_ip_hdr + tcp_len);
-        if (bpf_xdp_store_bytes(ctx, gtpu_off + 2, r->scratch, 2) < 0)
-            return -1;
-    }
-
-    // Rewrite outer IP header (for IP-in-IP, GRE, VXLAN, GENEVE, GTP-U).
-    __u64 outer_pseudo = 0;
-    __u8 outer_ip_ver = r->outer_ip_ver;
-    if (outer_ip_ver == 4) {
-        if (bpf_xdp_load_bytes(ctx, outer_l3_off, r->scratch, 20) < 0)
-            return -1;
-        __builtin_memcpy(r->scratch + 44, r->scratch + 12, 4);
-        __builtin_memcpy(r->scratch + 12, r->scratch + 16, 4);
-        __builtin_memcpy(r->scratch + 16, r->scratch + 44, 4);
-        put_be16(r->scratch + 2, hdr_len - outer_l3_off);
-        r->scratch[8] = 64; // TTL
-        r->scratch[10] = r->scratch[11] = 0;
-        __u64 osum = 0;
-        SUM16_BUF(osum, r->scratch, 20);
-        put_be16(r->scratch + 10, tcp_csum_fold(osum));
-        if (bpf_xdp_store_bytes(ctx, outer_l3_off, r->scratch, 20) < 0)
-            return -1;
-    } else if (outer_ip_ver == 6) {
-        if (bpf_xdp_load_bytes(ctx, outer_l3_off, r->scratch, 40) < 0)
-            return -1;
-        __builtin_memcpy(r->scratch + 44, r->scratch + 8, 16);
-        __builtin_memcpy(r->scratch + 8, r->scratch + 24, 16);
-        __builtin_memcpy(r->scratch + 24, r->scratch + 44, 16);
-        put_be16(r->scratch + 4, hdr_len - (outer_l3_off + 40));
-        r->scratch[7] = 64; // hop_limit
-        SUM16_BUF(outer_pseudo, r->scratch + 8, 32);
-        if (bpf_xdp_store_bytes(ctx, outer_l3_off, r->scratch, 40) < 0)
-            return -1;
-        r->outer_pseudo = outer_pseudo;
-    }
-
-    // Rewrite outer UDP header: preserve sport/dport, zero check (IPv6 LCO runs after return).
-    __u32 outer_udp_off = r->outer_udp_off;
-    if (outer_udp_off != 0) {
-        if (outer_udp_off > 96 || hdr_len < outer_udp_off + 8)
-            return -1;
-        if (bpf_xdp_load_bytes(ctx, outer_udp_off, r->scratch, 8) < 0)
-            return -1;
-        put_be16(r->scratch + 4, hdr_len - outer_udp_off);
-        r->scratch[6] = r->scratch[7] = 0;
-        if (bpf_xdp_store_bytes(ctx, outer_udp_off, r->scratch, 8) < 0)
-            return -1;
-    }
-
-    if (r->push_vlan) {
-        // Re-insert the 802.1Q tag the receive path stripped.
-        if (bpf_xdp_adjust_head(ctx, -(int)sizeof(struct vlan_hdr)) < 0)
-            return -1;
-        void *data = (void *)(long)ctx->data;
-        void *data_end = (void *)(long)ctx->data_end;
-        if (data + sizeof(struct ethhdr) + sizeof(struct vlan_hdr) > data_end)
-            return -1;
-        __u8 *p = data;
-        __builtin_memcpy(r->scratch, p + sizeof(struct vlan_hdr), 2 * ETH_ALEN);
-        __builtin_memcpy(p, r->scratch, 2 * ETH_ALEN);
-        struct vlan_hdr *vh = data + 2 * ETH_ALEN + 2;
-        __u16 *tpid = data + 2 * ETH_ALEN;
-        *tpid = bpf_htons(ETH_P_8021Q);
-        // The original ethertype already sits at offset 16, which is exactly
-        // h_vlan_encapsulated_proto of the new tag: only the TCI is written.
-        vh->h_vlan_TCI = bpf_htons(((__u16)r->vlan_pcp << 13) | r->vlan_id);
-    }
+    if (tcp_srv_reply_mpls(ctx, r) < 0)
+        return -1;
+    if (tcp_srv_reply_gtpu(ctx, r, inner_ip_hdr + tcp_len) < 0)
+        return -1;
+    if (tcp_srv_reply_outer_ip(ctx, r, outer_l3_off, hdr_len) < 0)
+        return -1;
+    if (tcp_srv_reply_outer_udp(ctx, r, hdr_len) < 0)
+        return -1;
+    if (r->push_vlan && tcp_srv_push_vlan(ctx, r) < 0)
+        return -1;
     return 0;
 }
 
-SEC("xdp")
-int xdp_rx_tcp_server(struct xdp_md *ctx)
+// Inner IP fields of the received segment that xdp_rx_tcp_server reads after
+// the envelope parse (tcp_srv_parse_envelope).
+struct tcp_srv_env {
+    __u32 l4_off;      // inner TCP header offset
+    __u32 payload_len; // inner IP payload length, TCP header included
+    __u32 ip_end;      // end of the inner IP datagram
+    __u32 inner_limit; // enclosing tunnel or frame end bound for ip_end
+    __u8 tagged;       // 1 if the configured outer vlan_id was present
+};
+
+// The received TCP segment: tcp_srv_match_listen decodes the fixed header,
+// tcp_srv_check_seg the payload length and the options.
+struct tcp_srv_seg {
+    __u32 seq;
+    __u32 ack;
+    __u32 doff;        // header length in 32-bit words
+    __u32 payload_len; // TCP payload length
+    __u32 opt_tsval;
+    __u8 flags;
+    __u8 opt_ws; // peer's window scale, 0xFF = not offered
+    __u8 opt_has_ts;
+};
+
+// Inner IPv4 header at l3_off of a frame parsed without --tcp-tunnel.
+// Returns 0 unless it is a whole TCP segment to the listen address (any
+// address with any_addr); otherwise stores the addresses in the flow key.
+static __always_inline int tcp_srv_bare_ip4(const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep, void *data, void *data_end,
+                                            __u16 proto, __u32 l3_off, struct tcp_srv_env *env)
 {
-    __u32 zero = 0;
-    struct tcp_srv_cfg *cfg = bpf_map_lookup_elem(&tcp_srv_cfg_map, &zero);
-    struct tcp_srv_stats *st = bpf_map_lookup_elem(&tcp_srv_stats_map, &zero);
-    struct tcp_srv_reply *rep = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
-    if (!cfg || !st || !rep)
-        return XDP_PASS;
+    if (proto != bpf_htons(ETH_P_IP))
+        return 0;
+    struct iphdr *iph = data + l3_off;
+    if ((void *)(iph + 1) > data_end)
+        return 0;
+    if (iph->ihl != 5 || iph->protocol != IPPROTO_TCP)
+        return 0;
+    if (!cfg->any_addr && iph->daddr != cfg->listen_ip[0])
+        return 0;
+    // Any fragment, including the first one (MF set, offset 0): no
+    // reassembly here, so it is not a complete segment.
+    if ((bpf_ntohs(iph->frag_off) & 0x3FFF) != 0)
+        return 0;
+    rep->key.addr[0] = iph->saddr;
+    rep->key.local[0] = iph->daddr;
+    env->l4_off = l3_off + sizeof(*iph);
+    __u32 tot = bpf_ntohs(iph->tot_len);
+    env->ip_end = l3_off + tot;
+    env->payload_len = tot >= sizeof(*iph) ? tot - sizeof(*iph) : 0;
+    return 1;
+}
 
-    __builtin_memset(&rep->key, 0, sizeof(rep->key));
-    __u32 l3_off = 0;
-    __u32 l4_off = 0;
-    __u32 payload_len = 0;
-    __u32 ip_end = 0;
-    __u32 inner_limit = 0;
+// Inner IPv6 header at l3_off of a frame parsed without --tcp-tunnel.
+// Returns 0 unless it carries TCP to the listen address (any address with
+// any_addr); otherwise stores the addresses in the flow key.
+static __always_inline int tcp_srv_bare_ip6(const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep, void *data, void *data_end,
+                                            __u16 proto, __u32 l3_off, struct tcp_srv_env *env)
+{
+    if (proto != bpf_htons(ETH_P_IPV6))
+        return 0;
+    struct ipv6hdr *ip6h = data + l3_off;
+    if ((void *)(ip6h + 1) > data_end)
+        return 0;
+    if (ip6h->nexthdr != IPPROTO_TCP)
+        return 0;
+    if (!cfg->any_addr &&
+        (ip6h->daddr.in6_u.u6_addr32[0] != cfg->listen_ip[0] || ip6h->daddr.in6_u.u6_addr32[1] != cfg->listen_ip[1] ||
+         ip6h->daddr.in6_u.u6_addr32[2] != cfg->listen_ip[2] || ip6h->daddr.in6_u.u6_addr32[3] != cfg->listen_ip[3]))
+        return 0;
+    rep->key.addr[0] = ip6h->saddr.in6_u.u6_addr32[0];
+    rep->key.addr[1] = ip6h->saddr.in6_u.u6_addr32[1];
+    rep->key.addr[2] = ip6h->saddr.in6_u.u6_addr32[2];
+    rep->key.addr[3] = ip6h->saddr.in6_u.u6_addr32[3];
+    rep->key.local[0] = ip6h->daddr.in6_u.u6_addr32[0];
+    rep->key.local[1] = ip6h->daddr.in6_u.u6_addr32[1];
+    rep->key.local[2] = ip6h->daddr.in6_u.u6_addr32[2];
+    rep->key.local[3] = ip6h->daddr.in6_u.u6_addr32[3];
+    env->l4_off = l3_off + sizeof(*ip6h);
+    env->payload_len = bpf_ntohs(ip6h->payload_len);
+    env->ip_end = env->l4_off + env->payload_len;
+    return 1;
+}
+
+// Frame without --tcp-tunnel: Ethernet, at most the configured 802.1Q tag,
+// then the inner IP header of cfg->ip_version. Fills env and the key's
+// addresses, and stores the offsets the reply helpers read in rep. Returns 0
+// to pass the frame.
+static __always_inline int tcp_srv_parse_bare(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
+                                              struct tcp_srv_env *env)
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end)
+        return 0;
+
+    __u16 proto = eth->h_proto;
+    __u32 l3_off = sizeof(*eth);
     __u8 tagged = 0;
+    if (cfg->vlan_id) {
+        if (proto == bpf_htons(ETH_P_8021Q)) {
+            struct vlan_hdr *vh = data + l3_off;
+            if ((void *)(vh + 1) > data_end)
+                return 0;
+            if ((bpf_ntohs(vh->h_vlan_TCI) & 0x0FFF) != cfg->vlan_id)
+                return 0;
+            proto = vh->h_vlan_encapsulated_proto;
+            l3_off += sizeof(*vh);
+            tagged = 1;
+        } else if (proto == bpf_htons(ETH_P_8021AD)) {
+            return 0;
+        }
+        // Untagged while a VLAN is configured: tag stripped by the driver
+        // or carried in skb metadata; accept on L3/L4 match, push it back
+        // on the reply via tcp_srv_reply_outer.
+    } else if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
+        return 0;
+    }
 
+    env->inner_limit = (__u32)(data_end - data);
+    int ok;
+    if (cfg->ip_version == 4)
+        ok = tcp_srv_bare_ip4(cfg, rep, data, data_end, proto, l3_off, env);
+    else
+        ok = tcp_srv_bare_ip6(cfg, rep, data, data_end, proto, l3_off, env);
+    if (!ok)
+        return 0;
+    env->tagged = tagged;
+    rep->outer_l3_off = l3_off;
+    rep->outer_udp_off = 0;
+    rep->gtpu_off = 0;
+    rep->mpls_off = 0;
+    rep->inner_eth_off = 0;
+    rep->outer_ip_ver = 0;
+    rep->outer_vlans = tagged;
+    rep->l3_off = l3_off;
+    rep->l4_off = env->l4_off;
+    return 1;
+}
+
+// Parses the envelope of the frame (tcp_srv_parse_tunnel with --tcp-tunnel,
+// tcp_srv_parse_bare without), fills env and the flow key's addresses and
+// tunnel fields. Returns 0 to pass the frame.
+//
+// Keep the tunnel branch first: clang emits it as the fall-through, which
+// the verifier walks first, and its state (offsets loaded from rep) is wider
+// than the bare paths' constant offsets, so those are pruned against it.
+// With the bare branch first, xdp_rx_tcp_server took about a quarter more
+// processed instructions on kernel 7.0.
+static __always_inline int tcp_srv_parse_envelope(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
+                                                  struct tcp_srv_env *env)
+{
     if (cfg->tunnel) {
         if (!tcp_srv_parse_tunnel(ctx))
-            return XDP_PASS;
-        l3_off = rep->l3_off;
-        l4_off = rep->l4_off;
-        ip_end = rep->ip_end;
-        inner_limit = rep->inner_limit;
-        payload_len = rep->payload_len;
-        tagged = rep->tagged;
+            return 0;
+        env->l4_off = rep->l4_off;
+        env->ip_end = rep->ip_end;
+        env->inner_limit = rep->inner_limit;
+        env->payload_len = rep->payload_len;
+        env->tagged = rep->tagged;
         __builtin_memcpy(rep->key.addr, rep->src_ip, 16);
         __builtin_memcpy(rep->key.local, rep->dst_ip, 16);
         rep->key.encap_id = rep->encap_id;
         rep->key.encap_kind = rep->encap_kind;
-    } else {
-        void *data = (void *)(long)ctx->data;
-        void *data_end = (void *)(long)ctx->data_end;
-        struct ethhdr *eth = data;
-        if ((void *)(eth + 1) > data_end)
-            return XDP_PASS;
-
-        __u16 proto = eth->h_proto;
-        l3_off = sizeof(*eth);
-        if (cfg->vlan_id) {
-            if (proto == bpf_htons(ETH_P_8021Q)) {
-                struct vlan_hdr *vh = data + l3_off;
-                if ((void *)(vh + 1) > data_end)
-                    return XDP_PASS;
-                if ((bpf_ntohs(vh->h_vlan_TCI) & 0x0FFF) != cfg->vlan_id)
-                    return XDP_PASS;
-                proto = vh->h_vlan_encapsulated_proto;
-                l3_off += sizeof(*vh);
-                tagged = 1;
-            } else if (proto == bpf_htons(ETH_P_8021AD)) {
-                return XDP_PASS;
-            }
-            // Untagged while a VLAN is configured: tag stripped by the driver
-            // or carried in skb metadata; accept on L3/L4 match, push it back
-            // on the reply via tcp_srv_reply_outer.
-        } else if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
-            return XDP_PASS;
-        }
-
-        inner_limit = (__u32)(data_end - data);
-        if (cfg->ip_version == 4) {
-            if (proto != bpf_htons(ETH_P_IP))
-                return XDP_PASS;
-            struct iphdr *iph = data + l3_off;
-            if ((void *)(iph + 1) > data_end)
-                return XDP_PASS;
-            if (iph->ihl != 5 || iph->protocol != IPPROTO_TCP)
-                return XDP_PASS;
-            if (!cfg->any_addr && iph->daddr != cfg->listen_ip[0])
-                return XDP_PASS;
-            // Any fragment, including the first one (MF set, offset 0): no
-            // reassembly here, so it is not a complete segment.
-            if ((bpf_ntohs(iph->frag_off) & 0x3FFF) != 0)
-                return XDP_PASS;
-            rep->key.addr[0] = iph->saddr;
-            rep->key.local[0] = iph->daddr;
-            l4_off = l3_off + sizeof(*iph);
-            __u32 tot = bpf_ntohs(iph->tot_len);
-            ip_end = l3_off + tot;
-            payload_len = tot >= sizeof(*iph) ? tot - sizeof(*iph) : 0;
-        } else {
-            if (proto != bpf_htons(ETH_P_IPV6))
-                return XDP_PASS;
-            struct ipv6hdr *ip6h = data + l3_off;
-            if ((void *)(ip6h + 1) > data_end)
-                return XDP_PASS;
-            if (ip6h->nexthdr != IPPROTO_TCP)
-                return XDP_PASS;
-            if (!cfg->any_addr &&
-                (ip6h->daddr.in6_u.u6_addr32[0] != cfg->listen_ip[0] || ip6h->daddr.in6_u.u6_addr32[1] != cfg->listen_ip[1] ||
-                 ip6h->daddr.in6_u.u6_addr32[2] != cfg->listen_ip[2] || ip6h->daddr.in6_u.u6_addr32[3] != cfg->listen_ip[3]))
-                return XDP_PASS;
-            rep->key.addr[0] = ip6h->saddr.in6_u.u6_addr32[0];
-            rep->key.addr[1] = ip6h->saddr.in6_u.u6_addr32[1];
-            rep->key.addr[2] = ip6h->saddr.in6_u.u6_addr32[2];
-            rep->key.addr[3] = ip6h->saddr.in6_u.u6_addr32[3];
-            rep->key.local[0] = ip6h->daddr.in6_u.u6_addr32[0];
-            rep->key.local[1] = ip6h->daddr.in6_u.u6_addr32[1];
-            rep->key.local[2] = ip6h->daddr.in6_u.u6_addr32[2];
-            rep->key.local[3] = ip6h->daddr.in6_u.u6_addr32[3];
-            l4_off = l3_off + sizeof(*ip6h);
-            payload_len = bpf_ntohs(ip6h->payload_len);
-            ip_end = l4_off + payload_len;
-        }
-        rep->outer_l3_off = l3_off;
-        rep->outer_udp_off = 0;
-        rep->gtpu_off = 0;
-        rep->mpls_off = 0;
-        rep->inner_eth_off = 0;
-        rep->outer_ip_ver = 0;
-        rep->outer_vlans = tagged;
-        rep->l3_off = l3_off;
-        rep->l4_off = l4_off;
+        return 1;
     }
+    return tcp_srv_parse_bare(ctx, cfg, rep, env);
+}
 
+// Loads the TCP header at l4_off into rep->scratch and looks its destination
+// port up in the listen bitmap. On a match, stores both ports in the flow key
+// and decodes seq, ack, doff and flags into seg. Returns 0 to pass the frame.
+static __always_inline int tcp_srv_match_listen(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
+                                                __u32 l4_off, struct tcp_srv_seg *seg)
+{
     if (l4_off > TCP_SRV_MAX_L4_OFF)
-        return XDP_PASS;
+        return 0;
     if (bpf_xdp_load_bytes(ctx, l4_off, rep->scratch, TCP_HDR_LEN) < 0)
-        return XDP_PASS;
+        return 0;
 
     __u16 sport = ((__u16)rep->scratch[0] << 8) | rep->scratch[1];
     __u16 dport = ((__u16)rep->scratch[2] << 8) | rep->scratch[3];
     if (!(cfg->listen_ports[(dport >> 5) & 2047] & (1U << (dport & 31))))
-        return XDP_PASS;
+        return 0;
     rep->key.port = sport;
     rep->key.local_port = dport;
 
-    // From here on the packet is ours: never XDP_PASS (the kernel has no
-    // socket on this port and would answer with RST).
-    __u32 seq = ((__u32)rep->scratch[4] << 24) | ((__u32)rep->scratch[5] << 16) | ((__u32)rep->scratch[6] << 8) | rep->scratch[7];
-    __u32 ack = ((__u32)rep->scratch[8] << 24) | ((__u32)rep->scratch[9] << 16) | ((__u32)rep->scratch[10] << 8) | rep->scratch[11];
-    __u32 doff = rep->scratch[12] >> 4;
-    __u8 flags = rep->scratch[13];
-    __u32 hl = doff * 4;
+    seg->seq = ((__u32)rep->scratch[4] << 24) | ((__u32)rep->scratch[5] << 16) | ((__u32)rep->scratch[6] << 8) | rep->scratch[7];
+    seg->ack = ((__u32)rep->scratch[8] << 24) | ((__u32)rep->scratch[9] << 16) | ((__u32)rep->scratch[10] << 8) | rep->scratch[11];
+    seg->doff = rep->scratch[12] >> 4;
+    seg->flags = rep->scratch[13];
+    return 1;
+}
+
+// Sets seg's payload length and options (tcp_srv_parse_opts). Returns 0 when
+// the lengths or options do not fit the frame: the caller drops the segment
+// as bad_len.
+static __always_inline int tcp_srv_check_seg(struct xdp_md *ctx, const struct tcp_srv_reply *rep, const struct tcp_srv_env *env,
+                                             struct tcp_srv_seg *seg)
+{
+    __u32 hl = seg->doff * 4;
     // The declared lengths must fit in the enclosing frame/tunnel (trailing
     // Ethernet padding is fine) and leave room for the TCP header; otherwise
     // the segment would be acked for bytes that never arrived.
-    if (hl < TCP_HDR_LEN || payload_len < hl || ip_end > inner_limit) {
-        st->bad_len++;
-        return XDP_DROP;
+    if (hl < TCP_HDR_LEN || env->payload_len < hl || env->ip_end > env->inner_limit)
+        return 0;
+    seg->payload_len = env->payload_len - hl;
+
+    seg->opt_ws = 0xFF;
+    seg->opt_has_ts = 0;
+    seg->opt_tsval = 0;
+    if (seg->doff > 5) {
+        if (tcp_srv_parse_opts(ctx, env->l4_off, seg->doff) < 0)
+            return 0;
+        seg->opt_ws = rep->opt_ws;
+        seg->opt_has_ts = rep->opt_has_ts;
+        seg->opt_tsval = rep->opt_tsval;
     }
-    payload_len -= hl;
+    return 1;
+}
 
-    __u8 opt_ws = 0xFF;
-    __u8 opt_has_ts = 0;
-    __u32 opt_tsval = 0;
-    if (doff > 5) {
-        if (tcp_srv_parse_opts(ctx, l4_off, doff) < 0) {
-            st->bad_len++;
-            return XDP_DROP;
-        }
-        opt_ws = rep->opt_ws;
-        opt_has_ts = rep->opt_has_ts;
-        opt_tsval = rep->opt_tsval;
+// What xdp_rx_tcp_server does with a segment after the state machine.
+enum tcp_srv_verdict {
+    TCP_SRV_NEXT = 0, // tcp_srv_check_ts only: the later checks decide
+    TCP_SRV_SEND,     // send the reply in struct tcp_srv_decision
+    TCP_SRV_DROP,     // drop, releasing the flow's lock if held
+    TCP_SRV_NEW_ISN,  // SYN that inserts a flow or recycles the locked one
+    TCP_SRV_DELETE,   // delete the flow (RST at rcv_nxt, ACK of our FIN)
+};
+
+// The reply's fields, copied into tcp_srv_reply_map by tcp_srv_fill_reply,
+// and for TCP_SRV_DELETE the counter a successful delete raises (NULL: none).
+struct tcp_srv_decision {
+    __u32 seq;
+    __u32 ack;
+    __u32 tsval;
+    __u32 tsecr;
+    __u16 mss;
+    __u8 flags;
+    __u8 syn_opts; // 1 = SYN-ACK options (MSS, window scale)
+    __u8 ts_ok;    // 1 = Timestamps option
+    __u8 wscale;   // 0xFF = send NOPs instead of WS
+    __u64 *gone;
+};
+
+// tcp_srv_decide and the helpers it calls, and tcp_srv_recycle, run with
+// f->busy held whenever xdp_rx_tcp_server found a flow. busy is an atomic
+// flag (tcp_srv_trylock), not a bpf_spin_lock, so BPF helper calls are
+// allowed under it: xdp_rx_tcp_server draws the ISN and deletes the flow
+// while it holds busy. These helpers never unlock f and never end the
+// program: they return a verdict or nothing, and only xdp_rx_tcp_server
+// releases f, at drop: or through tcp_srv_release, or, after a delete that
+// succeeded or found no entry, leaves busy set. They write only f, the
+// counters and d. The flow insert is in tcp_srv_insert, which runs only when
+// no flow was found, so without the lock.
+
+// ACK of the flow's current state.
+static __always_inline void tcp_srv_ack_now(const struct tcp_srv_flow *f, struct tcp_srv_decision *d)
+{
+    d->seq = f->snd_nxt;
+    d->ack = f->rcv_nxt;
+    d->flags = TCPF_ACK;
+}
+
+// Our FIN+ACK again (snd_nxt already counts the FIN).
+static __always_inline void tcp_srv_resend_fin(struct tcp_srv_stats *st, const struct tcp_srv_flow *f, struct tcp_srv_decision *d)
+{
+    d->seq = f->snd_nxt - 1;
+    d->ack = f->rcv_nxt;
+    d->flags = TCPF_FIN | TCPF_ACK;
+    st->fin_sent++;
+}
+
+static __always_inline void tcp_srv_synack(struct tcp_srv_stats *st, struct tcp_srv_decision *d, __u32 iss, __u32 rcv_nxt,
+                                           __u8 wscale_ok)
+{
+    d->seq = iss;
+    d->ack = rcv_nxt;
+    d->wscale = wscale_ok ? 7 : 0xFF;
+    d->flags = TCPF_SYN | TCPF_ACK;
+    d->syn_opts = 1;
+    st->synack_sent++;
+}
+
+static __always_inline enum tcp_srv_verdict tcp_srv_on_rst(struct tcp_srv_stats *st, struct tcp_srv_flow *f,
+                                                           const struct tcp_srv_seg *seg, struct tcp_srv_decision *d)
+{
+    st->rst_rcvd++;
+    if (!f)
+        return TCP_SRV_DROP;
+    // RFC 5961 3.2: only an RST at exactly rcv_nxt removes the flow. A
+    // stale RST (an earlier connection on this 4-tuple) or a spoofed one
+    // gets a challenge ACK on a synchronized flow (a genuine peer answers
+    // with an RST at the right seq) and is ignored in SYN_RCVD.
+    // RFC 7323 5.2: RST is never subjected to PAWS.
+    if (seg->seq == f->rcv_nxt) {
+        d->gone = f->state != TS_SYN_RCVD ? &st->reset_est : NULL;
+        return TCP_SRV_DELETE;
     }
+    if (f->state == TS_SYN_RCVD)
+        return TCP_SRV_DROP;
+    tcp_srv_ack_now(f, d);
+    st->challenge_acks++;
+    return TCP_SRV_SEND;
+}
 
-    __u64 now = bpf_ktime_get_ns();
-    struct tcp_srv_flow *f = bpf_map_lookup_elem(&tcp_srv_flow_map, &rep->key);
-    if (f && !tcp_srv_trylock(f)) {
-        st->busy_drops++;
-        return XDP_DROP;
-    }
+// Clamp advertised MSS dynamically for outer tunnel overhead against device
+// MTU. Returns 0 when the MTU leaves no room for 64 bytes of payload.
+static __always_inline int tcp_srv_clamp_mss(const struct tcp_srv_cfg *cfg, const struct tcp_srv_reply *rep, __u32 l4_off,
+                                             __u16 *mss)
+{
+    if (!cfg->tunnel || cfg->mtu == 0)
+        return 1;
+    __u32 overhead = (l4_off - rep->outer_l3_off) + TCP_HDR_LEN;
+    if (rep->outer_vlans >= 2)
+        overhead += 4;
+    if (cfg->mtu < overhead + 64)
+        return 0;
+    __u32 max_mss = cfg->mtu - overhead;
+    if (max_mss < *mss)
+        *mss = (__u16)max_mss;
+    return 1;
+}
 
-    __u32 r_seq = 0, r_ack = 0, r_tsval = 0, r_tsecr = 0;
-    __u8 r_flags = 0, r_syn_opts = 0, r_ts_ok = 0, r_wscale = 0xFF;
-    __u16 r_mss = cfg->mss;
-
-    if (flags & TCPF_RST) {
-        st->rst_rcvd++;
-        if (!f)
-            return XDP_DROP;
-        // RFC 5961 3.2: only an RST at exactly rcv_nxt removes the flow. A
-        // stale RST (an earlier connection on this 4-tuple) or a spoofed one
-        // gets a challenge ACK on a synchronized flow (a genuine peer answers
-        // with an RST at the right seq) and is ignored in SYN_RCVD.
-        // RFC 7323 5.2: RST is never subjected to PAWS.
-        if (seq == f->rcv_nxt) {
-            __u8 was_est = (f->state != TS_SYN_RCVD);
-            long err = bpf_map_delete_elem(&tcp_srv_flow_map, &rep->key);
-            if (err == 0 && was_est)
-                st->reset_est++;
-            else if (err < 0 && err != -ENOENT)
-                goto drop; // entry still in map: release lock
-            // Leave f->busy = 1 (delete poisoning) until LRU reuse overwrites the slot.
-            return XDP_DROP;
-        }
-        if (f->state == TS_SYN_RCVD)
-            goto drop;
-        r_seq = f->snd_nxt;
-        r_ack = f->rcv_nxt;
-        r_flags = TCPF_ACK;
+// SYN without ACK. TCP_SRV_NEW_ISN: xdp_rx_tcp_server draws the ISN and
+// recycles f or inserts a new flow.
+static __always_inline enum tcp_srv_verdict tcp_srv_on_syn(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
+                                                           const struct tcp_srv_reply *rep, struct tcp_srv_flow *f, __u32 l4_off,
+                                                           const struct tcp_srv_seg *seg, __u64 now, struct tcp_srv_decision *d)
+{
+    st->syn_rcvd++;
+    if (f && f->state == TS_ESTABLISHED) {
+        // RFC 5961 4.2: a SYN on an established flow is either a delayed
+        // duplicate (replacing the flow would break a live transfer) or
+        // a peer that restarted on the same port. Answer with a challenge
+        // ACK: a restarted peer resets the old flow with an RST at
+        // rcv_nxt and retries its SYN; a duplicate is harmless.
+        tcp_srv_ack_now(f, d);
         st->challenge_acks++;
-        goto send;
+        return TCP_SRV_SEND;
     }
+    if (!tcp_srv_clamp_mss(cfg, rep, l4_off, &d->mss)) {
+        st->bad_len++;
+        return TCP_SRV_DROP;
+    }
+    if (f && f->state == TS_SYN_RCVD && f->rcv_nxt == seg->seq + 1) {
+        // Same SYN again: our SYN-ACK was lost, resend the same one. The
+        // entry is alive: refresh its age for the control-plane sweeper.
+        f->last_ns = now;
+        f->ts_ok = seg->opt_has_ts;
+        f->ts_recent = seg->opt_has_ts ? seg->opt_tsval : 0;
+        tcp_srv_synack(st, d, f->iss, f->rcv_nxt, f->wscale_ok);
+        return TCP_SRV_SEND;
+    }
+    return TCP_SRV_NEW_ISN;
+}
 
-    if ((flags & (TCPF_SYN | TCPF_ACK)) == TCPF_SYN) {
-        st->syn_rcvd++;
-        if (f && f->state == TS_ESTABLISHED) {
-            // RFC 5961 4.2: a SYN on an established flow is either a delayed
-            // duplicate (replacing the flow would break a live transfer) or
-            // a peer that restarted on the same port. Answer with a challenge
-            // ACK: a restarted peer resets the old flow with an RST at
-            // rcv_nxt and retries its SYN; a duplicate is harmless.
-            r_seq = f->snd_nxt;
-            r_ack = f->rcv_nxt;
-            r_flags = TCPF_ACK;
-            st->challenge_acks++;
-            goto send;
-        }
-        // Clamp advertised MSS dynamically for outer tunnel overhead against device MTU.
-        if (cfg->tunnel && cfg->mtu > 0) {
-            __u32 overhead = (l4_off - rep->outer_l3_off) + TCP_HDR_LEN;
-            if (rep->outer_vlans >= 2)
-                overhead += 4;
-            if (cfg->mtu < overhead + 64) {
-                st->bad_len++;
-                goto drop;
-            }
-            __u32 max_mss = cfg->mtu - overhead;
-            if (max_mss < r_mss)
-                r_mss = (__u16)max_mss;
-        }
-        if (f && f->state == TS_SYN_RCVD && f->rcv_nxt == seq + 1) {
-            // Same SYN again: our SYN-ACK was lost, resend the same one. The
-            // entry is alive: refresh its age for the control-plane sweeper.
-            f->last_ns = now;
-            f->ts_ok = opt_has_ts;
-            f->ts_recent = opt_has_ts ? opt_tsval : 0;
-            r_seq = f->iss;
-            r_ack = f->rcv_nxt;
-            r_wscale = f->wscale_ok ? 7 : 0xFF;
-        } else {
-            __u8 wscale_ok = (opt_ws != 0xFF);
-            __u8 ts_ok = opt_has_ts;
-            __u32 ts_recent = ts_ok ? opt_tsval : 0;
-            __u32 ts_clock = (__u32)(now / 1000000ULL);
-            __u32 iss = bpf_get_prandom_u32();
-            __u32 rcv_nxt = seq + 1;
-            if (f) {
-                // Fast recycle in place while holding f->busy == 1 (a SYN_RCVD
-                // flow with another ISN, or a LAST_ACK flow): avoids a map
-                // allocation and keeps updates serialized across CPUs.
-                st->recycled++;
-                if (f->state != TS_SYN_RCVD)
-                    st->recycled_est++;
-                f->state = TS_SYN_RCVD;
-                f->wscale_ok = wscale_ok;
-                f->ts_ok = ts_ok;
-                f->unacked_segs = 0;
-                f->iss = iss;
-                f->snd_nxt = iss + 1;
-                f->rcv_nxt = rcv_nxt;
-                f->ts_recent = ts_recent;
-                f->ts_clock = ts_clock;
-                f->bytes_rcvd = 0;
-                f->last_ns = now;
-            } else {
-                __builtin_memset(&rep->new_flow, 0, sizeof(rep->new_flow));
-                rep->new_flow.state = TS_SYN_RCVD;
-                rep->new_flow.wscale_ok = wscale_ok;
-                rep->new_flow.ts_ok = ts_ok;
-                rep->new_flow.iss = iss;
-                rep->new_flow.snd_nxt = iss + 1;
-                rep->new_flow.rcv_nxt = rcv_nxt;
-                rep->new_flow.ts_recent = ts_recent;
-                rep->new_flow.ts_clock = ts_clock;
-                rep->new_flow.last_ns = now;
-                long err = bpf_map_update_elem(&tcp_srv_flow_map, &rep->key, &rep->new_flow, BPF_NOEXIST);
-                if (err < 0) {
-                    if (err == -EEXIST)
-                        st->busy_drops++;
-                    else
-                        st->table_full++;
-                    return XDP_DROP;
-                }
-                r_ts_ok = ts_ok;
-                r_tsval = ts_clock;
-                r_tsecr = ts_recent;
-            }
-            r_seq = iss;
-            r_ack = rcv_nxt;
-            r_wscale = wscale_ok ? 7 : 0xFF;
-        }
-        r_flags = TCPF_SYN | TCPF_ACK;
-        r_syn_opts = 1;
-        st->synack_sent++;
-        goto send;
+// A segment that is neither an RST nor a bare SYN, and no flow: never seen,
+// swept, or evicted by the LRU. Reset it so a Linux client fails fast instead
+// of hanging (RFC 9293 3.10.7.1): <SEQ=SEG.ACK><CTL=RST> if the segment has
+// an ACK, else <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>.
+static __always_inline void tcp_srv_on_stray(struct tcp_srv_stats *st, const struct tcp_srv_seg *seg, struct tcp_srv_decision *d)
+{
+    st->stray++;
+    if (seg->flags & TCPF_ACK) {
+        d->seq = seg->ack;
+        d->flags = TCPF_RST;
+    } else {
+        d->seq = 0;
+        d->ack = seg->seq + seg->payload_len + ((seg->flags & TCPF_FIN) ? 1 : 0);
+        d->flags = TCPF_RST | TCPF_ACK;
     }
+    st->rst_sent++;
+}
 
-    if (!f) {
-        // No state for this peer (never seen, swept, or evicted by the LRU).
-        // Reset it so a Linux client fails fast instead of hanging (RFC 9293
-        // 3.10.7.1): <SEQ=SEG.ACK><CTL=RST> if the segment has an ACK, else
-        // <SEQ=0><ACK=SEG.SEQ+SEG.LEN><CTL=RST,ACK>.
-        st->stray++;
-        if (flags & TCPF_ACK) {
-            r_seq = ack;
-            r_flags = TCPF_RST;
-        } else {
-            r_seq = 0;
-            r_ack = seq + payload_len + ((flags & TCPF_FIN) ? 1 : 0);
-            r_flags = TCPF_RST | TCPF_ACK;
-        }
-        st->rst_sent++;
-        goto send;
-    }
-    if (!(flags & TCPF_ACK)) {
+// RFC 7323 checks on a flow that negotiated Timestamps.
+static __always_inline enum tcp_srv_verdict tcp_srv_check_ts(struct tcp_srv_stats *st, const struct tcp_srv_flow *f,
+                                                             const struct tcp_srv_seg *seg, __u64 now, struct tcp_srv_decision *d)
+{
+    if (!f->ts_ok)
+        return TCP_SRV_NEXT;
+    if (!seg->opt_has_ts) {
+        // RFC 7323 3.2: drop non-RST segment missing negotiated TSopt.
         st->unexpected++;
-        goto drop;
+        return TCP_SRV_DROP;
+    }
+    if ((__s32)(seg->opt_tsval - f->ts_recent) < 0 && (now <= f->last_ns || now - f->last_ns < TCP_SRV_PAWS_IDLE_NS)) {
+        // RFC 7323 5.2: PAWS reject; answer with an ACK of current state.
+        st->paws_drops++;
+        tcp_srv_ack_now(f, d);
+        st->acks_sent++;
+        return TCP_SRV_SEND;
+    }
+    return TCP_SRV_NEXT;
+}
+
+// What the sequence number and payload of an acceptable segment ask for.
+struct tcp_srv_rx {
+    __u8 need_ack;
+    __u8 fin_in_order; // a FIN on this segment is in order
+};
+
+// Takes the bytes of an ESTABLISHED segment beyond rcv_nxt (end is its end
+// sequence number). Returns whether they need an ACK now.
+static __always_inline __u8 tcp_srv_take_bytes(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st, struct tcp_srv_flow *f,
+                                               const struct tcp_srv_seg *seg, __u32 end)
+{
+    __u32 n = end - f->rcv_nxt;
+    __u8 trimmed = (seg->seq != f->rcv_nxt);
+    f->rcv_nxt = end;
+    f->bytes_rcvd += n;
+    st->bytes_rcvd += n;
+    st->data_segs++;
+    f->unacked_segs++;
+    return f->unacked_segs >= cfg->ack_every || (seg->flags & (TCPF_PSH | TCPF_FIN)) || trimmed;
+}
+
+static __always_inline struct tcp_srv_rx tcp_srv_on_data(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
+                                                         struct tcp_srv_flow *f, const struct tcp_srv_seg *seg, __u8 state)
+{
+    struct tcp_srv_rx rx = {};
+    __u32 seq = seg->seq;
+    __u32 rcv_nxt = f->rcv_nxt;
+    if (seg->payload_len == 0) {
+        if (seq == rcv_nxt) {
+            rx.fin_in_order = 1;
+        } else {
+            // Empty segment out of sequence: a keepalive probe (seq =
+            // rcv_nxt - 1) or a FIN ahead of missing data. Answer with the
+            // current rcv_nxt (RFC 9293 3.10.7.4).
+            rx.need_ack = 1;
+        }
+        return rx;
+    }
+    __u32 end = seq + seg->payload_len;
+    if (!seq_after(seq, rcv_nxt) && seq_after(end, rcv_nxt)) {
+        // Starts at or before rcv_nxt and carries new bytes. A
+        // retransmission may be repacketized, so only the part beyond
+        // rcv_nxt is new (RFC 9293 3.10.7.4 trimming).
+        if (state == TS_ESTABLISHED)
+            rx.need_ack = tcp_srv_take_bytes(cfg, st, f, seg, end);
+        else
+            rx.need_ack = 1; // data after the peer's FIN: just ack
+        rx.fin_in_order = 1;
+    } else if (!seq_after(end, rcv_nxt)) {
+        // Duplicate / already received: ack what we have. A FIN right
+        // after the duplicate data is still in order.
+        rx.need_ack = 1;
+        st->dup_acks_sent++;
+        rx.fin_in_order = (end == rcv_nxt);
+    } else {
+        // Hole before this segment: duplicate ACK triggers the peer's
+        // fast retransmit. The segment (and any FIN on it) is discarded.
+        st->out_of_order++;
+        st->dup_acks_sent++;
+        rx.need_ack = 1;
+    }
+    return rx;
+}
+
+// The peer's FIN, the LAST_ACK state, and the ACK the data asks for.
+static __always_inline enum tcp_srv_verdict tcp_srv_after_data(struct tcp_srv_stats *st, struct tcp_srv_flow *f,
+                                                               const struct tcp_srv_seg *seg, __u8 state, struct tcp_srv_rx rx,
+                                                               struct tcp_srv_decision *d)
+{
+    if (seg->flags & TCPF_FIN) {
+        if (state == TS_ESTABLISHED && rx.fin_in_order) {
+            f->rcv_nxt += 1;
+            f->state = TS_LAST_ACK;
+            f->unacked_segs = 0;
+            st->fin_rcvd++;
+            d->seq = f->snd_nxt;
+            f->snd_nxt += 1;
+            d->ack = f->rcv_nxt;
+            d->flags = TCPF_FIN | TCPF_ACK;
+            st->fin_sent++;
+            return TCP_SRV_SEND;
+        }
+        if (state == TS_LAST_ACK) {
+            // The peer retransmitted its FIN: our FIN+ACK was lost.
+            tcp_srv_resend_fin(st, f, d);
+            return TCP_SRV_SEND;
+        }
+    }
+
+    if (state == TS_LAST_ACK) {
+        if (seg->ack == f->snd_nxt) {
+            d->gone = &st->closed;
+            return TCP_SRV_DELETE;
+        }
+        if (seg->ack == f->snd_nxt - 1 && !rx.need_ack) {
+            // The peer acks everything but our FIN: our FIN+ACK was lost and
+            // the peer (FIN_WAIT_2) probes with an ACK. Resend it.
+            tcp_srv_resend_fin(st, f, d);
+            return TCP_SRV_SEND;
+        }
+    }
+
+    if (!rx.need_ack)
+        return TCP_SRV_DROP;
+    f->unacked_segs = 0;
+    tcp_srv_ack_now(f, d);
+    st->acks_sent++;
+    return TCP_SRV_SEND;
+}
+
+// A segment that is neither an RST nor a bare SYN, on an existing flow.
+static __always_inline enum tcp_srv_verdict tcp_srv_on_ack(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
+                                                           struct tcp_srv_flow *f, const struct tcp_srv_seg *seg, __u64 now,
+                                                           struct tcp_srv_decision *d)
+{
+    if (!(seg->flags & TCPF_ACK)) {
+        st->unexpected++;
+        return TCP_SRV_DROP;
     }
 
     __u8 state = f->state;
-    if (state == TS_SYN_RCVD && ack != f->snd_nxt) {
+    if (state == TS_SYN_RCVD && seg->ack != f->snd_nxt) {
         // Not an ACK of our SYN-ACK (RFC 9293 SYN-RECEIVED): reset without
         // modifying flow state or ts_recent.
         st->unexpected++;
-        r_seq = ack;
-        r_flags = TCPF_RST;
+        d->seq = seg->ack;
+        d->flags = TCPF_RST;
         st->rst_sent++;
-        goto send;
+        return TCP_SRV_SEND;
     }
 
-    if (f->ts_ok) {
-        if (!opt_has_ts) {
-            // RFC 7323 3.2: drop non-RST segment missing negotiated TSopt.
-            st->unexpected++;
-            goto drop;
-        }
-        if ((__s32)(opt_tsval - f->ts_recent) < 0 && (now <= f->last_ns || now - f->last_ns < TCP_SRV_PAWS_IDLE_NS)) {
-            // RFC 7323 5.2: PAWS reject; answer with an ACK of current state.
-            st->paws_drops++;
-            r_seq = f->snd_nxt;
-            r_ack = f->rcv_nxt;
-            r_flags = TCPF_ACK;
-            st->acks_sent++;
-            goto send;
-        }
-    }
+    enum tcp_srv_verdict v = tcp_srv_check_ts(st, f, seg, now, d);
+    if (v != TCP_SRV_NEXT)
+        return v;
 
     if (state == TS_SYN_RCVD) {
         // The ACK number proves the peer saw our SYN-ACK; the segment's seq
@@ -1417,146 +1663,135 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
         state = TS_ESTABLISHED;
         st->accepted++;
     }
-    if (seq_after(ack, f->snd_nxt)) {
+    if (seq_after(seg->ack, f->snd_nxt)) {
         // Acks something we never sent (RFC 9293 3.10.7.4): answer with our
         // current ACK and drop the segment, data and FIN included.
         st->unexpected++;
-        r_seq = f->snd_nxt;
-        r_ack = f->rcv_nxt;
-        r_flags = TCPF_ACK;
+        tcp_srv_ack_now(f, d);
         st->acks_sent++;
-        goto send;
+        return TCP_SRV_SEND;
     }
     f->last_ns = now;
     // RFC 7323 4.3: update TS.Recent when the segment starts at or before
     // Last.ACK.sent (rcv_nxt when no unacked in-order segments are buffered).
-    if (f->ts_ok && !seq_after(seq, f->rcv_nxt) && f->unacked_segs == 0)
-        f->ts_recent = opt_tsval;
+    if (f->ts_ok && !seq_after(seg->seq, f->rcv_nxt) && f->unacked_segs == 0)
+        f->ts_recent = seg->opt_tsval;
 
-    __u8 need_ack = 0;
-    __u8 fin_in_order = 0;
-    __u32 rcv_nxt = f->rcv_nxt;
-    if (payload_len > 0) {
-        __u32 end = seq + payload_len;
-        if (!seq_after(seq, rcv_nxt) && seq_after(end, rcv_nxt)) {
-            // Starts at or before rcv_nxt and carries new bytes. A
-            // retransmission may be repacketized, so only the part beyond
-            // rcv_nxt is new (RFC 9293 3.10.7.4 trimming).
-            if (state == TS_ESTABLISHED) {
-                __u32 n = end - rcv_nxt;
-                __u8 trimmed = (seq != rcv_nxt);
-                f->rcv_nxt = end;
-                rcv_nxt = end;
-                f->bytes_rcvd += n;
-                st->bytes_rcvd += n;
-                st->data_segs++;
-                f->unacked_segs++;
-                if (f->unacked_segs >= cfg->ack_every || (flags & (TCPF_PSH | TCPF_FIN)) || trimmed)
-                    need_ack = 1;
-            } else {
-                need_ack = 1; // data after the peer's FIN: just ack
-            }
-            fin_in_order = 1;
-        } else if (!seq_after(end, rcv_nxt)) {
-            // Duplicate / already received: ack what we have. A FIN right
-            // after the duplicate data is still in order.
-            need_ack = 1;
-            st->dup_acks_sent++;
-            fin_in_order = (end == rcv_nxt);
-        } else {
-            // Hole before this segment: duplicate ACK triggers the peer's
-            // fast retransmit. The segment (and any FIN on it) is discarded.
-            st->out_of_order++;
-            st->dup_acks_sent++;
-            need_ack = 1;
-        }
-    } else if (seq == rcv_nxt) {
-        fin_in_order = 1;
-    } else {
-        // Empty segment out of sequence: a keepalive probe (seq =
-        // rcv_nxt - 1) or a FIN ahead of missing data. Answer with the
-        // current rcv_nxt (RFC 9293 3.10.7.4).
-        need_ack = 1;
+    struct tcp_srv_rx rx = tcp_srv_on_data(cfg, st, f, seg, state);
+    return tcp_srv_after_data(st, f, seg, state, rx, d);
+}
+
+// The responder's state machine for one segment (f is NULL when there is no
+// flow): fills d and returns what xdp_rx_tcp_server does next. d starts
+// zeroed except mss = cfg->mss and wscale = 0xFF; tcp_srv_clamp_mss only
+// lowers mss.
+static __always_inline enum tcp_srv_verdict tcp_srv_decide(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
+                                                           const struct tcp_srv_reply *rep, struct tcp_srv_flow *f, __u32 l4_off,
+                                                           const struct tcp_srv_seg *seg, __u64 now, struct tcp_srv_decision *d)
+{
+    if (seg->flags & TCPF_RST)
+        return tcp_srv_on_rst(st, f, seg, d);
+    if ((seg->flags & (TCPF_SYN | TCPF_ACK)) == TCPF_SYN)
+        return tcp_srv_on_syn(cfg, st, rep, f, l4_off, seg, now, d);
+    if (!f) {
+        tcp_srv_on_stray(st, seg, d);
+        return TCP_SRV_SEND;
     }
+    return tcp_srv_on_ack(cfg, st, f, seg, now, d);
+}
 
-    if (flags & TCPF_FIN) {
-        if (state == TS_ESTABLISHED && fin_in_order) {
-            f->rcv_nxt += 1;
-            f->state = TS_LAST_ACK;
-            f->unacked_segs = 0;
-            st->fin_rcvd++;
-            r_seq = f->snd_nxt;
-            f->snd_nxt += 1;
-            r_ack = f->rcv_nxt;
-            r_flags = TCPF_FIN | TCPF_ACK;
-            st->fin_sent++;
-            goto send;
-        }
-        if (state == TS_LAST_ACK) {
-            // The peer retransmitted its FIN: our FIN+ACK was lost.
-            r_seq = f->snd_nxt - 1;
-            r_ack = f->rcv_nxt;
-            r_flags = TCPF_FIN | TCPF_ACK;
-            st->fin_sent++;
-            goto send;
-        }
-    }
-
-    if (state == TS_LAST_ACK) {
-        if (ack == f->snd_nxt) {
-            long err = bpf_map_delete_elem(&tcp_srv_flow_map, &rep->key);
-            if (err == 0)
-                st->closed++;
-            else if (err < 0 && err != -ENOENT)
-                goto drop; // entry still in map: release lock
-            // Leave f->busy = 1 (delete poisoning) until LRU reuse overwrites the slot.
-            return XDP_DROP;
-        }
-        if (ack == f->snd_nxt - 1 && !need_ack) {
-            // The peer acks everything but our FIN: our FIN+ACK was lost and
-            // the peer (FIN_WAIT_2) probes with an ACK. Resend it.
-            r_seq = f->snd_nxt - 1;
-            r_ack = f->rcv_nxt;
-            r_flags = TCPF_FIN | TCPF_ACK;
-            st->fin_sent++;
-            goto send;
-        }
-    }
-
-    if (!need_ack)
-        goto drop;
+// Fast recycle in place while holding f->busy == 1 (a SYN_RCVD flow with
+// another ISN, or a LAST_ACK flow): avoids a map allocation and keeps
+// updates serialized across CPUs.
+static __always_inline void tcp_srv_recycle(struct tcp_srv_stats *st, struct tcp_srv_flow *f, const struct tcp_srv_seg *seg,
+                                            __u64 now, __u32 iss)
+{
+    st->recycled++;
+    if (f->state != TS_SYN_RCVD)
+        st->recycled_est++;
+    f->state = TS_SYN_RCVD;
+    f->wscale_ok = (seg->opt_ws != 0xFF);
+    f->ts_ok = seg->opt_has_ts;
     f->unacked_segs = 0;
-    r_seq = f->snd_nxt;
-    r_ack = f->rcv_nxt;
-    r_flags = TCPF_ACK;
-    st->acks_sent++;
+    f->iss = iss;
+    f->snd_nxt = iss + 1;
+    f->rcv_nxt = seg->seq + 1;
+    f->ts_recent = seg->opt_has_ts ? seg->opt_tsval : 0;
+    f->ts_clock = (__u32)(now / 1000000ULL);
+    f->bytes_rcvd = 0;
+    f->last_ns = now;
+}
 
-send:
-    if (f) {
-        if (f->ts_ok && !(r_flags & TCPF_RST)) {
-            r_ts_ok = 1;
-            r_tsval = tcp_srv_ts_clock(f, now);
-            r_tsecr = f->ts_recent;
-        }
-        tcp_srv_unlock(f);
-        f = NULL;
+// Inserts a new SYN_RCVD flow (BPF_NOEXIST) when the SYN found none, so no
+// lock is held. Sets the SYN-ACK's Timestamps from the new flow's values.
+// Returns 0 when the insert fails.
+static __always_inline int tcp_srv_insert(struct tcp_srv_stats *st, struct tcp_srv_reply *rep, const struct tcp_srv_seg *seg,
+                                          __u64 now, __u32 iss, struct tcp_srv_decision *d)
+{
+    __u8 ts_ok = seg->opt_has_ts;
+    __u32 ts_recent = ts_ok ? seg->opt_tsval : 0;
+    __u32 ts_clock = (__u32)(now / 1000000ULL);
+    __builtin_memset(&rep->new_flow, 0, sizeof(rep->new_flow));
+    rep->new_flow.state = TS_SYN_RCVD;
+    rep->new_flow.wscale_ok = (seg->opt_ws != 0xFF);
+    rep->new_flow.ts_ok = ts_ok;
+    rep->new_flow.iss = iss;
+    rep->new_flow.snd_nxt = iss + 1;
+    rep->new_flow.rcv_nxt = seg->seq + 1;
+    rep->new_flow.ts_recent = ts_recent;
+    rep->new_flow.ts_clock = ts_clock;
+    rep->new_flow.last_ns = now;
+    long err = bpf_map_update_elem(&tcp_srv_flow_map, &rep->key, &rep->new_flow, BPF_NOEXIST);
+    if (err < 0) {
+        if (err == -EEXIST)
+            st->busy_drops++;
+        else
+            st->table_full++;
+        return 0;
     }
-    rep->seq = r_seq;
-    rep->ack = r_ack;
-    rep->tsval = r_tsval;
-    rep->tsecr = r_tsecr;
-    rep->mss = r_mss;
+    d->ts_ok = ts_ok;
+    d->tsval = ts_clock;
+    d->tsecr = ts_recent;
+    return 1;
+}
+
+// Sets the reply's Timestamps from f, then releases f's lock: the clock
+// update writes f, so it must come before the unlock.
+static __always_inline void tcp_srv_release(struct tcp_srv_flow *f, __u64 now, struct tcp_srv_decision *d)
+{
+    if (f->ts_ok && !(d->flags & TCPF_RST)) {
+        d->ts_ok = 1;
+        d->tsval = tcp_srv_ts_clock(f, now);
+        d->tsecr = f->ts_recent;
+    }
+    tcp_srv_unlock(f);
+}
+
+static __always_inline void tcp_srv_fill_reply(const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
+                                               const struct tcp_srv_decision *d, __u8 tagged)
+{
+    rep->seq = d->seq;
+    rep->ack = d->ack;
+    rep->tsval = d->tsval;
+    rep->tsecr = d->tsecr;
+    rep->mss = d->mss;
     rep->vlan_id = cfg->vlan_id;
-    rep->flags = r_flags;
-    if (r_syn_opts)
-        rep->opt_kind = r_ts_ok ? TCP_SRV_OPT_SYN_TS : TCP_SRV_OPT_SYN;
+    rep->flags = d->flags;
+    if (d->syn_opts)
+        rep->opt_kind = d->ts_ok ? TCP_SRV_OPT_SYN_TS : TCP_SRV_OPT_SYN;
     else
-        rep->opt_kind = r_ts_ok ? TCP_SRV_OPT_TS : TCP_SRV_OPT_NONE;
-    rep->wscale = r_wscale;
+        rep->opt_kind = d->ts_ok ? TCP_SRV_OPT_TS : TCP_SRV_OPT_NONE;
+    rep->wscale = d->wscale;
     rep->ip_version = cfg->ip_version;
     rep->push_vlan = (cfg->vlan_id && !tagged) ? 1 : 0;
     rep->vlan_pcp = cfg->vlan_pcp;
     rep->reply_tcp_len = 0;
+}
+
+// Rewrites the frame into the reply described by tcp_srv_reply_map. Returns
+// XDP_TX, or XDP_DROP (build_errors) when a reply helper fails.
+static __always_inline int tcp_srv_build_reply(struct xdp_md *ctx, struct tcp_srv_stats *st, const struct tcp_srv_reply *rep)
+{
     if (tcp_srv_reply_inner(ctx) < 0 || tcp_srv_reply_outer(ctx) < 0) {
         st->build_errors++;
         return XDP_DROP;
@@ -1570,6 +1805,71 @@ send:
         }
     }
     return XDP_TX;
+}
+
+SEC("xdp")
+int xdp_rx_tcp_server(struct xdp_md *ctx)
+{
+    __u32 zero = 0;
+    struct tcp_srv_cfg *cfg = bpf_map_lookup_elem(&tcp_srv_cfg_map, &zero);
+    struct tcp_srv_stats *st = bpf_map_lookup_elem(&tcp_srv_stats_map, &zero);
+    struct tcp_srv_reply *rep = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
+    if (!cfg || !st || !rep)
+        return XDP_PASS;
+
+    __builtin_memset(&rep->key, 0, sizeof(rep->key));
+    struct tcp_srv_env env = {};
+    if (!tcp_srv_parse_envelope(ctx, cfg, rep, &env))
+        return XDP_PASS;
+    struct tcp_srv_seg seg = {};
+    if (!tcp_srv_match_listen(ctx, cfg, rep, env.l4_off, &seg))
+        return XDP_PASS;
+
+    // From here on the packet is ours: never XDP_PASS (the kernel has no
+    // socket on this port and would answer with RST).
+    if (!tcp_srv_check_seg(ctx, rep, &env, &seg)) {
+        st->bad_len++;
+        return XDP_DROP;
+    }
+
+    __u64 now = bpf_ktime_get_ns();
+    struct tcp_srv_flow *f = bpf_map_lookup_elem(&tcp_srv_flow_map, &rep->key);
+    if (f && !tcp_srv_trylock(f)) {
+        st->busy_drops++;
+        return XDP_DROP;
+    }
+
+    // f, when set, is locked from here: every exit releases it, except after
+    // a delete that succeeded or found no entry.
+    struct tcp_srv_decision d = {.mss = cfg->mss, .wscale = 0xFF};
+    enum tcp_srv_verdict v = tcp_srv_decide(cfg, st, rep, f, env.l4_off, &seg, now, &d);
+    if (v == TCP_SRV_NEW_ISN) {
+        __u32 iss = bpf_get_prandom_u32();
+        if (f)
+            tcp_srv_recycle(st, f, &seg, now, iss);
+        else if (!tcp_srv_insert(st, rep, &seg, now, iss, &d))
+            goto drop;
+        tcp_srv_synack(st, &d, iss, seg.seq + 1, seg.opt_ws != 0xFF);
+        v = TCP_SRV_SEND;
+    }
+    if (v == TCP_SRV_DELETE) {
+        long err = bpf_map_delete_elem(&tcp_srv_flow_map, &rep->key);
+        if (err == 0 && d.gone)
+            (*d.gone)++;
+        else if (err < 0 && err != -ENOENT)
+            goto drop; // entry still in map: release lock
+        // Leave f->busy = 1 (delete poisoning) until LRU reuse overwrites the slot.
+        return XDP_DROP;
+    }
+    if (v != TCP_SRV_SEND)
+        goto drop;
+
+    if (f) {
+        tcp_srv_release(f, now, &d);
+        f = NULL;
+    }
+    tcp_srv_fill_reply(cfg, rep, &d, env.tagged);
+    return tcp_srv_build_reply(ctx, st, rep);
 
 drop:
     if (f)
