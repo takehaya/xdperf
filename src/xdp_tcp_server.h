@@ -296,13 +296,23 @@ __noinline int tcp_srv_parse_opts(struct xdp_md *ctx, __u32 l4_off, __u32 doff)
 enum tcp_srv_next {
     TCP_SRV_NEXT_PASS = 0,
     TCP_SRV_NEXT_ETH, // inner Ethernet header at off
-    TCP_SRV_NEXT_IP,  // inner IP header at off, its EtherType in proto
+    TCP_SRV_NEXT_IP,  // header at off, its EtherType in proto; the inner IP parsers check that it is IP
 };
 
-// Parse position of tcp_srv_parse_tunnel. off is the next header, proto its
-// EtherType, and limit the end of the innermost enclosing frame, outer IP
-// datagram, UDP datagram or GTP-U payload. vlans and vlan_encap_id describe
-// the outer VLAN tags; IPIP, GRE and bare TCP flows are keyed by them.
+// Parse position of tcp_srv_parse_tunnel. off is the next header and limit
+// the end of the innermost enclosing frame, outer IP datagram, UDP datagram or
+// GTP-U payload. After the VLAN tags, and when a stage returns
+// TCP_SRV_NEXT_IP, proto is the EtherType of the header at off. Past an outer
+// IP header or an MPLS label, proto still holds that header's EtherType, so a
+// later stage must set it before it returns TCP_SRV_NEXT_IP. vlans and
+// vlan_encap_id describe the outer VLAN tags. IPIP and GRE flows are keyed by
+// them, and so is TCP in the first IP header after them, unless the only tag
+// carries the configured vlan_id (tcp_srv_set_vlan_encap).
+//
+// The stages load headers into h, tcp_srv_parse_tunnel's 40-byte buffer, and
+// advance c and record the envelope in rep as they go. A stage that passes
+// the frame may leave both half written; tcp_srv_parse_tunnel then returns 0,
+// and its caller reads neither.
 struct tcp_srv_cursor {
     __u32 off;
     __u32 limit;
@@ -311,6 +321,9 @@ struct tcp_srv_cursor {
     __u32 vlan_encap_id; // outer VID << 12 | inner VID
 };
 
+// tcp_srv_reply_map[0] is per-CPU scratch: a field that only some envelopes
+// set must be cleared here, or tcp_srv_reply_outer applies it to the next
+// frame.
 static __always_inline void tcp_srv_reset_envelope(struct tcp_srv_reply *rep)
 {
     rep->outer_l3_off = 0;
@@ -332,7 +345,7 @@ static __always_inline void tcp_srv_reset_envelope(struct tcp_srv_reply *rep)
 
 // Load the VLAN tag at c->off, store its VID in *vid and step past it to the
 // EtherType it carries. Returns 0 when the tag does not fit.
-static __always_inline int tcp_srv_pop_vlan(struct xdp_md *ctx, __u8 *h, struct tcp_srv_cursor *c, __u16 *vid)
+static __always_inline int tcp_srv_skip_vlan(struct xdp_md *ctx, __u8 *h, struct tcp_srv_cursor *c, __u16 *vid)
 {
     if (c->off + 4 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 4) < 0)
         return 0;
@@ -347,38 +360,40 @@ static __always_inline int tcp_srv_is_vlan(__u16 proto)
     return proto == ETH_P_8021Q || proto == ETH_P_8021AD;
 }
 
-// Outer VLAN tags with --vlan-id set: the outer tag must carry that VID, and
-// only an 802.1Q tag may follow it. Returns 0 when the frame is passed.
+// Outer VLAN tags with --tcp-vlan-id set: the outer tag must carry that VID
+// (rep->tagged records it), and only an 802.1Q tag may follow it. Returns 0
+// when a tag is cut short or the outer one carries another VID; any other tag
+// is left for tcp_srv_parse_vlans, which passes the frame.
 static __always_inline int tcp_srv_parse_cfg_vlans(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
                                                    __u8 *h, struct tcp_srv_cursor *c, __u16 *outer_vid, __u16 *inner_vid)
 {
     // Untagged while vlan_id is configured: tag stripped by driver/veth.
     if (!tcp_srv_is_vlan(c->proto))
         return 1;
-    if (!tcp_srv_pop_vlan(ctx, h, c, outer_vid) || *outer_vid != cfg->vlan_id)
+    if (!tcp_srv_skip_vlan(ctx, h, c, outer_vid) || *outer_vid != cfg->vlan_id)
         return 0;
     rep->tagged = 1;
     c->vlans = 1;
     if (c->proto == ETH_P_8021Q) {
-        if (!tcp_srv_pop_vlan(ctx, h, c, inner_vid))
+        if (!tcp_srv_skip_vlan(ctx, h, c, inner_vid))
             return 0;
         c->vlans = 2;
     }
     return 1;
 }
 
-// Outer VLAN tags without --vlan-id: up to two tags of either type.
-// Returns 0 when the frame is passed.
+// Outer VLAN tags without --tcp-vlan-id: up to two tags of either type.
+// Returns 0 when a tag is cut short.
 static __always_inline int tcp_srv_parse_any_vlans(struct xdp_md *ctx, __u8 *h, struct tcp_srv_cursor *c, __u16 *outer_vid,
                                                    __u16 *inner_vid)
 {
     if (!tcp_srv_is_vlan(c->proto))
         return 1;
-    if (!tcp_srv_pop_vlan(ctx, h, c, outer_vid))
+    if (!tcp_srv_skip_vlan(ctx, h, c, outer_vid))
         return 0;
     c->vlans = 1;
     if (tcp_srv_is_vlan(c->proto)) {
-        if (!tcp_srv_pop_vlan(ctx, h, c, inner_vid))
+        if (!tcp_srv_skip_vlan(ctx, h, c, inner_vid))
             return 0;
         c->vlans = 2;
     }
@@ -492,12 +507,27 @@ static __always_inline int tcp_srv_parse_outer_ip6(struct xdp_md *ctx, struct tc
     return 1;
 }
 
+// A frame whose first IP header after the outer VLAN tags carries the TCP
+// segment is keyed by those tags, unless the only tag carries the configured
+// vlan_id.
+static __always_inline void tcp_srv_set_vlan_encap(const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
+                                                   const struct tcp_srv_cursor *c)
+{
+    if (c->vlans > 0 && !(cfg->vlan_id && c->vlans == 1)) {
+        rep->encap_kind = TCP_SRV_ENCAP_VLAN;
+        rep->encap_id = c->vlan_encap_id;
+    }
+}
+
+// Returns TCP_SRV_NEXT_PASS for a GRE header that does not fit, has flag or
+// version bits set, or carries a protocol other than TEB, IPv4 or IPv6.
 static __always_inline enum tcp_srv_next tcp_srv_parse_gre(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h,
                                                            struct tcp_srv_cursor *c)
 {
     if (c->off + 4 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 4) < 0)
         return TCP_SRV_NEXT_PASS;
     // Stateless GRE only (no checksum, key, sequence, or routing bits).
+    // Stateful GRE is asymmetric.
     if (h[0] != 0 || h[1] != 0)
         return TCP_SRV_NEXT_PASS;
     c->proto = ((__u16)h[2] << 8) | h[3];
@@ -542,6 +572,7 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_gtpu(struct xdp_md *ctx, 
                                                             struct tcp_srv_cursor *c)
 {
     // GTP-U G-PDU without extension headers, seq, or N-PDU (flags == 0x30)
+    // Extension headers are asymmetric.
     if (h[0] != 0x30 || h[1] != 0xff)
         return TCP_SRV_NEXT_PASS;
     __u32 gtp_len = ((__u32)h[2] << 8) | h[3];
@@ -555,8 +586,9 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_gtpu(struct xdp_md *ctx, 
     return tcp_srv_peek_ip_version(ctx, h, c);
 }
 
-// The outer UDP header at c->off and the tunnel header after it, chosen by
-// the UDP destination port.
+// Parse the outer UDP header at c->off, record it and end c->limit at its
+// datagram, then the 8-byte tunnel header after it, chosen by the UDP
+// destination port. Other ports pass.
 static __always_inline enum tcp_srv_next tcp_srv_parse_udp_tunnel(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h,
                                                                   struct tcp_srv_cursor *c)
 {
@@ -581,19 +613,6 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_udp_tunnel(struct xdp_md 
     return TCP_SRV_NEXT_PASS;
 }
 
-// A frame whose TCP follows the outer VLAN tags directly is keyed by them,
-// unless the only tag carries the configured vlan_id.
-static __always_inline void tcp_srv_set_vlan_encap(const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
-                                                   const struct tcp_srv_cursor *c)
-{
-    if (c->vlans > 0 && !(cfg->vlan_id && c->vlans == 1)) {
-        rep->encap_kind = TCP_SRV_ENCAP_VLAN;
-        rep->encap_id = c->vlan_encap_id;
-    }
-}
-
-// The first IP header after the outer VLAN tags and, when it is an outer
-// tunnel IP header, the envelope inside it.
 static __always_inline enum tcp_srv_next tcp_srv_parse_outer(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg,
                                                              struct tcp_srv_reply *rep, __u8 *h, struct tcp_srv_cursor *c)
 {
@@ -644,6 +663,9 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_inner_eth(struct xdp_md *
     return TCP_SRV_NEXT_IP;
 }
 
+// Returns 1 and records the inner addresses and offsets when proto is IPv4 and
+// the header at c->off is a 20-byte, unfragmented IPv4 header with TCP to a
+// listen address, else 0.
 static __always_inline int tcp_srv_parse_inner_ip4(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
                                                    __u8 *h, const struct tcp_srv_cursor *c)
 {
@@ -670,6 +692,7 @@ static __always_inline int tcp_srv_parse_inner_ip4(struct xdp_md *ctx, const str
     return 1;
 }
 
+// tcp_srv_parse_inner_ip4 for an IPv6 header.
 static __always_inline int tcp_srv_parse_inner_ip6(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
                                                    __u8 *h, const struct tcp_srv_cursor *c)
 {
@@ -721,14 +744,14 @@ __noinline int tcp_srv_parse_tunnel(struct xdp_md *ctx)
     if (!tcp_srv_parse_vlans(ctx, cfg, rep, h, &c))
         return 0;
 
-    enum tcp_srv_next next;
+    enum tcp_srv_next stage;
     if (c.proto == ETH_P_MPLS_UC)
-        next = tcp_srv_parse_mpls(ctx, rep, h, &c);
+        stage = tcp_srv_parse_mpls(ctx, rep, h, &c);
     else
-        next = tcp_srv_parse_outer(ctx, cfg, rep, h, &c);
-    if (next == TCP_SRV_NEXT_ETH)
-        next = tcp_srv_parse_inner_eth(ctx, rep, h, &c);
-    if (next != TCP_SRV_NEXT_IP || c.off > TCP_SRV_MAX_L3_OFF)
+        stage = tcp_srv_parse_outer(ctx, cfg, rep, h, &c);
+    if (stage == TCP_SRV_NEXT_ETH)
+        stage = tcp_srv_parse_inner_eth(ctx, rep, h, &c);
+    if (stage != TCP_SRV_NEXT_IP || c.off > TCP_SRV_MAX_L3_OFF)
         return 0;
     if (cfg->ip_version == 4)
         return tcp_srv_parse_inner_ip4(ctx, cfg, rep, h, &c);
