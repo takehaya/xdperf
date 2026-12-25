@@ -291,17 +291,28 @@ __noinline int tcp_srv_parse_opts(struct xdp_md *ctx, __u32 l4_off, __u32 doff)
     return 0;
 }
 
-// Parse outer symmetric tunnel envelope and inner IP header into
-// tcp_srv_reply_map[0] when --tcp-tunnel is enabled. Global function so
-// tunnel parsing is verified once. Returns 1 if inner IP matches cfg, else 0.
-__noinline int tcp_srv_parse_tunnel(struct xdp_md *ctx)
-{
-    __u32 zero = 0;
-    struct tcp_srv_cfg *cfg = bpf_map_lookup_elem(&tcp_srv_cfg_map, &zero);
-    struct tcp_srv_reply *rep = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
-    if (!cfg || !rep)
-        return 0;
+// Next header for the stages of tcp_srv_parse_tunnel. TCP_SRV_NEXT_PASS
+// means the frame is not one the responder answers.
+enum tcp_srv_next {
+    TCP_SRV_NEXT_PASS = 0,
+    TCP_SRV_NEXT_ETH, // inner Ethernet header at off
+    TCP_SRV_NEXT_IP,  // inner IP header at off, its EtherType in proto
+};
 
+// Parse position of tcp_srv_parse_tunnel. off is the next header, proto its
+// EtherType, and limit the end of the innermost enclosing frame, outer IP
+// datagram, UDP datagram or GTP-U payload. vlans and vlan_encap_id describe
+// the outer VLAN tags; IPIP, GRE and bare TCP flows are keyed by them.
+struct tcp_srv_cursor {
+    __u32 off;
+    __u32 limit;
+    __u16 proto;
+    __u8 vlans;          // outer VLAN tags in the frame (0..2)
+    __u32 vlan_encap_id; // outer VID << 12 | inner VID
+};
+
+static __always_inline void tcp_srv_reset_envelope(struct tcp_srv_reply *rep)
+{
     rep->outer_l3_off = 0;
     rep->outer_udp_off = 0;
     rep->gtpu_off = 0;
@@ -317,268 +328,353 @@ __noinline int tcp_srv_parse_tunnel(struct xdp_md *ctx)
     rep->outer_ip_ver = 0;
     rep->tagged = 0;
     rep->outer_vlans = 0;
+}
 
-    __u32 frame_len = (__u32)((void *)(long)ctx->data_end - (void *)(long)ctx->data);
-    __u32 limit = frame_len;
-    __u8 h[40];
-    if (frame_len < 14 || bpf_xdp_load_bytes(ctx, 0, h, 14) < 0)
+// Load the VLAN tag at c->off, store its VID in *vid and step past it to the
+// EtherType it carries. Returns 0 when the tag does not fit.
+static __always_inline int tcp_srv_pop_vlan(struct xdp_md *ctx, __u8 *h, struct tcp_srv_cursor *c, __u16 *vid)
+{
+    if (c->off + 4 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 4) < 0)
         return 0;
+    *vid = (((__u16)h[0] << 8) | h[1]) & 0x0FFF;
+    c->proto = ((__u16)h[2] << 8) | h[3];
+    c->off += 4;
+    return 1;
+}
 
-    __u16 proto = ((__u16)h[12] << 8) | h[13];
-    __u32 off = 14;
+static __always_inline int tcp_srv_is_vlan(__u16 proto)
+{
+    return proto == ETH_P_8021Q || proto == ETH_P_8021AD;
+}
+
+// Outer VLAN tags with --vlan-id set: the outer tag must carry that VID, and
+// only an 802.1Q tag may follow it. Returns 0 when the frame is passed.
+static __always_inline int tcp_srv_parse_cfg_vlans(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
+                                                   __u8 *h, struct tcp_srv_cursor *c, __u16 *outer_vid, __u16 *inner_vid)
+{
+    // Untagged while vlan_id is configured: tag stripped by driver/veth.
+    if (!tcp_srv_is_vlan(c->proto))
+        return 1;
+    if (!tcp_srv_pop_vlan(ctx, h, c, outer_vid) || *outer_vid != cfg->vlan_id)
+        return 0;
+    rep->tagged = 1;
+    c->vlans = 1;
+    if (c->proto == ETH_P_8021Q) {
+        if (!tcp_srv_pop_vlan(ctx, h, c, inner_vid))
+            return 0;
+        c->vlans = 2;
+    }
+    return 1;
+}
+
+// Outer VLAN tags without --vlan-id: up to two tags of either type.
+// Returns 0 when the frame is passed.
+static __always_inline int tcp_srv_parse_any_vlans(struct xdp_md *ctx, __u8 *h, struct tcp_srv_cursor *c, __u16 *outer_vid,
+                                                   __u16 *inner_vid)
+{
+    if (!tcp_srv_is_vlan(c->proto))
+        return 1;
+    if (!tcp_srv_pop_vlan(ctx, h, c, outer_vid))
+        return 0;
+    c->vlans = 1;
+    if (tcp_srv_is_vlan(c->proto)) {
+        if (!tcp_srv_pop_vlan(ctx, h, c, inner_vid))
+            return 0;
+        c->vlans = 2;
+    }
+    return 1;
+}
+
+// Step past the outer VLAN tags and record them in rep and c. Returns 0 when
+// the frame is passed, which includes a tag left after the accepted ones.
+static __always_inline int tcp_srv_parse_vlans(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
+                                               __u8 *h, struct tcp_srv_cursor *c)
+{
     __u16 outer_vid = 0;
     __u16 inner_vid = 0;
-    __u8 vlan_cnt = 0;
-
-    if (cfg->vlan_id) {
-        if (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
-            if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
-                return 0;
-            __u16 vid = (((__u16)h[0] << 8) | h[1]) & 0x0FFF;
-            if (vid != cfg->vlan_id)
-                return 0;
-            outer_vid = vid;
-            proto = ((__u16)h[2] << 8) | h[3];
-            off += 4;
-            rep->tagged = 1;
-            vlan_cnt = 1;
-            if (proto == ETH_P_8021Q) {
-                if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
-                    return 0;
-                inner_vid = (((__u16)h[0] << 8) | h[1]) & 0x0FFF;
-                proto = ((__u16)h[2] << 8) | h[3];
-                off += 4;
-                vlan_cnt = 2;
-            }
-        }
-        // Untagged while vlan_id is configured: tag stripped by driver/veth.
-    } else {
-        if (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
-            if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
-                return 0;
-            outer_vid = (((__u16)h[0] << 8) | h[1]) & 0x0FFF;
-            proto = ((__u16)h[2] << 8) | h[3];
-            off += 4;
-            vlan_cnt = 1;
-            if (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
-                if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
-                    return 0;
-                inner_vid = (((__u16)h[0] << 8) | h[1]) & 0x0FFF;
-                proto = ((__u16)h[2] << 8) | h[3];
-                off += 4;
-                vlan_cnt = 2;
-            }
-        }
-    }
-    if (proto == ETH_P_8021Q || proto == ETH_P_8021AD)
+    int ok;
+    if (cfg->vlan_id)
+        ok = tcp_srv_parse_cfg_vlans(ctx, cfg, rep, h, c, &outer_vid, &inner_vid);
+    else
+        ok = tcp_srv_parse_any_vlans(ctx, h, c, &outer_vid, &inner_vid);
+    if (!ok || tcp_srv_is_vlan(c->proto))
         return 0;
 
-    rep->outer_l3_off = off;
-    rep->outer_vlans = vlan_cnt;
-    __u32 vlan_encap_id = ((__u32)outer_vid << 12) | inner_vid;
+    rep->outer_l3_off = c->off;
+    rep->outer_vlans = c->vlans;
+    c->vlan_encap_id = ((__u32)outer_vid << 12) | inner_vid;
+    return 1;
+}
 
-    if (proto == ETH_P_MPLS_UC) {
-        if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
-            return 0;
-        if (!(h[2] & 1)) // multi-label MPLS is asymmetric/unsupported: XDP_PASS
-            return 0;
-        __u32 label = ((__u32)h[0] << 12) | ((__u32)h[1] << 4) | (h[2] >> 4);
-        rep->mpls_off = off;
-        rep->encap_kind = TCP_SRV_ENCAP_MPLS;
-        rep->encap_id = label;
-        off += 4;
-        if (off >= limit || bpf_xdp_load_bytes(ctx, off, h, 1) < 0)
-            return 0;
-        __u8 ver = h[0] >> 4;
-        if (ver == 4)
-            proto = ETH_P_IP;
-        else if (ver == 6)
-            proto = ETH_P_IPV6;
-        else
-            return 0;
-        goto parse_inner_ip;
+// Take c->proto from the version of the IP header at c->off, for envelopes
+// without a next-protocol field (MPLS, GTP-U). Returns TCP_SRV_NEXT_IP, or
+// TCP_SRV_NEXT_PASS when no byte is left or the version is not 4 or 6.
+static __always_inline enum tcp_srv_next tcp_srv_peek_ip_version(struct xdp_md *ctx, __u8 *h, struct tcp_srv_cursor *c)
+{
+    if (c->off >= c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 1) < 0)
+        return TCP_SRV_NEXT_PASS;
+    __u8 ver = h[0] >> 4;
+    if (ver == 4)
+        c->proto = ETH_P_IP;
+    else if (ver == 6)
+        c->proto = ETH_P_IPV6;
+    else
+        return TCP_SRV_NEXT_PASS;
+    return TCP_SRV_NEXT_IP;
+}
+
+// Next header for an envelope's EtherType field: transparent Ethernet
+// bridging carries an inner Ethernet frame, IPv4 and IPv6 an inner IP header.
+static __always_inline enum tcp_srv_next tcp_srv_encap_next(__u16 proto)
+{
+    if (proto == 0x6558)
+        return TCP_SRV_NEXT_ETH;
+    if (proto == ETH_P_IP || proto == ETH_P_IPV6)
+        return TCP_SRV_NEXT_IP;
+    return TCP_SRV_NEXT_PASS;
+}
+
+static __always_inline enum tcp_srv_next tcp_srv_parse_mpls(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h,
+                                                            struct tcp_srv_cursor *c)
+{
+    if (c->off + 4 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 4) < 0)
+        return TCP_SRV_NEXT_PASS;
+    if (!(h[2] & 1)) // multi-label MPLS is asymmetric/unsupported: XDP_PASS
+        return TCP_SRV_NEXT_PASS;
+    __u32 label = ((__u32)h[0] << 12) | ((__u32)h[1] << 4) | (h[2] >> 4);
+    rep->mpls_off = c->off;
+    rep->encap_kind = TCP_SRV_ENCAP_MPLS;
+    rep->encap_id = label;
+    c->off += 4;
+    return tcp_srv_peek_ip_version(ctx, h, c);
+}
+
+// Load the IPv4 header at c->off into h and store its protocol in *next.
+// Unless that is TCP, it is an outer tunnel header: record its version, end
+// c->limit at its datagram and step past it. Returns 0 when the frame is
+// passed.
+static __always_inline int tcp_srv_parse_outer_ip4(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h, struct tcp_srv_cursor *c,
+                                                   __u8 *next)
+{
+    if (c->off + 20 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 20) < 0)
+        return 0;
+    if (h[0] != 0x45 || (h[6] & 0x3f) || h[7])
+        return 0;
+    *next = h[9];
+    if (*next == IPPROTO_TCP)
+        return 1;
+    __u32 tot = ((__u32)h[2] << 8) | h[3];
+    if (tot < 20 || c->off + tot > c->limit)
+        return 0;
+    rep->outer_ip_ver = 4;
+    c->limit = c->off + tot;
+    c->off += 20;
+    return 1;
+}
+
+// tcp_srv_parse_outer_ip4 for an IPv6 header.
+static __always_inline int tcp_srv_parse_outer_ip6(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h, struct tcp_srv_cursor *c,
+                                                   __u8 *next)
+{
+    if (c->off + 40 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 40) < 0)
+        return 0;
+    if ((h[0] >> 4) != 6)
+        return 0;
+    *next = h[6];
+    if (*next == IPPROTO_TCP)
+        return 1;
+    __u32 plen = ((__u32)h[4] << 8) | h[5];
+    if (c->off + 40 + plen > c->limit)
+        return 0;
+    rep->outer_ip_ver = 6;
+    c->limit = c->off + 40 + plen;
+    c->off += 40;
+    return 1;
+}
+
+static __always_inline enum tcp_srv_next tcp_srv_parse_gre(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h,
+                                                           struct tcp_srv_cursor *c)
+{
+    if (c->off + 4 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 4) < 0)
+        return TCP_SRV_NEXT_PASS;
+    // Stateless GRE only (no checksum, key, sequence, or routing bits).
+    if (h[0] != 0 || h[1] != 0)
+        return TCP_SRV_NEXT_PASS;
+    c->proto = ((__u16)h[2] << 8) | h[3];
+    c->off += 4;
+    rep->encap_kind = TCP_SRV_ENCAP_GRE;
+    rep->encap_id = c->vlan_encap_id;
+    return tcp_srv_encap_next(c->proto);
+}
+
+// h holds the 8-byte VXLAN header at c->off.
+static __always_inline enum tcp_srv_next tcp_srv_parse_vxlan(struct tcp_srv_reply *rep, const __u8 *h, struct tcp_srv_cursor *c)
+{
+    // VXLAN (RFC 7348)
+    if (h[0] != 0x08 || h[1] || h[2] || h[3] || h[7])
+        return TCP_SRV_NEXT_PASS;
+    rep->encap_kind = TCP_SRV_ENCAP_VXLAN;
+    rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
+    c->off += 8;
+    return TCP_SRV_NEXT_ETH;
+}
+
+// h holds the 8-byte fixed GENEVE header at c->off.
+static __always_inline enum tcp_srv_next tcp_srv_parse_geneve(struct tcp_srv_reply *rep, const __u8 *h, struct tcp_srv_cursor *c)
+{
+    // GENEVE (RFC 8926): preserve options verbatim (bounded <= 64B so LCO shim fits <= 160B)
+    if ((h[0] >> 6) != 0 || h[1] || h[7])
+        return TCP_SRV_NEXT_PASS;
+    __u32 opt_bytes = (__u32)(h[0] & 0x3f) * 4;
+    if (opt_bytes > 64)
+        return TCP_SRV_NEXT_PASS;
+    c->proto = ((__u16)h[2] << 8) | h[3];
+    rep->encap_kind = TCP_SRV_ENCAP_GENEVE;
+    rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
+    c->off += 8 + opt_bytes;
+    if (c->off > c->limit || c->off > 176)
+        return TCP_SRV_NEXT_PASS;
+    return tcp_srv_encap_next(c->proto);
+}
+
+// h holds the 8-byte GTP-U header at c->off.
+static __always_inline enum tcp_srv_next tcp_srv_parse_gtpu(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h,
+                                                            struct tcp_srv_cursor *c)
+{
+    // GTP-U G-PDU without extension headers, seq, or N-PDU (flags == 0x30)
+    if (h[0] != 0x30 || h[1] != 0xff)
+        return TCP_SRV_NEXT_PASS;
+    __u32 gtp_len = ((__u32)h[2] << 8) | h[3];
+    if (c->off + 8 + gtp_len > c->limit)
+        return TCP_SRV_NEXT_PASS;
+    rep->gtpu_off = c->off;
+    rep->encap_kind = TCP_SRV_ENCAP_GTPU;
+    rep->encap_id = ((__u32)h[4] << 24) | ((__u32)h[5] << 16) | ((__u32)h[6] << 8) | h[7];
+    c->limit = c->off + 8 + gtp_len;
+    c->off += 8;
+    return tcp_srv_peek_ip_version(ctx, h, c);
+}
+
+// The outer UDP header at c->off and the tunnel header after it, chosen by
+// the UDP destination port.
+static __always_inline enum tcp_srv_next tcp_srv_parse_udp_tunnel(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h,
+                                                                  struct tcp_srv_cursor *c)
+{
+    if (c->off + 8 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 8) < 0)
+        return TCP_SRV_NEXT_PASS;
+    __u16 udport = ((__u16)h[2] << 8) | h[3];
+    __u32 ulen = ((__u32)h[4] << 8) | h[5];
+    if (ulen < 16 || c->off + ulen > c->limit)
+        return TCP_SRV_NEXT_PASS;
+    rep->outer_udp_off = c->off;
+    c->limit = c->off + ulen;
+    c->off += 8;
+
+    if (c->off + 8 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 8) < 0)
+        return TCP_SRV_NEXT_PASS;
+    if (udport == 4789)
+        return tcp_srv_parse_vxlan(rep, h, c);
+    if (udport == 6081)
+        return tcp_srv_parse_geneve(rep, h, c);
+    if (udport == 2152)
+        return tcp_srv_parse_gtpu(ctx, rep, h, c);
+    return TCP_SRV_NEXT_PASS;
+}
+
+// A frame whose TCP follows the outer VLAN tags directly is keyed by them,
+// unless the only tag carries the configured vlan_id.
+static __always_inline void tcp_srv_set_vlan_encap(const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
+                                                   const struct tcp_srv_cursor *c)
+{
+    if (c->vlans > 0 && !(cfg->vlan_id && c->vlans == 1)) {
+        rep->encap_kind = TCP_SRV_ENCAP_VLAN;
+        rep->encap_id = c->vlan_encap_id;
     }
+}
 
+// The first IP header after the outer VLAN tags and, when it is an outer
+// tunnel IP header, the envelope inside it.
+static __always_inline enum tcp_srv_next tcp_srv_parse_outer(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg,
+                                                             struct tcp_srv_reply *rep, __u8 *h, struct tcp_srv_cursor *c)
+{
     // Check first IP header: either bare/VLAN inner TCP or outer tunnel IP.
     __u8 next = 0;
-    if (proto == ETH_P_IP) {
-        if (off + 20 > limit || bpf_xdp_load_bytes(ctx, off, h, 20) < 0)
-            return 0;
-        if (h[0] != 0x45 || (h[6] & 0x3f) || h[7])
-            return 0;
-        next = h[9];
-        if (next == IPPROTO_TCP) {
-            if (vlan_cnt > 0 && !(cfg->vlan_id && vlan_cnt == 1)) {
-                rep->encap_kind = TCP_SRV_ENCAP_VLAN;
-                rep->encap_id = vlan_encap_id;
-            }
-            goto parse_inner_ip;
-        }
-        __u32 tot = ((__u32)h[2] << 8) | h[3];
-        if (tot < 20 || off + tot > limit)
-            return 0;
-        rep->outer_ip_ver = 4;
-        limit = off + tot;
-        off += 20;
-    } else if (proto == ETH_P_IPV6) {
-        if (off + 40 > limit || bpf_xdp_load_bytes(ctx, off, h, 40) < 0)
-            return 0;
-        if ((h[0] >> 4) != 6)
-            return 0;
-        next = h[6];
-        if (next == IPPROTO_TCP) {
-            if (vlan_cnt > 0 && !(cfg->vlan_id && vlan_cnt == 1)) {
-                rep->encap_kind = TCP_SRV_ENCAP_VLAN;
-                rep->encap_id = vlan_encap_id;
-            }
-            goto parse_inner_ip;
-        }
-        __u32 plen = ((__u32)h[4] << 8) | h[5];
-        if (off + 40 + plen > limit)
-            return 0;
-        rep->outer_ip_ver = 6;
-        limit = off + 40 + plen;
-        off += 40;
-    } else {
-        return 0;
+    int ok;
+    if (c->proto == ETH_P_IP)
+        ok = tcp_srv_parse_outer_ip4(ctx, rep, h, c, &next);
+    else if (c->proto == ETH_P_IPV6)
+        ok = tcp_srv_parse_outer_ip6(ctx, rep, h, c, &next);
+    else
+        return TCP_SRV_NEXT_PASS;
+    if (!ok)
+        return TCP_SRV_NEXT_PASS;
+    if (next == IPPROTO_TCP) {
+        tcp_srv_set_vlan_encap(cfg, rep, c);
+        return TCP_SRV_NEXT_IP;
     }
 
     // Outer tunnel protocol dispatch (asymmetric SRv6 / stateful GRE / GTP ext -> XDP_PASS).
-    if (next == IPPROTO_IPIP) {
+    if (next == IPPROTO_IPIP || next == IPPROTO_IPV6) {
         rep->encap_kind = TCP_SRV_ENCAP_IPIP;
-        rep->encap_id = vlan_encap_id;
-        proto = ETH_P_IP;
-        goto parse_inner_ip;
+        rep->encap_id = c->vlan_encap_id;
+        c->proto = next == IPPROTO_IPIP ? ETH_P_IP : ETH_P_IPV6;
+        return TCP_SRV_NEXT_IP;
     }
-    if (next == IPPROTO_IPV6) {
-        rep->encap_kind = TCP_SRV_ENCAP_IPIP;
-        rep->encap_id = vlan_encap_id;
-        proto = ETH_P_IPV6;
-        goto parse_inner_ip;
-    }
-    if (next == IPPROTO_GRE) {
-        if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
-            return 0;
-        // Stateless GRE only (no checksum, key, sequence, or routing bits).
-        if (h[0] != 0 || h[1] != 0)
-            return 0;
-        proto = ((__u16)h[2] << 8) | h[3];
-        off += 4;
-        rep->encap_kind = TCP_SRV_ENCAP_GRE;
-        rep->encap_id = vlan_encap_id;
-        if (proto == 0x6558)
-            goto parse_inner_eth;
-        if (proto == ETH_P_IP || proto == ETH_P_IPV6)
-            goto parse_inner_ip;
-        return 0;
-    }
-    if (next != IPPROTO_UDP)
-        return 0;
+    if (next == IPPROTO_GRE)
+        return tcp_srv_parse_gre(ctx, rep, h, c);
+    if (next == IPPROTO_UDP)
+        return tcp_srv_parse_udp_tunnel(ctx, rep, h, c);
+    return TCP_SRV_NEXT_PASS;
+}
 
-    if (off + 8 > limit || bpf_xdp_load_bytes(ctx, off, h, 8) < 0)
-        return 0;
-    __u16 udport = ((__u16)h[2] << 8) | h[3];
-    __u32 ulen = ((__u32)h[4] << 8) | h[5];
-    if (ulen < 16 || off + ulen > limit)
-        return 0;
-    rep->outer_udp_off = off;
-    limit = off + ulen;
-    off += 8;
+static __always_inline enum tcp_srv_next tcp_srv_parse_inner_eth(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h,
+                                                                 struct tcp_srv_cursor *c)
+{
+    if (c->off > 192 || c->off + 14 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 14) < 0)
+        return TCP_SRV_NEXT_PASS;
+    rep->inner_eth_off = c->off;
+    c->proto = ((__u16)h[12] << 8) | h[13];
+    c->off += 14;
+    if (c->proto == ETH_P_8021Q) {
+        if (c->off + 4 > c->limit || bpf_xdp_load_bytes(ctx, c->off, h, 4) < 0)
+            return TCP_SRV_NEXT_PASS;
+        c->proto = ((__u16)h[2] << 8) | h[3];
+        c->off += 4;
+    }
+    return TCP_SRV_NEXT_IP;
+}
 
-    if (off + 8 > limit || bpf_xdp_load_bytes(ctx, off, h, 8) < 0)
+static __always_inline int tcp_srv_parse_inner_ip4(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
+                                                   __u8 *h, const struct tcp_srv_cursor *c)
+{
+    __u32 off = c->off;
+    if (c->proto != ETH_P_IP || off + 20 > c->limit || bpf_xdp_load_bytes(ctx, off, h, 20) < 0)
         return 0;
-    if (udport == 4789) {
-        // VXLAN (RFC 7348)
-        if (h[0] != 0x08 || h[1] || h[2] || h[3] || h[7])
-            return 0;
-        rep->encap_kind = TCP_SRV_ENCAP_VXLAN;
-        rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
-        off += 8;
-        goto parse_inner_eth;
-    }
-    if (udport == 6081) {
-        // GENEVE (RFC 8926): preserve options verbatim (bounded <= 64B so LCO shim fits <= 160B)
-        if ((h[0] >> 6) != 0 || h[1] || h[7])
-            return 0;
-        __u32 opt_bytes = (__u32)(h[0] & 0x3f) * 4;
-        if (opt_bytes > 64)
-            return 0;
-        proto = ((__u16)h[2] << 8) | h[3];
-        rep->encap_kind = TCP_SRV_ENCAP_GENEVE;
-        rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
-        off += 8 + opt_bytes;
-        if (off > limit || off > 176)
-            return 0;
-        if (proto == 0x6558)
-            goto parse_inner_eth;
-        if (proto == ETH_P_IP || proto == ETH_P_IPV6)
-            goto parse_inner_ip;
+    if (h[0] != 0x45 || h[9] != IPPROTO_TCP || (h[6] & 0x3f) || h[7])
         return 0;
-    }
-    if (udport == 2152) {
-        // GTP-U G-PDU without extension headers, seq, or N-PDU (flags == 0x30)
-        if (h[0] != 0x30 || h[1] != 0xff)
-            return 0;
-        __u32 gtp_len = ((__u32)h[2] << 8) | h[3];
-        if (off + 8 + gtp_len > limit)
-            return 0;
-        rep->gtpu_off = off;
-        rep->encap_kind = TCP_SRV_ENCAP_GTPU;
-        rep->encap_id = ((__u32)h[4] << 24) | ((__u32)h[5] << 16) | ((__u32)h[6] << 8) | h[7];
-        limit = off + 8 + gtp_len;
-        off += 8;
-        if (off >= limit || bpf_xdp_load_bytes(ctx, off, h, 1) < 0)
-            return 0;
-        __u8 ver = h[0] >> 4;
-        if (ver == 4)
-            proto = ETH_P_IP;
-        else if (ver == 6)
-            proto = ETH_P_IPV6;
-        else
-            return 0;
-        goto parse_inner_ip;
-    }
-    return 0;
+    __u32 saddr, daddr;
+    __builtin_memcpy(&saddr, h + 12, 4);
+    __builtin_memcpy(&daddr, h + 16, 4);
+    if (!cfg->any_addr && daddr != cfg->listen_ip[0])
+        return 0;
+    rep->src_ip[0] = saddr;
+    rep->src_ip[1] = rep->src_ip[2] = rep->src_ip[3] = 0;
+    rep->dst_ip[0] = daddr;
+    rep->dst_ip[1] = rep->dst_ip[2] = rep->dst_ip[3] = 0;
+    __u32 tot = ((__u32)h[2] << 8) | h[3];
+    rep->l3_off = off;
+    rep->l4_off = off + 20;
+    rep->ip_end = off + tot;
+    rep->inner_limit = c->limit;
+    rep->payload_len = tot >= 20 ? tot - 20 : 0;
+    return 1;
+}
 
-parse_inner_eth:
-    if (off > 192 || off + 14 > limit || bpf_xdp_load_bytes(ctx, off, h, 14) < 0)
-        return 0;
-    rep->inner_eth_off = off;
-    proto = ((__u16)h[12] << 8) | h[13];
-    off += 14;
-    if (proto == ETH_P_8021Q) {
-        if (off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
-            return 0;
-        proto = ((__u16)h[2] << 8) | h[3];
-        off += 4;
-    }
-
-parse_inner_ip:
-    if (off > TCP_SRV_MAX_L3_OFF)
-        return 0;
-    if (cfg->ip_version == 4) {
-        if (proto != ETH_P_IP || off + 20 > limit || bpf_xdp_load_bytes(ctx, off, h, 20) < 0)
-            return 0;
-        if (h[0] != 0x45 || h[9] != IPPROTO_TCP || (h[6] & 0x3f) || h[7])
-            return 0;
-        __u32 saddr, daddr;
-        __builtin_memcpy(&saddr, h + 12, 4);
-        __builtin_memcpy(&daddr, h + 16, 4);
-        if (!cfg->any_addr && daddr != cfg->listen_ip[0])
-            return 0;
-        rep->src_ip[0] = saddr;
-        rep->src_ip[1] = rep->src_ip[2] = rep->src_ip[3] = 0;
-        rep->dst_ip[0] = daddr;
-        rep->dst_ip[1] = rep->dst_ip[2] = rep->dst_ip[3] = 0;
-        __u32 tot = ((__u32)h[2] << 8) | h[3];
-        rep->l3_off = off;
-        rep->l4_off = off + 20;
-        rep->ip_end = off + tot;
-        rep->inner_limit = limit;
-        rep->payload_len = tot >= 20 ? tot - 20 : 0;
-        return 1;
-    }
-    if (proto != ETH_P_IPV6 || off + 40 > limit || bpf_xdp_load_bytes(ctx, off, h, 40) < 0)
+static __always_inline int tcp_srv_parse_inner_ip6(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
+                                                   __u8 *h, const struct tcp_srv_cursor *c)
+{
+    __u32 off = c->off;
+    if (c->proto != ETH_P_IPV6 || off + 40 > c->limit || bpf_xdp_load_bytes(ctx, off, h, 40) < 0)
         return 0;
     if ((h[0] >> 4) != 6 || h[6] != IPPROTO_TCP)
         return 0;
@@ -594,9 +690,49 @@ parse_inner_ip:
     rep->l3_off = off;
     rep->l4_off = off + 40;
     rep->ip_end = off + 40 + plen;
-    rep->inner_limit = limit;
+    rep->inner_limit = c->limit;
     rep->payload_len = plen;
     return 1;
+}
+
+// Parse outer symmetric tunnel envelope and inner IP header into
+// tcp_srv_reply_map[0] when --tcp-tunnel is enabled. Global function so
+// tunnel parsing is verified once. Returns 1 if inner IP matches cfg, else 0.
+__noinline int tcp_srv_parse_tunnel(struct xdp_md *ctx)
+{
+    __u32 zero = 0;
+    struct tcp_srv_cfg *cfg = bpf_map_lookup_elem(&tcp_srv_cfg_map, &zero);
+    struct tcp_srv_reply *rep = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
+    if (!cfg || !rep)
+        return 0;
+
+    tcp_srv_reset_envelope(rep);
+
+    __u32 frame_len = (__u32)((void *)(long)ctx->data_end - (void *)(long)ctx->data);
+    __u8 h[40];
+    if (frame_len < 14 || bpf_xdp_load_bytes(ctx, 0, h, 14) < 0)
+        return 0;
+
+    struct tcp_srv_cursor c = {
+        .off = 14,
+        .limit = frame_len,
+        .proto = ((__u16)h[12] << 8) | h[13],
+    };
+    if (!tcp_srv_parse_vlans(ctx, cfg, rep, h, &c))
+        return 0;
+
+    enum tcp_srv_next next;
+    if (c.proto == ETH_P_MPLS_UC)
+        next = tcp_srv_parse_mpls(ctx, rep, h, &c);
+    else
+        next = tcp_srv_parse_outer(ctx, cfg, rep, h, &c);
+    if (next == TCP_SRV_NEXT_ETH)
+        next = tcp_srv_parse_inner_eth(ctx, rep, h, &c);
+    if (next != TCP_SRV_NEXT_IP || c.off > TCP_SRV_MAX_L3_OFF)
+        return 0;
+    if (cfg->ip_version == 4)
+        return tcp_srv_parse_inner_ip4(ctx, cfg, rep, h, &c);
+    return tcp_srv_parse_inner_ip6(ctx, cfg, rep, h, &c);
 }
 
 // Compute and write outer IPv6 UDP checksum in O(1) via Local Checksum Offload
