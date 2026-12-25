@@ -219,6 +219,27 @@ struct {
     __type(value, struct tcp_srv_reply);
 } tcp_srv_reply_map SEC(".maps");
 
+// Load the kind and length of the option at off into h. Returns -1 when the
+// load fails, the length is below 2, or the option runs past end.
+static __always_inline int tcp_srv_load_opt_hdr(struct xdp_md *ctx, __u32 off, __u32 end, __u8 *h)
+{
+    if (off + 2 > end || bpf_xdp_load_bytes(ctx, off, h, 2) < 0 || h[1] < 2 || off + h[1] > end)
+        return -1;
+    return 0;
+}
+
+// RFC 7323 2.3: a shift count above 14 is used as 14.
+static __always_inline __u8 tcp_srv_clamp_wscale(__u8 ws)
+{
+    return ws > 14 ? 14 : ws;
+}
+
+// A TSopt is valid when its length is 10 and it is the first in the segment.
+static __always_inline int tcp_srv_ts_opt_ok(const struct tcp_srv_reply *rep, __u8 len)
+{
+    return len == 10 && !rep->opt_has_ts;
+}
+
 // Parse TCP options in [l4_off + 20, l4_off + doff * 4) for Window Scale and
 // RFC 7323 Timestamps into tcp_srv_reply_map[0]. Global function so the
 // verifier checks the 40-step option loop once instead of per L2/L3 branch.
@@ -242,23 +263,22 @@ __noinline int tcp_srv_parse_opts(struct xdp_md *ctx, __u32 l4_off, __u32 doff)
         __u8 h[2];
         if (bpf_xdp_load_bytes(ctx, off, h, 1) < 0)
             return -1;
-        if (h[0] == 0)
+        switch (h[0]) {
+        case 0:
             return 0;
-        if (h[0] == 1) {
+        case 1:
             off++;
             continue;
         }
-        if (off + 2 > end || bpf_xdp_load_bytes(ctx, off, h, 2) < 0 || h[1] < 2 || off + h[1] > end)
+        if (tcp_srv_load_opt_hdr(ctx, off, end, h) < 0)
             return -1;
         if (h[0] == 3 && h[1] == 3) {
             __u8 ws = 0xFF;
             if (bpf_xdp_load_bytes(ctx, off + 2, &ws, 1) < 0)
                 return -1;
-            if (ws > 14)
-                ws = 14;
-            rep->opt_ws = ws;
+            rep->opt_ws = tcp_srv_clamp_wscale(ws);
         } else if (h[0] == 8) {
-            if (h[1] != 10 || rep->opt_has_ts)
+            if (!tcp_srv_ts_opt_ok(rep, h[1]))
                 return -1;
             __u8 ts[4];
             if (bpf_xdp_load_bytes(ctx, off + 2, ts, 4) < 0)
