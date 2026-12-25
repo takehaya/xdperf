@@ -312,6 +312,26 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 	if err != nil {
 		return err
 	}
+	if err := x.initTCPSrcIPs(srcIPs); err != nil {
+		return err
+	}
+	if err := x.initTCPFlows(flowSrcIPID, groupGridSrcIPID); err != nil {
+		return err
+	}
+	if x.mixed.features.Grid2DRX {
+		if err := x.initTCPPortGroups(); err != nil {
+			return err
+		}
+	}
+	if x.mixed.repeat {
+		if err := x.initTCPSlots(); err != nil {
+			return err
+		}
+	}
+	return x.initTCPCPUStates()
+}
+
+func (x *Xdperf) initTCPSrcIPs(srcIPs []coreelf.BpfTcpSrcIp) error {
 	if uint32(len(srcIPs)) > x.bpfobjs.TcpSrcIpMap.MaxEntries() {
 		return fmt.Errorf("TCP source IPs (%d) exceed tcp_src_ip_map capacity (%d)", len(srcIPs)-1, x.bpfobjs.TcpSrcIpMap.MaxEntries()-1)
 	}
@@ -320,6 +340,10 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 			return fmt.Errorf("tcp_src_ip_map[%d]: %w", id, err)
 		}
 	}
+	return nil
+}
+
+func (x *Xdperf) initTCPFlows(flowSrcIPID []uint32, groupGridSrcIPID [][]uint32) error {
 	flows := x.mixed.connections
 	if uint32(flows) > x.bpfobjs.TcpFlowMap.MaxEntries() {
 		return fmt.Errorf("TCP flows (%d) exceed tcp_flow_map capacity (%d)", flows, x.bpfobjs.TcpFlowMap.MaxEntries())
@@ -330,53 +354,15 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 		keys[i] = uint32(i)
 	}
 	for j, g := range x.mixed.groups {
-		var id uint16
-		if len(g.variant.Base.Data) != 0 {
-			target, err := parseTCPVariant(g.variant)
-			if err != nil {
-				return err
-			}
-			if target.ipVersion == 4 {
-				id = binary.BigEndian.Uint16(g.variant.Base.Data[int(target.l3Off)+4:])
-			}
+		id, err := tcpGroupIPID(g)
+		if err != nil {
+			return err
 		}
 		if g.gridIPs > 1 {
-			for pos := uint32(0); pos < g.flowCount; pos++ {
-				ipOrd := pos % g.gridIPs
-				pOff := pos / g.gridIPs
-				idx := g.flowFirst + ipOrd*g.gridPorts + pOff
-				slotInGroup := pos % g.slots
-				vals[idx] = coreelf.BpfTcpFlow{
-					State:        tcpFlowClosed,
-					ConnectionId: uint64(pos),
-					SrcPort:      g.portFirst + uint16(pOff),
-					Iss:          rand.Uint32(),
-					BytesTarget:  g.flowBytes[slotInGroup],
-					RespTarget:   g.exchange[slotInGroup].resp,
-					RoundsTarget: g.exchange[slotInGroup].rounds,
-					TemplateId:   uint32(j),
-					SrcIpId:      groupGridSrcIPID[j][ipOrd],
-					IpId:         id,
-				}
-			}
+			fillTCPGridFlows(vals, j, g, id, groupGridSrcIPID[j])
 			continue
 		}
-		for k := uint32(0); k < g.flowCount; k++ {
-			idx := g.flowFirst + k
-			slotInGroup := k % g.slots
-			vals[idx] = coreelf.BpfTcpFlow{
-				State:        tcpFlowClosed,
-				ConnectionId: uint64(k),
-				SrcPort:      g.portFirst + uint16(k),
-				Iss:          rand.Uint32(),
-				BytesTarget:  g.flowBytes[slotInGroup],
-				RespTarget:   g.exchange[slotInGroup].resp,
-				RoundsTarget: g.exchange[slotInGroup].rounds,
-				TemplateId:   uint32(j),
-				SrcIpId:      flowSrcIPID[g.slotFirst+slotInGroup],
-				IpId:         id,
-			}
-		}
+		fillTCPFlows(vals, j, g, id, flowSrcIPID)
 	}
 	if _, err := x.bpfobjs.TcpFlowMap.BatchUpdate(keys, vals, nil); err != nil {
 		// Older kernels without batch ops: fall back to one update per flow.
@@ -387,67 +373,135 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 			}
 		}
 	}
+	return nil
+}
 
-	if x.mixed.features.Grid2DRX {
-		var pg coreelf.BpfTcpPortGroups
-		var rxEntries uint32
-		for j, g := range x.mixed.groups {
-			for p := uint32(0); p < g.portCount; p++ {
-				pg.Group[uint32(g.portFirst)+p] = uint8(j + 1)
-			}
-			if g.gridIPs > 1 {
-				for ipOrd, ip := range g.gridSrcIPs {
-					rxEntries++
-					if rxEntries > x.bpfobjs.TcpRxIpMap.MaxEntries() {
-						return fmt.Errorf("TCP 2D RX IPs (%d) exceed tcp_rx_ip_map capacity (%d)", rxEntries, x.bpfobjs.TcpRxIpMap.MaxEntries())
-					}
-					key := coreelf.BpfTcpRxIpKey{
-						DstAddr: ipTo4Words(ip),
-						Group:   uint32(j),
-					}
-					base := g.flowFirst + uint32(ipOrd)*g.gridPorts
-					if err := x.bpfobjs.TcpRxIpMap.Put(&key, &base); err != nil {
-						return fmt.Errorf("tcp_rx_ip_map[%d/%d]: %w", j, ipOrd, err)
-					}
-				}
-			}
-		}
-		if err := x.bpfobjs.TcpPortGroupMap.Put(&zero, &pg); err != nil {
-			return fmt.Errorf("tcp_port_group_map: %w", err)
+func tcpGroupIPID(g mixedGroup) (uint16, error) {
+	if len(g.variant.Base.Data) == 0 {
+		return 0, nil
+	}
+	target, err := parseTCPVariant(g.variant)
+	if err != nil {
+		return 0, err
+	}
+	if target.ipVersion != 4 {
+		return 0, nil
+	}
+	return binary.BigEndian.Uint16(g.variant.Base.Data[int(target.l3Off)+4:]), nil
+}
+
+func fillTCPGridFlows(vals []coreelf.BpfTcpFlow, groupIdx int, g mixedGroup, ipID uint16, gridSrcIPID []uint32) {
+	for pos := uint32(0); pos < g.flowCount; pos++ {
+		ipOrd := pos % g.gridIPs
+		pOff := pos / g.gridIPs
+		idx := g.flowFirst + ipOrd*g.gridPorts + pOff
+		slotInGroup := pos % g.slots
+		vals[idx] = coreelf.BpfTcpFlow{
+			State:        tcpFlowClosed,
+			ConnectionId: uint64(pos),
+			SrcPort:      g.portFirst + uint16(pOff),
+			Iss:          rand.Uint32(),
+			BytesTarget:  g.flowBytes[slotInGroup],
+			RespTarget:   g.exchange[slotInGroup].resp,
+			RoundsTarget: g.exchange[slotInGroup].rounds,
+			TemplateId:   uint32(groupIdx),
+			SrcIpId:      gridSrcIPID[ipOrd],
+			IpId:         ipID,
 		}
 	}
+}
 
-	if x.mixed.repeat {
-		if uint32(x.mixed.flows) > x.bpfobjs.TcpSlotMap.MaxEntries() {
-			return fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (%d)", x.mixed.flows, x.bpfobjs.TcpSlotMap.MaxEntries())
+func fillTCPFlows(vals []coreelf.BpfTcpFlow, groupIdx int, g mixedGroup, ipID uint16, flowSrcIPID []uint32) {
+	for k := uint32(0); k < g.flowCount; k++ {
+		idx := g.flowFirst + k
+		slotInGroup := k % g.slots
+		vals[idx] = coreelf.BpfTcpFlow{
+			State:        tcpFlowClosed,
+			ConnectionId: uint64(k),
+			SrcPort:      g.portFirst + uint16(k),
+			Iss:          rand.Uint32(),
+			BytesTarget:  g.flowBytes[slotInGroup],
+			RespTarget:   g.exchange[slotInGroup].resp,
+			RoundsTarget: g.exchange[slotInGroup].rounds,
+			TemplateId:   uint32(groupIdx),
+			SrcIpId:      flowSrcIPID[g.slotFirst+slotInGroup],
+			IpId:         ipID,
 		}
-		for _, g := range x.mixed.groups {
-			for s := uint32(0); s < g.slots; s++ {
-				slot := g.slotFirst + s
-				retired := s >= g.flowCount || (g.attempts > 0 && uint64(s) >= g.attempts)
-				current := g.flowFirst + s
-				if retired {
-					current = math.MaxUint32
-				} else if g.gridIPs > 1 {
-					current = g.flowFirst + (s%g.gridIPs)*g.gridPorts + (s / g.gridIPs)
+	}
+}
+
+func (x *Xdperf) initTCPPortGroups() error {
+	var pg coreelf.BpfTcpPortGroups
+	var rxEntries uint32
+	for j, g := range x.mixed.groups {
+		for p := uint32(0); p < g.portCount; p++ {
+			pg.Group[uint32(g.portFirst)+p] = uint8(j + 1)
+		}
+		if g.gridIPs > 1 {
+			for ipOrd, ip := range g.gridSrcIPs {
+				rxEntries++
+				if rxEntries > x.bpfobjs.TcpRxIpMap.MaxEntries() {
+					return fmt.Errorf("TCP 2D RX IPs (%d) exceed tcp_rx_ip_map capacity (%d)", rxEntries, x.bpfobjs.TcpRxIpMap.MaxEntries())
 				}
-				if err := x.bpfobjs.TcpSlotMap.Put(slot, current); err != nil {
-					return err
+				key := coreelf.BpfTcpRxIpKey{
+					DstAddr: ipTo4Words(ip),
+					Group:   uint32(j),
 				}
-				if retired {
-					owner := slot % uint32(len(x.cpus))
-					var closed uint32
-					if err := x.bpfobjs.MixedClosedMap.Lookup(owner, &closed); err != nil {
-						return err
-					}
-					if err := x.bpfobjs.MixedClosedMap.Put(owner, closed+1); err != nil {
-						return err
-					}
+				base := g.flowFirst + uint32(ipOrd)*g.gridPorts
+				if err := x.bpfobjs.TcpRxIpMap.Put(&key, &base); err != nil {
+					return fmt.Errorf("tcp_rx_ip_map[%d/%d]: %w", j, ipOrd, err)
 				}
 			}
 		}
 	}
-	flows = x.mixed.flows
+	zero := uint32(0)
+	if err := x.bpfobjs.TcpPortGroupMap.Put(&zero, &pg); err != nil {
+		return fmt.Errorf("tcp_port_group_map: %w", err)
+	}
+	return nil
+}
+
+func (x *Xdperf) initTCPSlots() error {
+	if uint32(x.mixed.flows) > x.bpfobjs.TcpSlotMap.MaxEntries() {
+		return fmt.Errorf("TCP slots (%d) exceed tcp_slot_map capacity (%d)", x.mixed.flows, x.bpfobjs.TcpSlotMap.MaxEntries())
+	}
+	for _, g := range x.mixed.groups {
+		if err := x.initTCPGroupSlots(g); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (x *Xdperf) initTCPGroupSlots(g mixedGroup) error {
+	for s := uint32(0); s < g.slots; s++ {
+		slot := g.slotFirst + s
+		retired := s >= g.flowCount || (g.attempts > 0 && uint64(s) >= g.attempts)
+		current := g.flowFirst + s
+		if retired {
+			current = math.MaxUint32
+		} else if g.gridIPs > 1 {
+			current = g.flowFirst + (s%g.gridIPs)*g.gridPorts + (s / g.gridIPs)
+		}
+		if err := x.bpfobjs.TcpSlotMap.Put(slot, current); err != nil {
+			return err
+		}
+		if retired {
+			owner := slot % uint32(len(x.cpus))
+			var closed uint32
+			if err := x.bpfobjs.MixedClosedMap.Lookup(owner, &closed); err != nil {
+				return err
+			}
+			if err := x.bpfobjs.MixedClosedMap.Put(owner, closed+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (x *Xdperf) initTCPCPUStates() error {
+	flows := x.mixed.flows
 	// Flow ownership: worker slot k drives flows k, k+P, k+2P, ...
 	numCPU, err := ebpf.PossibleCPU()
 	if err != nil {
@@ -465,6 +519,7 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 		}
 		states[cpu] = coreelf.BpfTcpCpuState{First: uint32(k), Stride: uint32(par), Count: uint32(count)}
 	}
+	zero := uint32(0)
 	if err := x.bpfobjs.TcpCpuStateMap.Put(&zero, states); err != nil {
 		return fmt.Errorf("tcp_cpu_state_map: %w", err)
 	}
