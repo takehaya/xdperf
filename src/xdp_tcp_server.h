@@ -979,6 +979,115 @@ __noinline int tcp_srv_reply_inner(struct xdp_md *ctx)
     return 0;
 }
 
+// Swaps the destination and source MACs of the Ethernet header at off,
+// staged in r->scratch[0..23].
+static __always_inline int tcp_srv_swap_macs(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 off)
+{
+    if (bpf_xdp_load_bytes(ctx, off, r->scratch, 12) < 0)
+        return -1;
+    __builtin_memcpy(r->scratch + 12, r->scratch + 6, 6);
+    __builtin_memcpy(r->scratch + 18, r->scratch, 6);
+    if (bpf_xdp_store_bytes(ctx, off, r->scratch + 12, 12) < 0)
+        return -1;
+    return 0;
+}
+
+// Swap inner Ethernet MACs for L2 tunnels (VXLAN, GENEVE TEB, GRE TEB).
+static __always_inline int tcp_srv_reply_inner_eth(struct xdp_md *ctx, struct tcp_srv_reply *r)
+{
+    __u32 inner_eth_off = r->inner_eth_off;
+    if (inner_eth_off == 0)
+        return 0;
+    if (inner_eth_off > 192)
+        return -1;
+    return tcp_srv_swap_macs(ctx, r, inner_eth_off);
+}
+
+// Update MPLS TTL (preserve label, TC, BOS).
+static __always_inline int tcp_srv_reply_mpls(struct xdp_md *ctx, struct tcp_srv_reply *r)
+{
+    __u32 mpls_off = r->mpls_off;
+    if (mpls_off == 0)
+        return 0;
+    if (mpls_off > 22)
+        return -1;
+    r->scratch[0] = 64;
+    if (bpf_xdp_store_bytes(ctx, mpls_off + 3, r->scratch, 1) < 0)
+        return -1;
+    return 0;
+}
+
+// Update GTP-U payload length (inner IP total length) at gtpu_off + 2 (= udp_off + 10).
+static __always_inline int tcp_srv_reply_gtpu(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 inner_len)
+{
+    __u32 gtpu_off = r->gtpu_off;
+    if (gtpu_off == 0)
+        return 0;
+    if (gtpu_off > 136)
+        return -1;
+    put_be16(r->scratch, inner_len);
+    if (bpf_xdp_store_bytes(ctx, gtpu_off + 2, r->scratch, 2) < 0)
+        return -1;
+    return 0;
+}
+
+// Rewrite outer IP header (for IP-in-IP, GRE, VXLAN, GENEVE, GTP-U). The
+// caller bounds outer_l3_off. An IPv6 outer also saves its address sum in
+// r->outer_pseudo for tcp_srv_outer_udp6_lco.
+static __always_inline int tcp_srv_reply_outer_ip(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 outer_l3_off, __u32 hdr_len)
+{
+    __u8 outer_ip_ver = r->outer_ip_ver;
+    if (outer_ip_ver == 4) {
+        if (tcp_srv_swap_ip4(ctx, r, outer_l3_off, hdr_len - outer_l3_off) < 0)
+            return -1;
+    } else if (outer_ip_ver == 6) {
+        if (tcp_srv_swap_ip6(ctx, r, outer_l3_off, hdr_len - (outer_l3_off + 40)) < 0)
+            return -1;
+        __u64 outer_pseudo = 0;
+        SUM16_BUF(outer_pseudo, r->scratch + 8, 32);
+        r->outer_pseudo = outer_pseudo;
+    }
+    return 0;
+}
+
+// Rewrite outer UDP header: preserve sport/dport, zero check (the IPv6 LCO runs in tcp_srv_build_reply).
+static __always_inline int tcp_srv_reply_outer_udp(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 hdr_len)
+{
+    __u32 outer_udp_off = r->outer_udp_off;
+    if (outer_udp_off == 0)
+        return 0;
+    if (outer_udp_off > 96 || hdr_len < outer_udp_off + 8)
+        return -1;
+    if (bpf_xdp_load_bytes(ctx, outer_udp_off, r->scratch, 8) < 0)
+        return -1;
+    put_be16(r->scratch + 4, hdr_len - outer_udp_off);
+    r->scratch[6] = r->scratch[7] = 0;
+    if (bpf_xdp_store_bytes(ctx, outer_udp_off, r->scratch, 8) < 0)
+        return -1;
+    return 0;
+}
+
+// Re-insert the 802.1Q tag the receive path stripped.
+static __always_inline int tcp_srv_push_vlan(struct xdp_md *ctx, struct tcp_srv_reply *r)
+{
+    if (bpf_xdp_adjust_head(ctx, -(int)sizeof(struct vlan_hdr)) < 0)
+        return -1;
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    if (data + sizeof(struct ethhdr) + sizeof(struct vlan_hdr) > data_end)
+        return -1;
+    __u8 *p = data;
+    __builtin_memcpy(r->scratch, p + sizeof(struct vlan_hdr), 2 * ETH_ALEN);
+    __builtin_memcpy(p, r->scratch, 2 * ETH_ALEN);
+    struct vlan_hdr *vh = data + 2 * ETH_ALEN + 2;
+    __u16 *tpid = data + 2 * ETH_ALEN;
+    *tpid = bpf_htons(ETH_P_8021Q);
+    // The original ethertype already sits at offset 16, which is exactly
+    // h_vlan_encapsulated_proto of the new tag: only the TCI is written.
+    vh->h_vlan_TCI = bpf_htons(((__u16)r->vlan_pcp << 13) | r->vlan_id);
+    return 0;
+}
+
 // Rewrites outer Ethernet MACs and any symmetric outer tunnel headers (inner
 // Ethernet MACs, MPLS TTL, GTP-U length, outer IPv4/IPv6, outer UDP length &
 // zero check), then pushes a stripped outer 802.1Q tag LAST. Called after
@@ -998,108 +1107,20 @@ __noinline int tcp_srv_reply_outer(struct xdp_md *ctx)
         return -1;
 
     // Swap outer Ethernet MACs.
-    if (bpf_xdp_load_bytes(ctx, 0, r->scratch, 12) < 0)
+    if (tcp_srv_swap_macs(ctx, r, 0) < 0)
         return -1;
-    __builtin_memcpy(r->scratch + 12, r->scratch + 6, 6);
-    __builtin_memcpy(r->scratch + 18, r->scratch, 6);
-    if (bpf_xdp_store_bytes(ctx, 0, r->scratch + 12, 12) < 0)
+    if (tcp_srv_reply_inner_eth(ctx, r) < 0)
         return -1;
-
-    // Swap inner Ethernet MACs for L2 tunnels (VXLAN, GENEVE TEB, GRE TEB).
-    __u32 inner_eth_off = r->inner_eth_off;
-    if (inner_eth_off != 0) {
-        if (inner_eth_off > 192)
-            return -1;
-        if (bpf_xdp_load_bytes(ctx, inner_eth_off, r->scratch, 12) < 0)
-            return -1;
-        __builtin_memcpy(r->scratch + 12, r->scratch + 6, 6);
-        __builtin_memcpy(r->scratch + 18, r->scratch, 6);
-        if (bpf_xdp_store_bytes(ctx, inner_eth_off, r->scratch + 12, 12) < 0)
-            return -1;
-    }
-
-    // Update MPLS TTL (preserve label, TC, BOS).
-    __u32 mpls_off = r->mpls_off;
-    if (mpls_off != 0) {
-        if (mpls_off > 22)
-            return -1;
-        r->scratch[0] = 64;
-        if (bpf_xdp_store_bytes(ctx, mpls_off + 3, r->scratch, 1) < 0)
-            return -1;
-    }
-
-    // Update GTP-U payload length (inner IP total length) at gtpu_off + 2 (= udp_off + 10).
-    __u32 gtpu_off = r->gtpu_off;
-    if (gtpu_off != 0) {
-        if (gtpu_off > 136)
-            return -1;
-        put_be16(r->scratch, inner_ip_hdr + tcp_len);
-        if (bpf_xdp_store_bytes(ctx, gtpu_off + 2, r->scratch, 2) < 0)
-            return -1;
-    }
-
-    // Rewrite outer IP header (for IP-in-IP, GRE, VXLAN, GENEVE, GTP-U).
-    __u64 outer_pseudo = 0;
-    __u8 outer_ip_ver = r->outer_ip_ver;
-    if (outer_ip_ver == 4) {
-        if (bpf_xdp_load_bytes(ctx, outer_l3_off, r->scratch, 20) < 0)
-            return -1;
-        __builtin_memcpy(r->scratch + 44, r->scratch + 12, 4);
-        __builtin_memcpy(r->scratch + 12, r->scratch + 16, 4);
-        __builtin_memcpy(r->scratch + 16, r->scratch + 44, 4);
-        put_be16(r->scratch + 2, hdr_len - outer_l3_off);
-        r->scratch[8] = 64; // TTL
-        r->scratch[10] = r->scratch[11] = 0;
-        __u64 osum = 0;
-        SUM16_BUF(osum, r->scratch, 20);
-        put_be16(r->scratch + 10, tcp_csum_fold(osum));
-        if (bpf_xdp_store_bytes(ctx, outer_l3_off, r->scratch, 20) < 0)
-            return -1;
-    } else if (outer_ip_ver == 6) {
-        if (bpf_xdp_load_bytes(ctx, outer_l3_off, r->scratch, 40) < 0)
-            return -1;
-        __builtin_memcpy(r->scratch + 44, r->scratch + 8, 16);
-        __builtin_memcpy(r->scratch + 8, r->scratch + 24, 16);
-        __builtin_memcpy(r->scratch + 24, r->scratch + 44, 16);
-        put_be16(r->scratch + 4, hdr_len - (outer_l3_off + 40));
-        r->scratch[7] = 64; // hop_limit
-        SUM16_BUF(outer_pseudo, r->scratch + 8, 32);
-        if (bpf_xdp_store_bytes(ctx, outer_l3_off, r->scratch, 40) < 0)
-            return -1;
-        r->outer_pseudo = outer_pseudo;
-    }
-
-    // Rewrite outer UDP header: preserve sport/dport, zero check (IPv6 LCO runs after return).
-    __u32 outer_udp_off = r->outer_udp_off;
-    if (outer_udp_off != 0) {
-        if (outer_udp_off > 96 || hdr_len < outer_udp_off + 8)
-            return -1;
-        if (bpf_xdp_load_bytes(ctx, outer_udp_off, r->scratch, 8) < 0)
-            return -1;
-        put_be16(r->scratch + 4, hdr_len - outer_udp_off);
-        r->scratch[6] = r->scratch[7] = 0;
-        if (bpf_xdp_store_bytes(ctx, outer_udp_off, r->scratch, 8) < 0)
-            return -1;
-    }
-
-    if (r->push_vlan) {
-        // Re-insert the 802.1Q tag the receive path stripped.
-        if (bpf_xdp_adjust_head(ctx, -(int)sizeof(struct vlan_hdr)) < 0)
-            return -1;
-        void *data = (void *)(long)ctx->data;
-        void *data_end = (void *)(long)ctx->data_end;
-        if (data + sizeof(struct ethhdr) + sizeof(struct vlan_hdr) > data_end)
-            return -1;
-        __u8 *p = data;
-        __builtin_memcpy(r->scratch, p + sizeof(struct vlan_hdr), 2 * ETH_ALEN);
-        __builtin_memcpy(p, r->scratch, 2 * ETH_ALEN);
-        struct vlan_hdr *vh = data + 2 * ETH_ALEN + 2;
-        __u16 *tpid = data + 2 * ETH_ALEN;
-        *tpid = bpf_htons(ETH_P_8021Q);
-        // The original ethertype already sits at offset 16, which is exactly
-        // h_vlan_encapsulated_proto of the new tag: only the TCI is written.
-        vh->h_vlan_TCI = bpf_htons(((__u16)r->vlan_pcp << 13) | r->vlan_id);
-    }
+    if (tcp_srv_reply_mpls(ctx, r) < 0)
+        return -1;
+    if (tcp_srv_reply_gtpu(ctx, r, inner_ip_hdr + tcp_len) < 0)
+        return -1;
+    if (tcp_srv_reply_outer_ip(ctx, r, outer_l3_off, hdr_len) < 0)
+        return -1;
+    if (tcp_srv_reply_outer_udp(ctx, r, hdr_len) < 0)
+        return -1;
+    if (r->push_vlan && tcp_srv_push_vlan(ctx, r) < 0)
+        return -1;
     return 0;
 }
 
