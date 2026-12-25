@@ -2,8 +2,17 @@ name: lint
 
 on:
   push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
+
+# A push to a pull request's branch runs through the pull_request event; push
+# runs only on main. A newer push to the same pull request cancels the older
+# run. Each run on main gets its own group, so none of them waits or is
+# cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:

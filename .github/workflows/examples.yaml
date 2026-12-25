@@ -2,6 +2,7 @@
 name: examples (veth e2e)
 
 on:
+  # Keep the push and pull_request paths the same.
   push:
     branches: [main]
     paths:
@@ -21,6 +22,14 @@ on:
       - 'plugins/**'
       - 'examples/**'
       - '.github/workflows/examples.yaml'
+
+# A push to a pull request's branch runs through the pull_request event; push
+# runs only on main. A newer push to the same pull request cancels the older
+# run. Each run on main gets its own group, so none of them waits or is
+# cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   examples:
