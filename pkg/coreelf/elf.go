@@ -81,28 +81,9 @@ func readCollection(constants map[string]any, sizes map[string]uint32, mixed boo
 		return nil, nil, fmt.Errorf("fail to load bpf spec: %w", err)
 	}
 
-	// Dynamically size maps before loading. diff_map is clamped to the
-	// data-plane cap (MaxDiffEntries) so the control plane never sizes it
-	// beyond what the kernel round-robin will actually read.
-	for name, n := range sizes {
-		mapSpec, ok := spec.Maps[name]
-		if !ok || n == 0 {
-			continue
-		}
-		if name == "diff_map" && n > MaxDiffEntries {
-			n = MaxDiffEntries
-		}
-		mapSpec.MaxEntries = n
-	}
-
-	for name, value := range constants {
-		varSpec, ok := spec.Variables[name]
-		if !ok {
-			return nil, nil, fmt.Errorf("constant %s not found in spec", name)
-		}
-		if err := varSpec.Set(value); err != nil {
-			return nil, nil, err
-		}
+	sizeMaps(spec, sizes)
+	if err := setConstants(spec, constants); err != nil {
+		return nil, nil, err
 	}
 	if mixed {
 		if err := PrepareMixedRXDiagnostics(spec); err != nil {
@@ -134,40 +115,9 @@ func readCollection(constants map[string]any, sizes map[string]uint32, mixed boo
 		objs.XdpTx, objs.XdpTxChecksum, objs.XdpTxCsumDiff, objs.XdpTxCsumRecalc = base.XdpTx, base.XdpTxChecksum, base.XdpTxCsumDiff, base.XdpTxCsumRecalc
 	}
 
-	// Populate the prog_array for tail calls
-	// Index 0: xdp_tx_checksum (len_changed dispatch + packet length update)
-	// Index 1: xdp_tx_csum_diff (incremental checksum path, !len_changed)
-	// Index 2: xdp_tx_csum_recalc (full checksum recalculation, len_changed)
-	if objs.XdpProgs == nil {
+	if err := populateChecksumPrograms(objs); err != nil {
 		objs.Close()
-		return nil, nil, fmt.Errorf("xdp_progs map is missing from BPF objects")
-	}
-	if objs.XdpTxChecksum == nil {
-		objs.Close()
-		return nil, nil, fmt.Errorf("xdp_tx_checksum program is missing from BPF objects")
-	}
-	if objs.XdpTxCsumDiff == nil {
-		objs.Close()
-		return nil, nil, fmt.Errorf("xdp_tx_csum_diff program is missing from BPF objects")
-	}
-	if objs.XdpTxCsumRecalc == nil {
-		objs.Close()
-		return nil, nil, fmt.Errorf("xdp_tx_csum_recalc program is missing from BPF objects")
-	}
-	checksumProgFD := uint32(objs.XdpTxChecksum.FD())
-	if err := objs.XdpProgs.Put(uint32(0), checksumProgFD); err != nil {
-		objs.Close()
-		return nil, nil, fmt.Errorf("fail to populate xdp_progs[0] (xdp_tx_checksum): %w", err)
-	}
-	csumDiffProgFD := uint32(objs.XdpTxCsumDiff.FD())
-	if err := objs.XdpProgs.Put(uint32(1), csumDiffProgFD); err != nil {
-		objs.Close()
-		return nil, nil, fmt.Errorf("fail to populate xdp_progs[1] (xdp_tx_csum_diff): %w", err)
-	}
-	csumRecalcProgFD := uint32(objs.XdpTxCsumRecalc.FD())
-	if err := objs.XdpProgs.Put(uint32(2), csumRecalcProgFD); err != nil {
-		objs.Close()
-		return nil, nil, fmt.Errorf("fail to populate xdp_progs[2] (xdp_tx_csum_recalc): %w", err)
+		return nil, nil, err
 	}
 
 	if mixed {
@@ -182,6 +132,67 @@ func readCollection(constants map[string]any, sizes map[string]uint32, mixed boo
 	}
 
 	return objs, spec, nil
+}
+
+// sizeMaps sizes maps dynamically before loading. diff_map is clamped to the
+// data-plane cap (MaxDiffEntries) so the control plane never sizes it
+// beyond what the kernel round-robin will actually read.
+func sizeMaps(spec *ebpf.CollectionSpec, sizes map[string]uint32) {
+	for name, n := range sizes {
+		mapSpec, ok := spec.Maps[name]
+		if !ok || n == 0 {
+			continue
+		}
+		if name == "diff_map" && n > MaxDiffEntries {
+			n = MaxDiffEntries
+		}
+		mapSpec.MaxEntries = n
+	}
+}
+
+func setConstants(spec *ebpf.CollectionSpec, constants map[string]any) error {
+	for name, value := range constants {
+		varSpec, ok := spec.Variables[name]
+		if !ok {
+			return fmt.Errorf("constant %s not found in spec", name)
+		}
+		if err := varSpec.Set(value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// populateChecksumPrograms populates the prog_array for tail calls:
+// Index 0: xdp_tx_checksum (len_changed dispatch + packet length update)
+// Index 1: xdp_tx_csum_diff (incremental checksum path, !len_changed)
+// Index 2: xdp_tx_csum_recalc (full checksum recalculation, len_changed)
+func populateChecksumPrograms(objs *BpfObjects) error {
+	if objs.XdpProgs == nil {
+		return fmt.Errorf("xdp_progs map is missing from BPF objects")
+	}
+	if objs.XdpTxChecksum == nil {
+		return fmt.Errorf("xdp_tx_checksum program is missing from BPF objects")
+	}
+	if objs.XdpTxCsumDiff == nil {
+		return fmt.Errorf("xdp_tx_csum_diff program is missing from BPF objects")
+	}
+	if objs.XdpTxCsumRecalc == nil {
+		return fmt.Errorf("xdp_tx_csum_recalc program is missing from BPF objects")
+	}
+	checksumProgFD := uint32(objs.XdpTxChecksum.FD())
+	if err := objs.XdpProgs.Put(uint32(0), checksumProgFD); err != nil {
+		return fmt.Errorf("fail to populate xdp_progs[0] (xdp_tx_checksum): %w", err)
+	}
+	csumDiffProgFD := uint32(objs.XdpTxCsumDiff.FD())
+	if err := objs.XdpProgs.Put(uint32(1), csumDiffProgFD); err != nil {
+		return fmt.Errorf("fail to populate xdp_progs[1] (xdp_tx_csum_diff): %w", err)
+	}
+	csumRecalcProgFD := uint32(objs.XdpTxCsumRecalc.FD())
+	if err := objs.XdpProgs.Put(uint32(2), csumRecalcProgFD); err != nil {
+		return fmt.Errorf("fail to populate xdp_progs[2] (xdp_tx_csum_recalc): %w", err)
+	}
+	return nil
 }
 
 // LoadDummyProgram loads only the xdp_pass_dummy program for lightweight probing.
