@@ -1088,48 +1088,59 @@ func tcpFlowTerminal(state uint8) bool {
 func tcpCountUnfinished(groups []mixedGroup, slotCur []uint32, lookupFlow func(uint32) (coreelf.BpfTcpFlow, error)) (uint64, error) {
 	var unfinished uint64
 	for _, g := range groups {
-		if !g.repeat {
-			for k := uint32(0); k < g.flowCount; k++ {
-				f, err := lookupFlow(g.flowFirst + k)
-				if err != nil {
-					return 0, err
-				}
-				if !tcpFlowTerminal(f.State) {
-					unfinished++
-				}
-			}
+		var n uint64
+		var err error
+		if g.repeat {
+			n, err = tcpSlotsUnfinished(g, slotCur, lookupFlow)
+		} else {
+			n, err = tcpFlowsUnfinished(g, lookupFlow)
+		}
+		if err != nil {
+			return 0, err
+		}
+		unfinished += n
+	}
+	return unfinished, nil
+}
+
+func tcpFlowsUnfinished(g mixedGroup, lookupFlow func(uint32) (coreelf.BpfTcpFlow, error)) (uint64, error) {
+	var unfinished uint64
+	for k := uint32(0); k < g.flowCount; k++ {
+		f, err := lookupFlow(g.flowFirst + k)
+		if err != nil {
+			return 0, err
+		}
+		if !tcpFlowTerminal(f.State) {
+			unfinished++
+		}
+	}
+	return unfinished, nil
+}
+
+func tcpSlotsUnfinished(g mixedGroup, slotCur []uint32, lookupFlow func(uint32) (coreelf.BpfTcpFlow, error)) (uint64, error) {
+	var unfinished uint64
+	for s := uint32(0); s < g.slots; s++ {
+		cur := slotCur[g.slotFirst+s]
+		if cur == math.MaxUint32 || (g.attempts > 0 && uint64(s) >= g.attempts) {
 			continue
 		}
-		for s := uint32(0); s < g.slots; s++ {
-			cur := slotCur[g.slotFirst+s]
-			if g.attempts > 0 {
-				if uint64(s) >= g.attempts || cur == math.MaxUint32 {
-					continue
-				}
-				slotTarget := (g.attempts - uint64(s) + uint64(g.slots) - 1) / uint64(g.slots)
-				f, err := lookupFlow(cur)
-				if err != nil {
-					return 0, err
-				}
-				doneOnSlot := f.ConnectionId / uint64(g.slots)
-				if tcpFlowTerminal(f.State) {
-					doneOnSlot++
-				}
-				if doneOnSlot < slotTarget {
-					unfinished += slotTarget - doneOnSlot
-				}
-				continue
-			}
-			if cur == math.MaxUint32 {
-				continue
-			}
-			f, err := lookupFlow(cur)
-			if err != nil {
-				return 0, err
-			}
+		f, err := lookupFlow(cur)
+		if err != nil {
+			return 0, err
+		}
+		if g.attempts == 0 {
 			if f.Started != 0 && !tcpFlowTerminal(f.State) {
 				unfinished++
 			}
+			continue
+		}
+		slotTarget := (g.attempts - uint64(s) + uint64(g.slots) - 1) / uint64(g.slots)
+		doneOnSlot := f.ConnectionId / uint64(g.slots)
+		if tcpFlowTerminal(f.State) {
+			doneOnSlot++
+		}
+		if doneOnSlot < slotTarget {
+			unfinished += slotTarget - doneOnSlot
 		}
 	}
 	return unfinished, nil
