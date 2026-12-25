@@ -1364,52 +1364,65 @@ func (x *Xdperf) initTCPStartClock() (time.Time, error) {
 	}); err != nil {
 		return time.Time{}, err
 	}
-	if x.mixed.cps != 0 {
-		workers := uint64(len(x.cpus))
-		if len(x.mixed.groups) == 1 {
-			states := make([]coreelf.BpfTcpCpuState, ebpf.MustPossibleCPU())
-			if err := x.bpfobjs.TcpCpuStateMap.Lookup(uint32(0), &states); err != nil {
-				return time.Time{}, err
-			}
-			slots := uint64(x.mixed.flows)
-			full, tail := x.mixed.attempts/slots, x.mixed.attempts%slots
-			for k, cpu := range x.cpus {
-				// Complete rounds use all slots; the last partial round uses its prefix.
-				owned := (slots + workers - 1 - uint64(k)) / workers
-				tailOwned := uint64(0)
-				if tail > uint64(k) {
-					tailOwned = (tail + workers - 1 - uint64(k)) / workers
-				}
-				states[cpu].StartLimit = full*owned + tailOwned
-			}
-			if err := x.bpfobjs.TcpCpuStateMap.Put(uint32(0), states); err != nil {
-				return time.Time{}, err
-			}
-		} else {
-			for j, g := range x.mixed.groups {
-				if g.cps == 0 || g.attempts == 0 {
-					continue
-				}
-				gstates := make([]coreelf.BpfTcpCpuState, ebpf.MustPossibleCPU())
-				if err := x.bpfobjs.TcpGroupCpuMap.Lookup(uint32(j), &gstates); err != nil {
-					return time.Time{}, err
-				}
-				slots := uint64(g.slots)
-				full, tail := g.attempts/slots, g.attempts%slots
-				for k, cpu := range x.cpus {
-					relFirst := uint64((uint32(k) + uint32(len(x.cpus)) - g.slotFirst%uint32(len(x.cpus))) % uint32(len(x.cpus)))
-					owned := uint64(gstates[cpu].Count)
-					tailOwned := uint64(0)
-					if tail > relFirst {
-						tailOwned = (tail + workers - 1 - relFirst) / workers
-					}
-					gstates[cpu].StartLimit = full*owned + tailOwned
-				}
-				if err := x.bpfobjs.TcpGroupCpuMap.Put(uint32(j), gstates); err != nil {
-					return time.Time{}, err
-				}
-			}
-		}
+	if x.mixed.cps == 0 {
+		return started, nil
+	}
+	var err error
+	if len(x.mixed.groups) == 1 {
+		err = x.initTCPWorkerStartLimits()
+	} else {
+		err = x.initTCPGroupStartLimits()
+	}
+	if err != nil {
+		return time.Time{}, err
 	}
 	return started, nil
+}
+
+func (x *Xdperf) initTCPWorkerStartLimits() error {
+	workers := uint64(len(x.cpus))
+	states := make([]coreelf.BpfTcpCpuState, ebpf.MustPossibleCPU())
+	if err := x.bpfobjs.TcpCpuStateMap.Lookup(uint32(0), &states); err != nil {
+		return err
+	}
+	slots := uint64(x.mixed.flows)
+	full, tail := x.mixed.attempts/slots, x.mixed.attempts%slots
+	for k, cpu := range x.cpus {
+		// Complete rounds use all slots; the last partial round uses its prefix.
+		owned := (slots + workers - 1 - uint64(k)) / workers
+		tailOwned := uint64(0)
+		if tail > uint64(k) {
+			tailOwned = (tail + workers - 1 - uint64(k)) / workers
+		}
+		states[cpu].StartLimit = full*owned + tailOwned
+	}
+	return x.bpfobjs.TcpCpuStateMap.Put(uint32(0), states)
+}
+
+func (x *Xdperf) initTCPGroupStartLimits() error {
+	workers := uint64(len(x.cpus))
+	for j, g := range x.mixed.groups {
+		if g.cps == 0 || g.attempts == 0 {
+			continue
+		}
+		gstates := make([]coreelf.BpfTcpCpuState, ebpf.MustPossibleCPU())
+		if err := x.bpfobjs.TcpGroupCpuMap.Lookup(uint32(j), &gstates); err != nil {
+			return err
+		}
+		slots := uint64(g.slots)
+		full, tail := g.attempts/slots, g.attempts%slots
+		for k, cpu := range x.cpus {
+			relFirst := uint64((uint32(k) + uint32(len(x.cpus)) - g.slotFirst%uint32(len(x.cpus))) % uint32(len(x.cpus)))
+			owned := uint64(gstates[cpu].Count)
+			tailOwned := uint64(0)
+			if tail > relFirst {
+				tailOwned = (tail + workers - 1 - relFirst) / workers
+			}
+			gstates[cpu].StartLimit = full*owned + tailOwned
+		}
+		if err := x.bpfobjs.TcpGroupCpuMap.Put(uint32(j), gstates); err != nil {
+			return err
+		}
+	}
+	return nil
 }
