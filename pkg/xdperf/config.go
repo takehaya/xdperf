@@ -120,28 +120,17 @@ func (c *Config) Validate() error {
 	}
 
 	// OTLP export applies to both client and server mode, so validate it
-	// before the server-mode early return. Other otlp flags are silently
-	// ignored when no endpoint is set.
-	if c.OTLPEndpoint != "" {
-		if c.OTLPInterval <= 0 {
-			return fmt.Errorf("--otlp-interval must be positive")
-		}
-		if _, err := telemetry.ParseAttributes(c.OTLPAttributes); err != nil {
-			return fmt.Errorf("invalid --otlp-attributes: %w", err)
-		}
+	// before the server-mode early return.
+	if err := c.validateOTLP(); err != nil {
+		return err
 	}
 
 	if c.TCPFlowReport != "" && (!c.Sender || c.PluginName == "") {
 		return fmt.Errorf("--tcp-flow-report requires TCP flow variants")
 	}
 
-	if c.TCPPollInterval != 0 {
-		if !c.Sender || c.PluginName == "" || c.TCPServer {
-			return fmt.Errorf("--tcp-poll-interval is for sending TCP flow variants")
-		}
-		if c.TCPPollInterval < tcpMinPollInterval || c.TCPPollInterval > tcpMaxPollInterval {
-			return fmt.Errorf("--tcp-poll-interval must be at least %v per TX worker and at most %v", tcpMinPollInterval, tcpMaxPollInterval)
-		}
+	if err := c.validateTCPPollInterval(); err != nil {
+		return err
 	}
 
 	if c.TCPServer {
@@ -152,8 +141,41 @@ func (c *Config) Validate() error {
 	if !c.Sender && c.Receiver {
 		return nil
 	}
+	return c.validateSender()
+}
 
-	// Sender-specific validations
+// validateOTLP checks the --otlp-* flags. OTLP flags other than
+// --otlp-endpoint are silently ignored when no endpoint is set.
+func (c *Config) validateOTLP() error {
+	if c.OTLPEndpoint == "" {
+		return nil
+	}
+	if c.OTLPInterval <= 0 {
+		return fmt.Errorf("--otlp-interval must be positive")
+	}
+	if _, err := telemetry.ParseAttributes(c.OTLPAttributes); err != nil {
+		return fmt.Errorf("invalid --otlp-attributes: %w", err)
+	}
+	return nil
+}
+
+func (c *Config) validateTCPPollInterval() error {
+	if c.TCPPollInterval == 0 {
+		return nil
+	}
+	if !c.Sender || c.PluginName == "" || c.TCPServer {
+		return fmt.Errorf("--tcp-poll-interval is for sending TCP flow variants")
+	}
+	if c.TCPPollInterval < tcpMinPollInterval || c.TCPPollInterval > tcpMaxPollInterval {
+		return fmt.Errorf("--tcp-poll-interval must be at least %v per TX worker and at most %v", tcpMinPollInterval, tcpMaxPollInterval)
+	}
+	return nil
+}
+
+// validateSender checks the sender-specific flags. It also runs when neither
+// --send nor --recv is set, which is why the --infinite check verifies
+// c.Sender.
+func (c *Config) validateSender() error {
 	if c.PluginName == "" {
 		return fmt.Errorf("plugin name is required")
 	}
