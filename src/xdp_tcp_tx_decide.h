@@ -8,26 +8,34 @@
 #error "define TCP_DECIDE_NAME and TCP_DECIDE_XCHG before including xdp_tcp_tx_decide.h"
 #endif
 
-// TCP_DECIDE_FN(_x) names this expansion's helper: tcp_tx_decide_x or tcp_tx_decide_xchg_x.
+// TCP_DECIDE_FN(_x) names this expansion's helpers: tcp_tx_decide_x or tcp_tx_decide_xchg_x.
 #define TCP_DECIDE_CAT2(a, b) a##b
 #define TCP_DECIDE_CAT(a, b) TCP_DECIDE_CAT2(a, b)
 #define TCP_DECIDE_FN(suffix) TCP_DECIDE_CAT(TCP_DECIDE_NAME, suffix)
 
-// Every helper below runs with f->lock held, taken in TCP_DECIDE_NAME: no BPF
-// helper calls, DEBUG_PRINT included, and keep them __always_inline, because
-// 6.1 and 6.6 reject any call while a spin lock is held. They may set
-// f->state; TCP_DECIDE_NAME counts a close by comparing it with the state it
-// read when it took the lock. A helper has the same parameters in both
-// expansions, so the round logic calls tcp_flow_exchange() where it needs it.
+// Every helper below runs with f->lock held, taken in TCP_DECIDE_NAME. No BPF
+// helper calls, DEBUG_PRINT included: the verifier rejects them under a spin
+// lock. Keep the helpers __always_inline: 6.1 and 6.6 also reject a bpf-to-bpf
+// call there. They may set f->state; TCP_DECIDE_NAME counts a close by
+// comparing f->state with the state it read when it took the lock, and
+// _frame_fields gets that snapshot too. The call sites serve both expansions,
+// so a helper has one parameter list and the round logic calls
+// tcp_flow_exchange() itself: its inputs, f->resp_target and cfg->until_fin,
+// stay fixed while a run lasts, so every call agrees. Round logic stays in this
+// file: TCP_DECIDE_XCHG exists only while it is included, and an #if on it
+// elsewhere reads 0 without a warning.
 
-// TF_CLOSED: whether the flow may open now, inside its start window and with a
-// CPS permit when its template has a CPS target.
+// TF_CLOSED, drain and abort already ruled out by the caller: whether the flow
+// may send its SYN now, inside its start window and with a CPS permit when its
+// template has a CPS target.
 static __always_inline int TCP_DECIDE_FN(_may_connect)(const struct tcp_cfg *cfg, __u64 now, int allow_start)
 {
     return (!cfg->start_ns || now >= cfg->start_ns) && (!cfg->end_ns || now < cfg->end_ns) && (!cfg->target_cps || allow_start);
 }
 
-// TF_CLOSED: open the flow with a SYN. Returns load->in_use after counting it.
+// TF_CLOSED: start the connection with a SYN in *a (the caller sets TXA_SYN).
+// Returns the in_use count including this flow, never 0: TCP_DECIDE_NAME records
+// the peak after the unlock, since tcp_count_peak takes a second spin lock.
 static __always_inline __u32 TCP_DECIDE_FN(_connect)(struct tcp_flow *f, __u64 now, struct tcp_tx_action *a, struct tcp_load *load)
 {
     f->state = TF_SYN_SENT;
@@ -49,8 +57,8 @@ static __always_inline __u32 TCP_DECIDE_FN(_connect)(struct tcp_flow *f, __u64 n
     return opened;
 }
 
-// TF_SYN_SENT: resend the SYN when it is due, or give up once the SYN retries
-// run out (TXA_CLOSED). TXA_NONE while it waits.
+// TF_SYN_SENT: resend the SYN when it is due, or give up without a RST
+// (TXA_CLOSED) once the SYN retries run out. TXA_NONE while it waits.
 static __always_inline int TCP_DECIDE_FN(_syn_sent)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st, __u64 now,
                                                     struct tcp_tx_action *a, __u64 rto)
 {
@@ -85,8 +93,9 @@ static __always_inline int TCP_DECIDE_FN(_syn_sent)(struct tcp_flow *f, const st
     return kind;
 }
 
-// TF_ESTABLISHED, duplicate ACKs: resend len bytes from snd_una.
-static __always_inline int TCP_DECIDE_FN(_fast_rtx)(struct tcp_flow *f, __u64 now, struct tcp_tx_action *a, __u32 len)
+// TF_ESTABLISHED, RX saw duplicate ACKs (rtx_pending): resend len bytes from
+// snd_una. len is min(mss, outstanding); the caller has checked outstanding != 0.
+static __always_inline int TCP_DECIDE_FN(_rtx_dupack)(struct tcp_flow *f, __u64 now, struct tcp_tx_action *a, __u32 len)
 {
     // fast retransmit: resend the oldest unacked segment only and
     // keep snd_nxt (the later in-flight segments are probably fine)
@@ -100,10 +109,11 @@ static __always_inline int TCP_DECIDE_FN(_fast_rtx)(struct tcp_flow *f, __u64 no
     return TXA_RTX_DUPACK;
 }
 
-// TF_ESTABLISHED, the RTO expired with data outstanding: resend len bytes from
-// snd_una, or a RST once the data retries run out.
-static __always_inline int TCP_DECIDE_FN(_rto)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st, __u64 now,
-                                               struct tcp_tx_action *a, __u32 len)
+// TF_ESTABLISHED, the RTO (backed off per rtx_retries by the caller) expired with
+// data outstanding: resend len bytes from snd_una, or a RST once the data
+// retries run out. len is min(mss, outstanding), so snd_nxt stays within snd_max.
+static __always_inline int TCP_DECIDE_FN(_rtx_timeout)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st,
+                                                       __u64 now, struct tcp_tx_action *a, __u32 len)
 {
     if (f->rtx_retries >= cfg->max_data_retries) {
         int kind = tcp_tx_fail(f, st, a);
@@ -124,10 +134,14 @@ static __always_inline int TCP_DECIDE_FN(_rto)(struct tcp_flow *f, const struct 
     return TXA_RTX_TO;
 }
 
-// TF_ESTABLISHED, avail bytes ready at snd_nxt (a go-back-N resend when
-// rexmit): send the segment the window allows; otherwise count a window stall
-// and, with nothing outstanding, probe the peer window every RTO. TXA_NONE when
-// nothing goes out.
+// TF_ESTABLISHED, avail > 0 bytes ready at snd_nxt (a go-back-N resend when
+// rexmit): send the segment the window allows, with PSH when it reaches the end
+// of avail; otherwise count a window stall and, with nothing outstanding, probe
+// the peer window every RTO. TXA_NONE when nothing goes out. in_flight is
+// snd_nxt - snd_una, outstanding snd_max - snd_una (larger during a go-back-N
+// resend), both from before this send. New data in an exchange flow implies
+// bytes_target != 0 (_established gives a flow without a request remaining 0),
+// which the round timer's modulo relies on.
 static __always_inline int TCP_DECIDE_FN(_send_in_window)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st,
                                                           __u64 now, struct tcp_tx_action *a, __u64 rto, __u32 mss, __u32 in_flight,
                                                           __u32 outstanding, __u64 avail, __u8 rexmit)
@@ -186,8 +200,8 @@ static __always_inline int TCP_DECIDE_FN(_send_in_window)(struct tcp_flow *f, co
 
 #if TCP_DECIDE_XCHG
 // TF_ESTABLISHED, an exchange flow with nothing outstanding that waits for a
-// response or the peer FIN: a RST once the response timeout passes, TXA_NONE
-// before.
+// response or the peer FIN: a RST once resp_timeout_ms (0 = never) passes
+// without a send or a receive, TXA_NONE before.
 static __always_inline int TCP_DECIDE_FN(_await_response)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st,
                                                           __u64 now, struct tcp_tx_action *a)
 {
@@ -204,9 +218,14 @@ static __always_inline int TCP_DECIDE_FN(_await_response)(struct tcp_flow *f, co
 #endif
 
 // TF_ESTABLISHED, no retransmission due: the next segment at snd_nxt, or, once
-// everything is sent and acked, the FIN (an exchange flow may wait for its
-// response instead). remaining is the payload not yet acked (from snd_una);
-// stop forbids new data.
+// nothing is outstanding and no new data may go (none left, or stop), the FIN.
+// An exchange flow that still expects a response or the peer FIN waits for it
+// instead, unless stop (_await_response). TXA_NONE when nothing is due.
+// remaining is the payload not yet acked (from snd_una) that the flow may send:
+// ~0 without a limit, for an exchange flow the requests allowed so far. stop
+// (drain, or the peer FIN in an exchange flow) forbids new data and the wait:
+// only the go-back-N rest, then the FIN. in_flight and outstanding as in
+// _send_in_window.
 static __always_inline int TCP_DECIDE_FN(_next_segment)(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st,
                                                         __u64 now, struct tcp_tx_action *a, __u64 rto, __u32 mss, __u32 in_flight,
                                                         __u32 outstanding, __u64 remaining, __u8 stop)
@@ -216,7 +235,7 @@ static __always_inline int TCP_DECIDE_FN(_next_segment)(struct tcp_flow *f, cons
     int xchg = tcp_flow_exchange(1, f, cfg->until_fin);
 #endif
     // Next segment at snd_nxt: either the rest of a go-back-N region
-    // (allowed even while draining, otherwise the flow could never reach
+    // (allowed even with stop set, otherwise the flow could never reach
     // FIN) or new data.
     __u64 avail = 0;
     __u8 rexmit = 0;
@@ -280,10 +299,10 @@ static __always_inline int TCP_DECIDE_FN(_established)(struct tcp_flow *f, const
         remaining = f->bytes_target > f->bytes_acked ? f->bytes_target - f->bytes_acked : 0;
 
     if (outstanding && f->rtx_pending)
-        return TCP_DECIDE_FN(_fast_rtx)(f, now, a, mss < outstanding ? mss : outstanding);
+        return TCP_DECIDE_FN(_rtx_dupack)(f, now, a, mss < outstanding ? mss : outstanding);
     __u8 shift = f->rtx_retries < 6 ? f->rtx_retries : 6;
     if (outstanding && now - f->last_send_ns > (rto << shift))
-        return TCP_DECIDE_FN(_rto)(f, cfg, st, now, a, mss < outstanding ? mss : outstanding);
+        return TCP_DECIDE_FN(_rtx_timeout)(f, cfg, st, now, a, mss < outstanding ? mss : outstanding);
     return TCP_DECIDE_FN(_next_segment)(f, cfg, st, now, a, rto, mss, in_flight, outstanding, remaining, stop);
 }
 
@@ -323,7 +342,7 @@ static __always_inline int TCP_DECIDE_FN(_fin_wait_2)(struct tcp_flow *f, const 
     // timer. last_rx_ns comes from the RX CPU's clock: never go backwards.
     if (tcp_flow_exchange(1, f, cfg->until_fin) && f->last_rx_ns > f->last_send_ns &&
         (now < f->last_rx_ns || now - f->last_rx_ns <= (rto << f->fin_retries)))
-        return kind;
+        return TXA_NONE;
 #endif
     if (now - f->last_send_ns > (rto << f->fin_retries)) {
         if (f->fin_retries >= cfg->max_fin_retries) {
@@ -342,13 +361,18 @@ static __always_inline int TCP_DECIDE_FN(_fin_wait_2)(struct tcp_flow *f, const 
     return kind;
 }
 
-// The fields of the frame that follow from the decided action: the IP ID, the
-// payload stream offset and the TCP timestamps. state is the flow state read
-// when the lock was taken.
+// The fields of the frame that follow from the decided action, after every
+// decision (TXA_NONE and TXA_CLOSED included): the IP ID (takes one from
+// f->ip_id only for a kind that sends), the payload stream offset and the TCP
+// timestamps (updates f->ts_clock whenever timestamps are on). On TXA_NONE and
+// TXA_CLOSED *a holds the caller's zeroes. state is the flow state read when
+// the lock was taken, not f->state: a new connection's SYN still sees
+// TF_CLOSED, so a slot's first connection may restart its TS clock.
 static __always_inline void TCP_DECIDE_FN(_frame_fields)(struct tcp_flow *f, const struct tcp_cfg *cfg, __u64 now,
                                                          struct tcp_tx_action *a, struct tcp_tx_extra *extra, const int mixed_mode,
                                                          const int timestamps, __u8 state, int kind)
 {
+    // Same test as tcp_tx_sends(), which xdp_tcp.h defines after including this header.
     if (kind != TXA_NONE && kind != TXA_CLOSED)
         a->ip_id = f->ip_id++;
     if (mixed_mode && mixed_has_payload && a->len)
@@ -369,7 +393,7 @@ static __always_inline void TCP_DECIDE_FN(_frame_fields)(struct tcp_flow *f, con
     }
 }
 
-// Returns the action kind; fills *a. No helper calls inside the lock region.
+// Returns the action kind; fills *a. No BPF helper calls inside the lock region.
 static __always_inline int TCP_DECIDE_NAME(struct tcp_flow *f, const struct tcp_cfg *cfg, struct tcp_stats *st, __u64 now,
                                            struct tcp_tx_action *a, struct tcp_tx_extra *extra, const int mixed_mode,
                                            const int timestamps, const int track_closed, int allow_start)
