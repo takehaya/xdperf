@@ -5,11 +5,11 @@
 #include "xdp_tcp_payload.h"
 #include "xdp_tcp_template.h"
 
-// Sets *payload_sum to the checksum sum of the pattern bytes that the segment
-// carries from extra->stream_offset on. Leaves it unchanged without payload
-// patterns (mixed_has_payload), without payload, or for a pattern of period
-// 0. Returns -1 when the pattern lookup or the sum fails.
-static __always_inline int tcp_template_payload_sum(const struct tcp_template *t, const struct tcp_tx_action *a,
+// Sets *payload_sum to the folded 16-bit sum of the a->len pattern bytes that
+// the segment carries from extra->stream_offset on. Leaves it unchanged
+// without payload patterns (mixed_has_payload), without payload, or for a
+// pattern of period 0. Returns -1 when the pattern lookup or the sum fails.
+static __always_inline int tcp_template_pattern_sum(const struct tcp_template *t, const struct tcp_tx_action *a,
                                                     const struct tcp_tx_extra *extra, __u32 *payload_sum)
 {
     if (mixed_has_payload && a->len) {
@@ -27,12 +27,15 @@ static __always_inline int tcp_template_payload_sum(const struct tcp_template *t
     return 0;
 }
 
-// Fills TSval and TSecr into ts, the timestamps option whose first four
-// bytes are set, stores it after the fixed TCP header and sets *ts_sum to
-// its 16-bit sum.
+// When the segment carries timestamps (tslen), fills TSval and TSecr into ts,
+// the option whose first four bytes (NOP, NOP, kind 8, length 10) the caller
+// has set, stores it after the fixed TCP header and sets *ts_sum to the
+// unfolded sum of its 16-bit words.
 static __always_inline int tcp_template_store_ts(struct xdp_md *ctx, const struct tcp_tx_extra *extra, __u8 *ts, __u32 l4,
-                                                 __u32 *ts_sum)
+                                                 __u32 tslen, __u32 *ts_sum)
 {
+    if (!mixed_has_timestamps || !tslen)
+        return 0;
     put_be32(ts + 4, extra->tsval);
     put_be32(ts + 8, extra->tsecr);
     __u64 sum = 0;
@@ -100,11 +103,11 @@ __noinline int tcp_template_build_ext(struct xdp_md *ctx, const struct tcp_templ
     if (tcp_template_copy_prefix(ctx, t, l4) < 0)
         return -1;
     __u32 payload_sum = 0;
-    if (tcp_template_payload_sum(t, a, extra, &payload_sum) < 0)
+    if (tcp_template_pattern_sum(t, a, extra, &payload_sum) < 0)
         return -1;
     __u8 ts[12] = {1, 1, 8, 10};
     __u32 ts_sum = 0;
-    if (mixed_has_timestamps && tslen && tcp_template_store_ts(ctx, extra, ts, l4, &ts_sum) < 0)
+    if (tcp_template_store_ts(ctx, extra, ts, l4, tslen, &ts_sum) < 0)
         return -1;
     __u8 th[20] = {0};
     __builtin_memcpy(th, t->tcp_header, 20);

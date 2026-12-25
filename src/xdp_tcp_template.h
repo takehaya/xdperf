@@ -4,7 +4,8 @@
 #include "xdp_tcp_encap.h"
 
 // Copies the template's headers in front of the TCP header into the frame, in
-// 8-byte words up to l4 rounded up.
+// 8-byte words up to l4 rounded up, so the last word can reach 7 bytes into the
+// TCP header. The builders run it before they store the IP and TCP headers.
 static __always_inline int tcp_template_copy_prefix(struct xdp_md *ctx, const struct tcp_template *t, __u32 l4)
 {
     __u8 *prefix_data = (void *)(long)ctx->data;
@@ -20,11 +21,14 @@ static __always_inline int tcp_template_copy_prefix(struct xdp_md *ctx, const st
     return 0;
 }
 
-// Writes the inner IP header of a TCP segment of tcp_len bytes at l3. ih (40
-// bytes) holds the template's header while it is patched: the source address
-// override, cleared ECN bits and the length, plus the ID and the header
-// checksum for IPv4. The ID is the next cs->ip_id when the template shares
-// IDs, else a->ip_id, and goes to *selected_ip_id for both IP versions.
+// Writes the inner IP header of a TCP segment of tcp_len bytes at l3, the
+// caller's checked cfg->l3_off (<= 216, so the 40-byte copy stays inside
+// prefix). ih (40 bytes) holds the template's header while it is patched: the
+// source address override, cleared ECN bits and the length, plus the ID and
+// the header checksum for IPv4. The ID is cs->ip_id, post-incremented, when
+// the template shares IDs, else a->ip_id. It goes to *selected_ip_id for both
+// IP versions: an outer IPv4 header takes a shared ID even when the inner
+// header is IPv6.
 static __always_inline int tcp_template_store_ip(struct xdp_md *ctx, const struct tcp_template *t, struct tcp_cpu_state *cs,
                                                  const struct tcp_tx_action *a, const struct tcp_src_ip *sip, __u8 *ih, __u32 l3,
                                                  __u32 tcp_len, __u16 *selected_ip_id)

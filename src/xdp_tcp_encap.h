@@ -88,11 +88,14 @@ static __always_inline int tcp_encap_sum_headers(__u8 *data, void *end, __u32 of
     return 0;
 }
 
-// Zeroes the checksum of each outer UDP header, innermost first, and fills it
-// in for the headers in local checksum offload mode.
-static __always_inline int tcp_encap_udps(__u8 *data, void *end, const struct tcp_template *t, __u32 tcp_len, __u32 inner_pseudo,
-                                          __u32 max_udps, __u32 has_lco)
+// Zeroes the checksum of each outer UDP header and fills it in for the headers
+// in local checksum offload mode. An LCO checksum covers every byte from its
+// UDP header to l4, so the length, entropy and outer IP fixups must be written
+// before this runs.
+static __always_inline int tcp_encap_udp_checksums(__u8 *data, void *end, const struct tcp_template *t, __u32 tcp_len,
+                                                   __u32 inner_pseudo, __u32 max_udps, __u32 has_lco)
 {
+    // Innermost UDP first: outer UDP includes the already final inner checksum.
 #pragma unroll
     for (int i = 3; i >= 0; i--) {
         if (i < max_udps && i < t->udp_count) {
@@ -136,7 +139,8 @@ __noinline int tcp_encap_patch(struct xdp_md *ctx, const struct tcp_template *t,
     void *end = (void *)(long)ctx->data_end;
     if (t->length_count > 8 || t->outer_ip_count > 4 || t->udp_count > 4)
         return -1;
-    // Read each frozen bound once. Repeating volatile loads in an unrolled
+    // Read each frozen bound once, outside the unrolled loop that tests it,
+    // here or in the helper it goes to. Repeating volatile loads in an unrolled
     // loop leaves unnecessary map reads even after verifier pruning.
     const __u32 max_lengths = mixed_max_lengths;
     if (tcp_encap_lengths(data, end, t, tcp_len, max_lengths) < 0)
@@ -160,9 +164,8 @@ __noinline int tcp_encap_patch(struct xdp_md *ctx, const struct tcp_template *t,
     }
     data = (void *)(long)ctx->data;
     end = (void *)(long)ctx->data_end;
-    // Innermost UDP first: outer UDP includes the already final inner checksum.
     const __u32 max_udps = mixed_max_udps;
     const __u32 has_lco = mixed_has_lco;
-    return tcp_encap_udps(data, end, t, tcp_len, inner_pseudo, max_udps, has_lco);
+    return tcp_encap_udp_checksums(data, end, t, tcp_len, inner_pseudo, max_udps, has_lco);
 }
 #endif

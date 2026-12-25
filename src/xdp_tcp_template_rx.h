@@ -21,8 +21,8 @@ static __noinline void tcp_rx_decide_mixed(struct tcp_flow *f, struct tcp_stats 
 // Returns 1 with *idx set to the index of the flow that dport selects (with 2D
 // RX, dport and the inner destination address), or 0 when it selects no flow.
 // *idx may be written in both cases.
-static __always_inline int tcp_rx_mixed_index(const struct tcp_cfg *global, const struct tcp_inner_packet *inner, __u16 dport,
-                                              __u32 *idx)
+static __always_inline int tcp_rx_mixed_resolve_flow(const struct tcp_cfg *global, const struct tcp_inner_packet *inner,
+                                                     __u16 dport, __u32 *idx)
 {
     if (mixed_has_2d_rx) {
         *idx = tcp_rx_resolve_2d(dport, inner->dst[0], inner->dst[1], inner->dst[2], inner->dst[3]);
@@ -40,8 +40,8 @@ static __always_inline int tcp_rx_mixed_index(const struct tcp_cfg *global, cons
 
 // Returns 1 when the segment comes from template t's peer (IP version, source
 // port and address) to flow f's address: the flow's own source IP when it has
-// one, else the template's. Returns 0 otherwise, and when that source IP is
-// missing.
+// one, else the template's. Returns 0 otherwise, including when f->src_ip_id
+// has no tcp_src_ip_map entry.
 static __always_inline int tcp_rx_mixed_tuple_matches(const struct tcp_flow *f, const struct tcp_template *t,
                                                       const struct tcp_inner_packet *inner, const struct tcphdr *th)
 {
@@ -63,14 +63,14 @@ static __always_inline int tcp_rx_mixed_tuple_matches(const struct tcp_flow *f, 
     return 1;
 }
 
-// A SYN-ACK whose TCP header carries options.
 static __always_inline int tcp_rx_synack_has_options(const struct tcp_rx_info *in)
 {
     return (in->flags & (TCPF_SYN | TCPF_ACK)) == (TCPF_SYN | TCPF_ACK) && in->doff > 5;
 }
 
 // Reads the SYN-ACK's window scale and MSS into d->in, then lowers a nonzero
-// MSS by the option bytes each data segment carries, to no less than 1.
+// MSS by the option bytes each data segment carries, to no less than 1. Runs
+// after tcp_parse_timestamp: d->ts.has_timestamp adds the 12 timestamp bytes.
 static __always_inline void tcp_rx_mixed_syn_opts(struct xdp_md *ctx, const struct tcp_template *t, __u32 l4,
                                                   struct tcp_rx_decision *d, const int extended)
 {
@@ -107,9 +107,11 @@ static __always_inline int tcp_rx_mixed_reply(struct xdp_md *ctx, struct tcp_tem
 }
 
 // Tail-calls the packet receiver (mixed_progs slot 3) for a frame with an
-// outer UDP header when the run also receives packets. Returns when it does
-// not.
-static __always_inline void tcp_rx_mixed_to_packet_rx(struct xdp_md *ctx, const struct tcp_inner_packet *inner, const __u32 *zero)
+// outer UDP header when the run also receives packets (mixed_cfg.receive).
+// Returns when it does not tail-call or the tail call fails. Stays
+// __always_inline: mixed_rx.go expects this tail call in tcp_rx_mixed_run.
+static __always_inline void tcp_rx_mixed_tail_call_packet_rx(struct xdp_md *ctx, const struct tcp_inner_packet *inner,
+                                                             const __u32 *zero)
 {
     if (inner->outer_udp) {
         struct mixed_cfg *mix = bpf_map_lookup_elem(&mixed_cfg_map, zero);
@@ -118,6 +120,14 @@ static __always_inline void tcp_rx_mixed_to_packet_rx(struct xdp_md *ctx, const 
     }
 }
 
+// pkg/coreelf/mixed_rx.go patches this function's compiled code at load time
+// and finds its branches by the source line LLVM records for each. Keep
+// "if (!parsed)", the TCP header length check, the tcp_parse_timestamp() test
+// and "if (inner.neighbor)" (in the extended program, the first test after
+// unmatched:) as statements here, text unchanged, comments above them and not
+// after: moved into a helper, even verbatim, a branch takes the caller's line.
+// Keep exactly one bpf_tail_call, inlined here. Object comparison misses a
+// break; go test -run TestMixedRX ./pkg/coreelf/ after make bpf-gen catches it.
 static __always_inline int tcp_rx_mixed_run(struct xdp_md *ctx, const int extended)
 {
     __u32 zero = 0;
@@ -142,7 +152,7 @@ static __always_inline int tcp_rx_mixed_run(struct xdp_md *ctx, const int extend
         goto unmatched;
     __u16 dport = bpf_ntohs(th->dest);
     __u32 idx;
-    if (!tcp_rx_mixed_index(global, &inner, dport, &idx))
+    if (!tcp_rx_mixed_resolve_flow(global, &inner, dport, &idx))
         goto unmatched;
     struct tcp_flow *f = bpf_map_lookup_elem(&tcp_flow_map, &idx);
     if (!f)
@@ -181,7 +191,7 @@ unmatched:
         mixed_rx_unmatched(ctx);
     if (inner.neighbor)
         return XDP_PASS;
-    tcp_rx_mixed_to_packet_rx(ctx, &inner, &zero);
+    tcp_rx_mixed_tail_call_packet_rx(ctx, &inner, &zero);
     return XDP_PASS;
 }
 SEC("xdp")

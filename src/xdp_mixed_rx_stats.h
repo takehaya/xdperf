@@ -29,9 +29,9 @@ static __noinline void mixed_rx_count(__u32 reason)
         st->counts[reason]++;
 }
 
-// Skips the Ethernet header at *offp and up to two VLAN tags. Returns the
-// EtherType that follows them, or -1 when a header runs past limit or starts
-// beyond byte 236.
+// Skips the Ethernet header at *offp and up to two VLAN tags and advances *offp
+// past them. Returns the EtherType that follows them, or -1, leaving *offp
+// unchanged, when a header runs past limit or starts beyond byte 236.
 static __always_inline int mixed_rx_terminal_eth(struct xdp_md *ctx, __u8 *h, __u32 *offp, __u32 limit)
 {
     __u32 off = *offp;
@@ -68,6 +68,11 @@ static __always_inline int mixed_rx_terminal_udp(struct xdp_md *ctx, __u8 *h, __
 
 // Inspect the terminal layer only on the unmatched path. This supplements the
 // TCP walker, which intentionally stops early on ordinary non-TCP traffic.
+//
+// pkg/coreelf/mixed_rx.go copies mixed_rx_unmatched, this function and
+// mixed_rx_count by name, without their callees, into xdp_rx_tcp_mixed_ext.
+// Keep the three __noinline under these names, and new callees
+// __always_inline unless xdp_rx_tcp_mixed_ext already contains them.
 static __noinline int mixed_rx_terminal(struct xdp_md *ctx, const struct tcp_decap_cursor *c)
 {
     __u32 off = c->off, limit = c->limit;
