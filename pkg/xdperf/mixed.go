@@ -198,6 +198,9 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 	if plan.repeat && x.cfg.CountFromDuration && plan.packetWeight == 0 {
 		x.cfg.Count = 0
 	}
+	if err := plan.checkTCPPoll(x.cfg.TCPPollInterval, len(x.cpus)); err != nil {
+		return err
+	}
 	x.tcpVariantBytes, x.tcpExchange, x.mixed = targets, exchange, plan
 	x.warnMixedWorkers()
 	return nil

@@ -151,6 +151,8 @@ struct tcp_cfg {
     __u64 end_ns;
     __u32 target_cps;
     __u32 resp_timeout_ms; // rounds: reset a flow idle this long while waiting (0 = never)
+    __u32 start_burst;     // due starts kept while the worker sleeps (0 or 1 = only the newest)
+    __u32 _start_pad;
     // Ethernet(+VLAN)+IP header template (first l4_off bytes of the frame).
     // Rewritten into every frame: live frames are recycled zero-copy, and a
     // receiver on the same host (veth) may modify the header area in place
@@ -719,7 +721,8 @@ __noinline int tcp_slot_resolve(__u32 slot, __u64 now)
     return -1;
 }
 
-// Burst capacity is one. Expired opportunities are discarded, never caught up.
+// Keeps the newest start_burst opportunities; older ones are discarded. A worker
+// that polls continuously keeps one, so nothing is caught up.
 static __noinline int tcp_start_permit(const struct tcp_cfg *cfg, struct tcp_cpu_state *cs, struct tcp_stats *st, __u64 now)
 {
     if (!cfg->target_cps || !cs->stride || !cfg->slot_count || now < cfg->start_ns ||
@@ -742,9 +745,21 @@ static __noinline int tcp_start_permit(const struct tcp_cfg *cfg, struct tcp_cpu
     if (owned <= cs->start_seen)
         return 0;
     __u64 opportunities = owned - cs->start_seen;
-    cs->start_seen = owned;
-    st->start_opportunities += opportunities;
-    st->start_dropped_late += opportunities - !ended;
+    __u64 kept = cfg->start_burst > 1 ? cfg->start_burst : 1;
+    if (kept > opportunities)
+        kept = opportunities;
+    __u64 late = opportunities - kept;
+    if (ended) {
+        // A sleeping worker cannot send the starts of its last sleep. They are not
+        // opportunities; otherwise nearly every such run would report unmet starts.
+        if (cfg->start_burst <= 1)
+            late = opportunities;
+        cs->start_seen = owned;
+    } else {
+        cs->start_seen += late + 1;
+    }
+    st->start_opportunities += late + !ended;
+    st->start_dropped_late += late;
     return !ended;
 }
 
@@ -764,7 +779,10 @@ static __noinline void tcp_flush_group_permits(__u32 groups, struct tcp_stats *s
 // Scan only CLOSED candidates here; running the full state machine in both scans
 // duplicates verifier paths on older kernels. Its cursor is separate from normal TX.
 // Returns the flow index of the candidate, or -1.
-static __noinline int tcp_start_flow(struct tcp_cpu_state *cs, __u32 first, __u32 count)
+// With keep, a scan that finds only busy slots leaves the start due if there are
+// more slots, so that the next iteration tries those. A port shortage is counted
+// at once: other slots hardly help, and it must not look like a late worker.
+static __noinline int tcp_start_flow(struct tcp_cpu_state *cs, __u32 first, __u32 count, int keep)
 {
     __u32 zero = 0;
     struct tcp_stats *st = bpf_map_lookup_elem(&tcp_stats_map, &zero);
@@ -791,6 +809,11 @@ static __noinline int tcp_start_flow(struct tcp_cpu_state *cs, __u32 first, __u3
         struct tcp_flow *f = bpf_map_lookup_elem(&tcp_flow_map, &key);
         if (f && f->state == TF_CLOSED)
             return flow;
+    }
+    if (keep && !quarantine && count > TCP_TX_SCAN) {
+        cs->start_seen--;
+        st->start_opportunities--;
+        return -1;
     }
     if (quarantine)
         st->start_dropped_quarantine++;
@@ -828,6 +851,11 @@ __noinline int tcp_tx_try_start(__u32 selected_group, __u32 first, __u32 count, 
         p_cfg = &gtmpl->cfg;
         p_cs = gcs;
     }
+    // With a burst the due start waits for the next iteration instead.
+    if (p_cfg->start_burst > 1 && p_cs->service_pending) {
+        p_cs->service_pending = 0;
+        return -1;
+    }
     int permit = tcp_start_permit(p_cfg, p_cs, st, now);
     if (permit && p_cs->service_pending) {
         st->start_dropped_service++;
@@ -837,7 +865,7 @@ __noinline int tcp_tx_try_start(__u32 selected_group, __u32 first, __u32 count, 
     p_cs->service_pending = 0;
     if (!permit)
         return -1;
-    return tcp_start_flow(p_cs, first, count);
+    return tcp_start_flow(p_cs, first, count, p_cfg->start_burst > 1);
 }
 
 __noinline int tcp_tx_note_start(__u32 selected_group)

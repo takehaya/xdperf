@@ -111,8 +111,9 @@ Shorter quarantine values require validation against delayed traffic and the pee
 
 A positive `cps` requires `connections` and rejects `--pps`.
 Workers share the start/end clock and stagger initial SYN opportunities; retransmissions, data and FIN continue independently.
-Each worker can use at most one outstanding opportunity.
-Missed opportunities are discarded without consuming the attempt limit or extending duration; workers never catch up with a burst.
+Missed opportunities are discarded without consuming the attempt limit or extending duration.
+By default each worker can use at most one outstanding opportunity and never catches up with a burst.
+With `--tcp-poll-interval` workers sleep between TX runs to save CPU and send the starts that fell due meanwhile together; `flows` must then be larger, about `cps` × 30 ms for short connections.
 With connection lifetime L and quarantine H in seconds, the sustainable rate is approximately at most `pool_size / (H + L)`.
 
 ```bash
@@ -174,5 +175,5 @@ These runs still write `--summary-json` before they exit non-zero.
 
 With `--pps`, workers run in batches about every 10 ms (less often below 100 pps per worker).
 A flow then waits for the next batch after each response: on veth, the gap between rounds was 8 to 16 ms or more.
-Without `--pps`, the next request follows the response within microseconds at low flow counts.
+Without `--pps` and `--tcp-poll-interval`, the next request follows the response within microseconds at low flow counts.
 See [examples/tcp-exchange](../../examples/tcp-exchange/README.md) for a veth run of every shape.

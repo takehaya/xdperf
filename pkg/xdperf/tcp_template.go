@@ -194,11 +194,13 @@ func (x *Xdperf) initTCPTemplates(fallback *tcpTarget, frame []byte, cfg coreelf
 			c.Connections = group.attempts
 			c.ReuseDelayNs = uint64(group.portReuseDelay)
 			c.TargetCps = group.cps
+			c.StartBurst = tcpStartBurst(group.cps, int(group.slots), len(x.cpus), x.cfg.TCPPollInterval)
 		} else {
 			c.SlotCount = 0
 			c.Connections = 0
 			c.ReuseDelayNs = 0
 			c.TargetCps = 0
+			c.StartBurst = 0
 		}
 		c.WindowSegs, c.RtoNs, c.IpIdShared = uint32(group.window), uint64(group.rto), group.ipIDShared
 		c.CloseByServer, c.UntilFin, c.RespTimeoutMs = group.closeByServer, group.untilFin, group.respTimeoutMs

@@ -167,6 +167,7 @@ func TestParseArgsEnvPrecedence(t *testing.T) {
 		{"otlp-interval", "XDPERF_OTLP_INTERVAL", "5s", "2s", func(c xdperf.Config) any { return c.OTLPInterval }, 10 * time.Second, 5 * time.Second, 2 * time.Second},
 		{"otlp-insecure", "XDPERF_OTLP_INSECURE", "true", "false", func(c xdperf.Config) any { return c.OTLPInsecure }, false, true, false},
 		{"tcp-flow-report", "XDPERF_TCP_FLOW_REPORT", "env.csv", "cli.csv", func(c xdperf.Config) any { return c.TCPFlowReport }, "", "env.csv", "cli.csv"},
+		{"tcp-poll-interval", "XDPERF_TCP_POLL_INTERVAL", "300us", "1ms", func(c xdperf.Config) any { return c.TCPPollInterval }, time.Duration(0), 300 * time.Microsecond, time.Millisecond},
 	}
 	for _, tc := range cases {
 		t.Run(tc.flag, func(t *testing.T) {

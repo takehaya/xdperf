@@ -29,6 +29,7 @@ A required option such as `--device` can be supplied through its environment var
 | `--send`, `-s` | `XDPERF_SEND` | `false` |
 | `--duration`, `-t` | `XDPERF_DURATION` | `10s` |
 | `--tcp-flow-report` | `XDPERF_TCP_FLOW_REPORT` | `flows.csv` |
+| `--tcp-poll-interval` | `XDPERF_TCP_POLL_INTERVAL` | `300us` |
 | `--summary-json` | `XDPERF_SUMMARY_JSON` | `result.json` |
 | `--otlp-interval` | `XDPERF_OTLP_INTERVAL` | `5s` |
 | `--json`, `-j` (`probe`) | `XDPERF_JSON` | `true` |
@@ -228,6 +229,7 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 | Option | Default | Meaning |
 |--------|---------|---------|
 | `--tcp-flow-report` | disabled | CSV path for each TCP flow’s final ledger |
+| `--tcp-poll-interval` | `0` | Sender only: sleep this long between TX runs instead of polling the flows continuously, from 250us per worker to 10ms. Saves CPU at connection rates below the maximum, but every step of a connection may wait this long, and `flows` must be larger, about `cps` × 30 ms for short connections. Requires `cps` in every TCP variant, no packet variants, and `CAP_SYS_ADMIN` |
 | `--tcp-server` | `false` | XDP responder; implies receive-only mode |
 | `--tcp-listen` | `:5201` | Responder address `[ip]:<port\|lo-hi>[,<port\|lo-hi>...]`; omitted IP = any IPv4, `[::]:...` = any IPv6 |
 | `--tcp-max-conns` | `262144` | Responder LRU flow-table size |
@@ -543,7 +545,7 @@ For TCP flow clients, `tcp` contains the final TCP counters, including `flows`, 
 Request/response flows add `rounds_done`, `response_bytes` (bytes received in responses), `response_timeouts`, `short_responses`, and `peer_closed_early`.
 A response timeout fails its flow, and a short response or an early close fails the run; either way the run writes the file and then exits non-zero.
 `tcp.started` counts connections whose first SYN was built; `tcp.flows` is the number of concurrent slots.
-`tcp.target_cps` records the requested connection rate; `tcp.port_reuses` counts successful starts on reused ports.
+`tcp.target_cps` records the requested connection rate and `tcp.poll_interval_us` the value of `--tcp-poll-interval`; `tcp.port_reuses` counts successful starts on reused ports.
 The `tcp.start_dropped_*` counters distinguish late workers, busy owned slots, quarantine waits, the bounded scan limit and service reserved for existing connections.
 `tcp.port_exhausted` remains false: repetition waits for the source-port quarantine instead of stopping on exhaustion.
 `--tcp-flow-report` works with port reuse and 2D multi-source-IP grids by streaming evicted records through a 16 MiB BPF ringbuf (`tcp.ringbuf_drops` reports any ringbuf overflows, which fail the run after writing the CSV and summary JSON).

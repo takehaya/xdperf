@@ -296,6 +296,7 @@ func (x *Xdperf) initTCPMaps(t *tcpTarget, template []byte) error {
 		Connections:    x.mixed.attempts,
 		ReuseDelayNs:   uint64(x.mixed.portReuseDelay),
 		TargetCps:      x.mixed.cps,
+		StartBurst:     tcpStartBurst(x.mixed.cps, x.mixed.flows, len(x.cpus), x.cfg.TCPPollInterval),
 	}
 	if x.mixed.repeat {
 		cfg.SlotCount = uint32(x.mixed.flows)
@@ -617,7 +618,7 @@ func (x *Xdperf) showTCPStats(ctx context.Context, started time.Time) {
 }
 
 // tcpWorker drives xdp_tx_mixed on one CPU until ctx is cancelled.
-func (x *Xdperf) tcpWorker(ctx context.Context, cpu int, prog *ebpf.Program, runOpts *ebpf.RunOptions, interval time.Duration) error {
+func (x *Xdperf) tcpWorker(ctx context.Context, cpu int, prog *ebpf.Program, runOpts *ebpf.RunOptions, interval, sleep time.Duration) error {
 	runtime.LockOSThread()
 	var cpuset unix.CPUSet
 	cpuset.Set(cpu)
@@ -629,16 +630,27 @@ func (x *Xdperf) tcpWorker(ctx context.Context, cpu int, prog *ebpf.Program, run
 		ticker = time.NewTicker(interval)
 		defer ticker.Stop()
 	}
+	if sleep > 0 {
+		// The default slack of 50 us would be a large part of the interval.
+		if err := unix.Prctl(unix.PR_SET_TIMERSLACK, 1, 0, 0, 0); err != nil {
+			x.Logger.Warn("could not lower the timer slack; the TCP poll interval is less exact", zap.Error(err))
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		default:
 		}
-		// Going straight into the next run is not a quiescent state for a
-		// preemptible kernel: grace periods would last 100 ms or more. Passing
-		// through the scheduler is one.
-		_, _, _ = unix.RawSyscall(unix.SYS_SCHED_YIELD, 0, 0, 0)
+		if sleep > 0 {
+			ts := unix.NsecToTimespec(int64(sleep))
+			_ = unix.Nanosleep(&ts, nil) // a signal only starts the run early
+		} else {
+			// Going straight into the next run is not a quiescent state for a
+			// preemptible kernel: grace periods would last 100 ms or more. Passing
+			// through the scheduler is one.
+			_, _, _ = unix.RawSyscall(unix.SYS_SCHED_YIELD, 0, 0, 0)
+		}
 		ret, err := prog.Run(runOpts)
 		if err != nil {
 			return fmt.Errorf("bpf_prog_run failed: %w", err)
@@ -682,11 +694,13 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 		return fmt.Errorf("failed to init TCP maps: %w", err)
 	}
 
+	mss := make([]int, len(x.mixed.groups))
 	for id := uint32(0); id < uint32(len(x.mixed.groups)); id++ {
 		var v coreelf.BpfTcpTemplate
 		if err := x.bpfobjs.TcpTemplateMap.Lookup(id, &v); err != nil {
 			return err
 		}
+		mss[id] = int(v.Cfg.Mss)
 		n := int(v.Cfg.HdrLen) + max(int(v.DataLen)+int(v.Cfg.Mss), int(v.SynLen))
 		if v.Timestamps != 0 {
 			n += 12
@@ -747,6 +761,16 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 		interval = time.Duration(float64(repeat) * float64(time.Second) / ppsPerCPU)
 		if interval < time.Millisecond {
 			interval = time.Millisecond
+		}
+	}
+	sleep := x.cfg.TCPPollInterval
+	if sleep > 0 {
+		if !pinned {
+			return fmt.Errorf("--tcp-poll-interval needs the TX program in the XDP dispatcher: %w", err)
+		}
+		var enough bool
+		if repeat, enough = x.mixed.tcpPollRepeat(mss, len(x.cpus), sleep); !enough {
+			x.Logger.Warn("the cps targets need more frames per wakeup than one TX run may send and may not be reached; shorten --tcp-poll-interval or leave it out", zap.Duration("poll_interval", sleep), zap.Uint32("repeat", repeat))
 		}
 	}
 	// The live frame is one byte longer than the largest segment, so every
@@ -812,13 +836,13 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 		go func(slot, cpu int, p *ebpf.Program) {
 			defer wg.Done()
 			defer p.Close()
-			if err := x.tcpWorker(ctx, cpu, p, runOpts, interval); err != nil {
+			if err := x.tcpWorker(ctx, cpu, p, runOpts, interval, sleep); err != nil {
 				x.Logger.Error("tcp worker failed", zap.Int("cpu", cpu), zap.Int("slot", slot), zap.Error(err))
 				once.Do(func() { firstErr = err; cancel() })
 			}
 		}(k, cpu, p)
 	}
-	x.Logger.Info("TCP stream started", zap.Int("workers", len(x.cpus)), zap.Uint32("repeat", repeat), zap.Uint32("batch_size", runOpts.BatchSize), zap.Duration("interval", interval))
+	x.Logger.Info("TCP stream started", zap.Int("workers", len(x.cpus)), zap.Uint32("repeat", repeat), zap.Uint32("batch_size", runOpts.BatchSize), zap.Duration("interval", interval), zap.Duration("poll_interval", sleep))
 
 	// Completion: mixed count reached, all flows DONE/FAILED/SKIPPED, --duration elapsed (then
 	// drain), or a signal (drain; a second one aborts).
@@ -872,7 +896,8 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 	// Covers the longest retry sequence after drain starts (FIN backoff, or
 	// the FIN_WAIT_2 ACK probes), plus slack.
 	drainTimeout := tcpBackoffSpan*x.tcpRTO() + time.Second
-	drainTimeout += mixedDrainSchedulingGrace(flows, uint64(len(x.cpus)), uint64(repeat), interval)
+	pause := max(interval, sleep)
+	drainTimeout += mixedDrainSchedulingGrace(flows, uint64(len(x.cpus)), uint64(repeat), pause)
 	// Abort: reset every open flow with RST (so the peer does not keep the
 	// connection into the next run), give the workers a moment to send them.
 	aborting := false
@@ -887,15 +912,15 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 		if err := x.updateTCPCfg(func(c *coreelf.BpfTcpCfg) { c.Drain = 1; c.Abort = 1 }); err != nil {
 			x.Logger.Warn("failed to set abort flag", zap.Error(err))
 		}
-		// One RST per TX iteration: with --pps a worker runs `repeat`
-		// iterations every `interval`, and in the worst case one worker
+		// One RST per TX iteration: with --pps or a poll interval a worker runs
+		// `repeat` iterations every `pause`, and in the worst case one worker
 		// owns every flow, so it needs ceil(flows/repeat) runs. One more
 		// run covers an abort that lands right after a run, and the whole
 		// is doubled for slack.
 		grace := tcpAbortGrace
-		if interval > 0 {
+		if pause > 0 {
 			runs := (flows + uint64(repeat) - 1) / uint64(repeat)
-			if need := 2 * time.Duration(runs+1) * interval; need > grace {
+			if need := 2 * time.Duration(runs+1) * pause; need > grace {
 				grace = need
 			}
 		}
@@ -1207,6 +1232,7 @@ func (x *Xdperf) showTCPFinalStats(recs []coreelf.BpfTcpStats) (coreelf.BpfTcpSt
 		x.summary.TCP = &tcpSummary{
 			Flows:                  x.mixed.flows,
 			TargetCPS:              x.mixed.cps,
+			PollIntervalMicros:     uint64(x.cfg.TCPPollInterval / time.Microsecond),
 			CPSUnmet:               unmet,
 			SlotsInUse:             load.InUse,
 			PeakSlotsInUse:         load.Peak,
