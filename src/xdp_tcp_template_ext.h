@@ -3,6 +3,59 @@
 
 #include "xdp_tcp_encap.h"
 #include "xdp_tcp_payload.h"
+#include "xdp_tcp_template.h"
+
+// Sets *payload_sum to the checksum sum of the pattern bytes that the segment
+// carries from extra->stream_offset on. Leaves it unchanged without payload
+// patterns (mixed_has_payload), without payload, or for a pattern of period
+// 0. Returns -1 when the pattern lookup or the sum fails.
+static __always_inline int tcp_template_payload_sum(const struct tcp_template *t, const struct tcp_tx_action *a,
+                                                    const struct tcp_tx_extra *extra, __u32 *payload_sum)
+{
+    if (mixed_has_payload && a->len) {
+        __u32 id = t->payload_id;
+        const struct tcp_payload *p = bpf_map_lookup_elem(&tcp_payload_map, &id);
+        if (!p)
+            return -1;
+        if (p->period) {
+            int result = tcp_payload_sum(a->len, extra->stream_offset, p);
+            if (result < 0)
+                return -1;
+            *payload_sum = result;
+        }
+    }
+    return 0;
+}
+
+// Fills TSval and TSecr into ts, the timestamps option whose first four
+// bytes are set, stores it after the fixed TCP header and sets *ts_sum to
+// its 16-bit sum.
+static __always_inline int tcp_template_store_ts(struct xdp_md *ctx, const struct tcp_tx_extra *extra, __u8 *ts, __u32 l4,
+                                                 __u32 *ts_sum)
+{
+    put_be32(ts + 4, extra->tsval);
+    put_be32(ts + 8, extra->tsecr);
+    __u64 sum = 0;
+    SUM16_BUF(sum, ts, 12);
+    *ts_sum = sum;
+    if (bpf_xdp_store_bytes(ctx, l4 + 20, ts, 12) < 0)
+        return -1;
+    return 0;
+}
+
+// Copies len bytes of the template's options to op in 4-byte words.
+static __always_inline int tcp_template_copy_option_words(__u8 *op, void *end, const __u8 *options, __u32 len)
+{
+#pragma unroll
+    for (int i = 0; i < 40; i += 4) {
+        if (i < len) {
+            if ((void *)(op + i + 4) > end)
+                return -1;
+            __builtin_memcpy(op + i, options + i, 4);
+        }
+    }
+    return 0;
+}
 
 // Build mixed TCP frames with optional timestamps and payload patterns.
 __noinline int tcp_template_build_ext(struct xdp_md *ctx, const struct tcp_template *t, struct tcp_cpu_state *cs,
@@ -44,40 +97,15 @@ __noinline int tcp_template_build_ext(struct xdp_md *ctx, const struct tcp_templ
     if (target != l4 + 20 && bpf_xdp_adjust_tail(ctx, (int)(opts + a->len)) < 0)
         return -1;
 
-    __u8 *prefix_data = (void *)(long)ctx->data;
-    void *prefix_end = (void *)(long)ctx->data_end;
-#pragma unroll
-    for (int i = 0; i < 256; i += 8) {
-        if (i < l4) {
-            if ((void *)(prefix_data + i + 8) > prefix_end)
-                return -1;
-            __builtin_memcpy(prefix_data + i, t->prefix + i, 8);
-        }
-    }
+    if (tcp_template_copy_prefix(ctx, t, l4) < 0)
+        return -1;
     __u32 payload_sum = 0;
-    if (mixed_has_payload && a->len) {
-        __u32 id = t->payload_id;
-        const struct tcp_payload *p = bpf_map_lookup_elem(&tcp_payload_map, &id);
-        if (!p)
-            return -1;
-        if (p->period) {
-            int result = tcp_payload_sum(a->len, extra->stream_offset, p);
-            if (result < 0)
-                return -1;
-            payload_sum = result;
-        }
-    }
+    if (tcp_template_payload_sum(t, a, extra, &payload_sum) < 0)
+        return -1;
     __u8 ts[12] = {1, 1, 8, 10};
     __u32 ts_sum = 0;
-    if (mixed_has_timestamps && tslen) {
-        put_be32(ts + 4, extra->tsval);
-        put_be32(ts + 8, extra->tsecr);
-        __u64 sum = 0;
-        SUM16_BUF(sum, ts, 12);
-        ts_sum = sum;
-        if (bpf_xdp_store_bytes(ctx, l4 + 20, ts, 12) < 0)
-            return -1;
-    }
+    if (mixed_has_timestamps && tslen && tcp_template_store_ts(ctx, extra, ts, l4, &ts_sum) < 0)
+        return -1;
     __u8 th[20] = {0};
     __builtin_memcpy(th, t->tcp_header, 20);
     const __u8 *options = (a->flags & TCPF_SYN) ? t->syn_options : t->data_options;
@@ -103,43 +131,10 @@ __noinline int tcp_template_build_ext(struct xdp_md *ctx, const struct tcp_templ
     asm volatile("" : "+r"(option_offset));
     option_offset &= 511;
     __u8 *op = data + option_offset;
-#pragma unroll
-    for (int i = 0; i < 40; i += 4) {
-        if (i < staticopts) {
-            if ((void *)(op + i + 4) > end)
-                return -1;
-            __builtin_memcpy(op + i, options + i, 4);
-        }
-    }
-    // Variable offsets address the map, never a stack array.
+    if (tcp_template_copy_option_words(op, end, options, staticopts) < 0)
+        return -1;
     __u8 ih[40];
-    __u32 ip_offset = l3;
-    asm volatile("" : "+r"(ip_offset));
-    ip_offset &= 255;
-    __builtin_memcpy(ih, t->prefix + ip_offset, 40);
-    __u16 ip_id = cfg->ip_id_shared ? (__u16)cs->ip_id++ : a->ip_id;
-    extra->ip_id = ip_id;
-    if (cfg->ip_version == 4) {
-        if (sip)
-            __builtin_memcpy(ih + 12, &sip->addr[0], 4);
-        ih[1] &= 0xfc;
-        put_be16(ih + 2, 20 + tcp_len);
-        put_be16(ih + 4, ip_id);
-        ih[10] = ih[11] = 0;
-        __u64 isum = 0;
-        SUM16_BUF(isum, ih, 20);
-        put_be16(ih + 10, tcp_csum_fold(isum));
-        if (bpf_xdp_store_bytes(ctx, l3, ih, 20) < 0)
-            return -1;
-    } else {
-        if (sip)
-            __builtin_memcpy(ih + 8, sip->addr, 16);
-        ih[1] &= 0xcf;
-        put_be16(ih + 4, tcp_len);
-        if (bpf_xdp_store_bytes(ctx, l3, ih, 40) < 0)
-            return -1;
-    }
-    return 0;
+    return tcp_template_store_ip(ctx, t, cs, a, sip, ih, l3, tcp_len, &extra->ip_id);
 }
 
 // Run envelope fixups after releasing the builder's stack frame. Keep the
