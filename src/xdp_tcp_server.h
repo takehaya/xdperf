@@ -808,90 +808,61 @@ __noinline int tcp_srv_outer_udp6_lco(struct xdp_md *ctx, __u32 outer_udp_off, _
     return 0;
 }
 
-// Rewrites the inner IP + TCP headers in place using tcp_srv_reply_map[0]
-// (adjust_tail -> inner IP swap/len/csum -> inner TCP 20/28/32/40B header).
-// Global function using per-CPU scratch buffer to keep cumulative stack small.
-__noinline int tcp_srv_reply_inner(struct xdp_md *ctx)
+static __always_inline __u32 tcp_srv_opt_len(__u8 opt_kind)
 {
-    __u32 zero = 0;
-    struct tcp_srv_reply *r = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
-    if (!r)
-        return -1;
-
-    __u32 l3_off = r->l3_off;
-    __u8 ip_version = r->ip_version;
-    __u8 opt_kind = r->opt_kind;
-    if (l3_off > TCP_SRV_MAX_L3_OFF || (ip_version != 4 && ip_version != 6) || opt_kind > TCP_SRV_OPT_SYN_TS)
-        return -1;
-
-    __u32 opt_len = 0;
     if (opt_kind == TCP_SRV_OPT_SYN)
-        opt_len = TCP_SYN_OPT_LEN;
-    else if (opt_kind == TCP_SRV_OPT_TS)
-        opt_len = TCP_TS_OPT_LEN;
-    else if (opt_kind == TCP_SRV_OPT_SYN_TS)
-        opt_len = TCP_SYN_OPT_LEN + TCP_TS_OPT_LEN;
+        return TCP_SYN_OPT_LEN;
+    if (opt_kind == TCP_SRV_OPT_TS)
+        return TCP_TS_OPT_LEN;
+    if (opt_kind == TCP_SRV_OPT_SYN_TS)
+        return TCP_SYN_OPT_LEN + TCP_TS_OPT_LEN;
+    return 0;
+}
 
-    __u32 tcp_len = TCP_HDR_LEN + opt_len;
-    __u32 inner_ip_hdr = (ip_version == 4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr));
-    __u32 l4_off = l3_off + inner_ip_hdr;
-    if (l4_off > TCP_SRV_MAX_L4_OFF)
+// Swaps the addresses of the IPv4 header at off and sets its total length to
+// len, its TTL to 64 and a fresh checksum. The rewritten header stays in
+// r->scratch[0..19] (swap temp [44..47]). scratch[40..43] is left alone
+// (tcp_srv_reply_inner keeps the received ports there).
+static __always_inline int tcp_srv_swap_ip4(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 off, __u32 len)
+{
+    if (bpf_xdp_load_bytes(ctx, off, r->scratch, 20) < 0)
         return -1;
-    __u32 hdr_len = l4_off + tcp_len;
-
-    // Ports first into scratch[40..43]: the frame is truncated below, but TCP survives.
-    if (bpf_xdp_load_bytes(ctx, l4_off, r->scratch + 40, 4) < 0)
+    __builtin_memcpy(r->scratch + 44, r->scratch + 12, 4);
+    __builtin_memcpy(r->scratch + 12, r->scratch + 16, 4);
+    __builtin_memcpy(r->scratch + 16, r->scratch + 44, 4);
+    put_be16(r->scratch + 2, len);
+    r->scratch[8] = 64; // TTL
+    r->scratch[10] = r->scratch[11] = 0;
+    __u64 isum = 0;
+    SUM16_BUF(isum, r->scratch, 20);
+    put_be16(r->scratch + 10, tcp_csum_fold(isum));
+    if (bpf_xdp_store_bytes(ctx, off, r->scratch, 20) < 0)
         return -1;
+    return 0;
+}
 
-    void *data = (void *)(long)ctx->data;
-    void *data_end = (void *)(long)ctx->data_end;
-    __u32 cur_len = data_end - data;
-    if (cur_len != hdr_len) {
-        if (bpf_xdp_adjust_tail(ctx, (int)hdr_len - (int)cur_len) < 0)
-            return -1;
-    }
+// Swaps the addresses of the IPv6 header at off and sets its payload length
+// to len and its hop limit to 64. The rewritten header stays in
+// r->scratch[0..39] (swap temp [44..59]). scratch[40..43] is left alone
+// (tcp_srv_reply_inner keeps the received ports there).
+static __always_inline int tcp_srv_swap_ip6(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 off, __u32 len)
+{
+    if (bpf_xdp_load_bytes(ctx, off, r->scratch, 40) < 0)
+        return -1;
+    __builtin_memcpy(r->scratch + 44, r->scratch + 8, 16);
+    __builtin_memcpy(r->scratch + 8, r->scratch + 24, 16);
+    __builtin_memcpy(r->scratch + 24, r->scratch + 44, 16);
+    put_be16(r->scratch + 4, len);
+    r->scratch[7] = 64; // hop_limit
+    if (bpf_xdp_store_bytes(ctx, off, r->scratch, 40) < 0)
+        return -1;
+    return 0;
+}
 
-    // Rewrite inner IP header in scratch[0..39] and compute inner TCP pseudo-header sum.
-    __u64 inner_pseudo = 0;
-    if (ip_version == 4) {
-        if (bpf_xdp_load_bytes(ctx, l3_off, r->scratch, 20) < 0)
-            return -1;
-        __builtin_memcpy(r->scratch + 44, r->scratch + 12, 4);
-        __builtin_memcpy(r->scratch + 12, r->scratch + 16, 4);
-        __builtin_memcpy(r->scratch + 16, r->scratch + 44, 4);
-        put_be16(r->scratch + 2, sizeof(struct iphdr) + tcp_len);
-        r->scratch[8] = 64; // TTL
-        r->scratch[10] = r->scratch[11] = 0;
-        __u64 isum = 0;
-        SUM16_BUF(isum, r->scratch, 20);
-        put_be16(r->scratch + 10, tcp_csum_fold(isum));
-        SUM16_BUF(inner_pseudo, r->scratch + 12, 8);
-        if (bpf_xdp_store_bytes(ctx, l3_off, r->scratch, 20) < 0)
-            return -1;
-    } else {
-        if (bpf_xdp_load_bytes(ctx, l3_off, r->scratch, 40) < 0)
-            return -1;
-        __builtin_memcpy(r->scratch + 44, r->scratch + 8, 16);
-        __builtin_memcpy(r->scratch + 8, r->scratch + 24, 16);
-        __builtin_memcpy(r->scratch + 24, r->scratch + 44, 16);
-        put_be16(r->scratch + 4, tcp_len);
-        r->scratch[7] = 64; // hop_limit
-        SUM16_BUF(inner_pseudo, r->scratch + 8, 32);
-        if (bpf_xdp_store_bytes(ctx, l3_off, r->scratch, 40) < 0)
-            return -1;
-    }
-
-    __u64 tsum = inner_pseudo + IPPROTO_TCP + tcp_len;
-    __builtin_memset(r->scratch, 0, 40);
-    r->scratch[0] = r->scratch[42]; // source <- received destination
-    r->scratch[1] = r->scratch[43];
-    r->scratch[2] = r->scratch[40];
-    r->scratch[3] = r->scratch[41];
-    put_be32(r->scratch + 4, r->seq);
-    put_be32(r->scratch + 8, r->ack);
-    r->scratch[12] = (__u8)((tcp_len / 4) << 4);
-    r->scratch[13] = r->flags;
-    put_be16(r->scratch + 14, 65535);
+// Writes the options of opt_kind into r->scratch[20..39]: MSS and window
+// scale (or four NOPs) for a SYN-ACK, then Timestamps.
+static __always_inline void tcp_srv_reply_opts(struct tcp_srv_reply *r, __u8 opt_kind)
+{
     if (opt_kind == TCP_SRV_OPT_SYN || opt_kind == TCP_SRV_OPT_SYN_TS) {
         r->scratch[20] = 2; // MSS
         r->scratch[21] = 4;
@@ -923,19 +894,83 @@ __noinline int tcp_srv_reply_inner(struct xdp_md *ctx)
         put_be32(r->scratch + 32, r->tsval);
         put_be32(r->scratch + 36, r->tsecr);
     }
+}
+
+// Stores the TCP header of opt_kind's length, staged in r->scratch, at l4_off.
+static __always_inline long tcp_srv_store_tcp(struct xdp_md *ctx, struct tcp_srv_reply *r, __u32 l4_off, __u8 opt_kind)
+{
+    if (opt_kind == TCP_SRV_OPT_SYN_TS)
+        return bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 40);
+    if (opt_kind == TCP_SRV_OPT_TS)
+        return bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 32);
+    if (opt_kind == TCP_SRV_OPT_SYN)
+        return bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 28);
+    return bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 20);
+}
+
+// Rewrites the inner IP + TCP headers in place using tcp_srv_reply_map[0]
+// (adjust_tail -> inner IP swap/len/csum -> inner TCP 20/28/32/40B header).
+// Global function using per-CPU scratch buffer to keep cumulative stack small.
+__noinline int tcp_srv_reply_inner(struct xdp_md *ctx)
+{
+    __u32 zero = 0;
+    struct tcp_srv_reply *r = bpf_map_lookup_elem(&tcp_srv_reply_map, &zero);
+    if (!r)
+        return -1;
+
+    __u32 l3_off = r->l3_off;
+    __u8 ip_version = r->ip_version;
+    __u8 opt_kind = r->opt_kind;
+    if (l3_off > TCP_SRV_MAX_L3_OFF || (ip_version != 4 && ip_version != 6) || opt_kind > TCP_SRV_OPT_SYN_TS)
+        return -1;
+
+    __u32 tcp_len = TCP_HDR_LEN + tcp_srv_opt_len(opt_kind);
+    __u32 inner_ip_hdr = (ip_version == 4 ? sizeof(struct iphdr) : sizeof(struct ipv6hdr));
+    __u32 l4_off = l3_off + inner_ip_hdr;
+    if (l4_off > TCP_SRV_MAX_L4_OFF)
+        return -1;
+    __u32 hdr_len = l4_off + tcp_len;
+
+    // Ports first into scratch[40..43]: the frame is truncated below, but TCP survives.
+    if (bpf_xdp_load_bytes(ctx, l4_off, r->scratch + 40, 4) < 0)
+        return -1;
+
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    __u32 cur_len = data_end - data;
+    if (cur_len != hdr_len) {
+        if (bpf_xdp_adjust_tail(ctx, (int)hdr_len - (int)cur_len) < 0)
+            return -1;
+    }
+
+    // Rewrite inner IP header in scratch[0..39] and compute inner TCP pseudo-header sum.
+    __u64 inner_pseudo = 0;
+    if (ip_version == 4) {
+        if (tcp_srv_swap_ip4(ctx, r, l3_off, sizeof(struct iphdr) + tcp_len) < 0)
+            return -1;
+        SUM16_BUF(inner_pseudo, r->scratch + 12, 8);
+    } else {
+        if (tcp_srv_swap_ip6(ctx, r, l3_off, tcp_len) < 0)
+            return -1;
+        SUM16_BUF(inner_pseudo, r->scratch + 8, 32);
+    }
+
+    __u64 tsum = inner_pseudo + IPPROTO_TCP + tcp_len;
+    __builtin_memset(r->scratch, 0, 40);
+    r->scratch[0] = r->scratch[42]; // source <- received destination
+    r->scratch[1] = r->scratch[43];
+    r->scratch[2] = r->scratch[40];
+    r->scratch[3] = r->scratch[41];
+    put_be32(r->scratch + 4, r->seq);
+    put_be32(r->scratch + 8, r->ack);
+    r->scratch[12] = (__u8)((tcp_len / 4) << 4);
+    r->scratch[13] = r->flags;
+    put_be16(r->scratch + 14, 65535);
+    tcp_srv_reply_opts(r, opt_kind);
     SUM16_BUF(tsum, r->scratch, 40); // unused trailing bytes are zero
     put_be16(r->scratch + 16, tcp_csum_fold(tsum));
 
-    long store_err;
-    if (opt_kind == TCP_SRV_OPT_SYN_TS)
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 40);
-    else if (opt_kind == TCP_SRV_OPT_TS)
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 32);
-    else if (opt_kind == TCP_SRV_OPT_SYN)
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 28);
-    else
-        store_err = bpf_xdp_store_bytes(ctx, l4_off, r->scratch, 20);
-    if (store_err < 0)
+    if (tcp_srv_store_tcp(ctx, r, l4_off, opt_kind) < 0)
         return -1;
 
     r->inner_pseudo = inner_pseudo;
