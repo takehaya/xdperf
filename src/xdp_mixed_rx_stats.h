@@ -29,27 +29,60 @@ static __noinline void mixed_rx_count(__u32 reason)
         st->counts[reason]++;
 }
 
+// Skips the Ethernet header at *offp and up to two VLAN tags and advances *offp
+// past them. Returns the EtherType that follows them, or -1, leaving *offp
+// unchanged, when a header runs past limit or starts beyond byte 236.
+static __always_inline int mixed_rx_terminal_eth(struct xdp_md *ctx, __u8 *h, __u32 *offp, __u32 limit)
+{
+    __u32 off = *offp;
+    if (off > 236 || off + 14 > limit || bpf_xdp_load_bytes(ctx, off, h, 14) < 0)
+        return -1;
+    __u16 proto = ((__u16)h[12] << 8) | h[13];
+    off += 14;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        if (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
+            if (off > 236 || off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
+                return -1;
+            proto = ((__u16)h[2] << 8) | h[3];
+            off += 4;
+        }
+    }
+    *offp = off;
+    return proto;
+}
+
+// Classifies the UDP datagram at off: MIXED_RX_OTHER when its header and
+// length fit in the IP payload and its destination port is not a tunnel port
+// (VXLAN, GENEVE, GTP-U), else MIXED_RX_PARSE_FAILED.
+static __always_inline int mixed_rx_terminal_udp(struct xdp_md *ctx, __u8 *h, __u32 off, __u32 ip_end)
+{
+    if (off <= 228 && off + 8 <= ip_end && bpf_xdp_load_bytes(ctx, off, h, 8) == 0) {
+        __u32 udp_end = off + (((__u16)h[4] << 8) | h[5]);
+        __u16 port = ((__u16)h[2] << 8) | h[3];
+        if (udp_end >= off + 8 && udp_end <= ip_end && port != 4789 && port != 6081 && port != 2152)
+            return MIXED_RX_OTHER;
+    }
+    return MIXED_RX_PARSE_FAILED;
+}
+
 // Inspect the terminal layer only on the unmatched path. This supplements the
 // TCP walker, which intentionally stops early on ordinary non-TCP traffic.
+//
+// pkg/coreelf/mixed_rx.go copies mixed_rx_unmatched, this function and
+// mixed_rx_count by name, without their callees, into xdp_rx_tcp_mixed_ext.
+// Keep the three __noinline under these names, and new callees
+// __always_inline unless xdp_rx_tcp_mixed_ext already contains them.
 static __noinline int mixed_rx_terminal(struct xdp_md *ctx, const struct tcp_decap_cursor *c)
 {
     __u32 off = c->off, limit = c->limit;
     __u16 proto = c->proto;
     __u8 h[40];
     if (proto == 0x6558) {
-        if (off > 236 || off + 14 > limit || bpf_xdp_load_bytes(ctx, off, h, 14) < 0)
+        int ethertype = mixed_rx_terminal_eth(ctx, h, &off, limit);
+        if (ethertype < 0)
             return MIXED_RX_PARSE_FAILED;
-        proto = ((__u16)h[12] << 8) | h[13];
-        off += 14;
-#pragma unroll
-        for (int i = 0; i < 2; i++) {
-            if (proto == ETH_P_8021Q || proto == ETH_P_8021AD) {
-                if (off > 236 || off + 4 > limit || bpf_xdp_load_bytes(ctx, off, h, 4) < 0)
-                    return MIXED_RX_PARSE_FAILED;
-                proto = ((__u16)h[2] << 8) | h[3];
-                off += 4;
-            }
-        }
+        proto = ethertype;
     }
     if (proto == ETH_P_MPLS_UC || proto == ETH_P_MPLS_MC) {
         int mpls_end = tcp_mpls_end(ctx, off, limit);
@@ -64,19 +97,22 @@ static __noinline int mixed_rx_terminal(struct xdp_md *ctx, const struct tcp_dec
     __u32 ip_end;
     if (off > 216)
         return MIXED_RX_PARSE_FAILED;
-    if (proto == ETH_P_IP) {
+    switch (proto) {
+    case ETH_P_IP:
         if (off + 20 > limit || bpf_xdp_load_bytes(ctx, off, h, 20) < 0 || h[0] != 0x45 || (h[6] & 0x3f) || h[7])
             return MIXED_RX_PARSE_FAILED;
         next = h[9];
         ip_end = off + (((__u16)h[2] << 8) | h[3]);
         off += 20;
-    } else if (proto == ETH_P_IPV6) {
+        break;
+    case ETH_P_IPV6:
         if (off + 40 > limit || bpf_xdp_load_bytes(ctx, off, h, 40) < 0 || h[0] >> 4 != 6)
             return MIXED_RX_PARSE_FAILED;
         next = h[6];
         ip_end = off + 40 + (((__u16)h[4] << 8) | h[5]);
         off += 40;
-    } else {
+        break;
+    default:
         return MIXED_RX_PARSE_FAILED;
     }
     if (ip_end < off || ip_end > limit)
@@ -86,12 +122,8 @@ static __noinline int mixed_rx_terminal(struct xdp_md *ctx, const struct tcp_dec
         return MIXED_RX_NEIGHBOR;
     if (next == IPPROTO_ICMP || next == IPPROTO_ICMPV6)
         return MIXED_RX_OTHER;
-    if (next == IPPROTO_UDP && off <= 228 && off + 8 <= ip_end && bpf_xdp_load_bytes(ctx, off, h, 8) == 0) {
-        __u32 udp_end = off + (((__u16)h[4] << 8) | h[5]);
-        __u16 port = ((__u16)h[2] << 8) | h[3];
-        if (udp_end >= off + 8 && udp_end <= ip_end && port != 4789 && port != 6081 && port != 2152)
-            return MIXED_RX_OTHER;
-    }
+    if (next == IPPROTO_UDP)
+        return mixed_rx_terminal_udp(ctx, h, off, ip_end);
     return MIXED_RX_PARSE_FAILED;
 }
 
