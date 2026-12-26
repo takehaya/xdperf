@@ -107,11 +107,15 @@ complexity: ## Check cognitive and cyclomatic complexity of Go and C functions (
 lint: ## Run lefthook, fmt and lint for this project.
 	lefthook run pre-commit --all-files
 
+# Feed NUL-separated paths on stdin because --file takes one path per flag and
+# --files-from-stdin splits on NUL. Exclude deleted paths (--diff-filter=d) so
+# tools are not invoked on missing files.
 .PHONY: lint-ci
 lint-ci: ## Run lefthook for CI
-	FILES="$$(git diff --name-only $(DIFF_FROM_BRANCH_NAME) HEAD | tr '\n' ' ')"; \
+	FILES="$$(git diff --name-only --diff-filter=d $(DIFF_FROM_BRANCH_NAME) HEAD)" && \
 	if [ -n "$$FILES" ]; then \
-		lefthook run pre-commit --file $$FILES; \
+		git diff --name-only -z --diff-filter=d $(DIFF_FROM_BRANCH_NAME) HEAD \
+			| lefthook run pre-commit --files-from-stdin; \
 	fi
 
 .PHONY: nilaway

@@ -68,10 +68,13 @@ jobs:
       - name: Run lefthook (push)
         if: github.event_name == 'push'
         run: |
-          # Get changed files and pass them as arguments
-          FILES=$(git diff --name-only "${{ github.event.before }}" HEAD | tr '\n' ' ')
+          # Feed NUL-separated paths on stdin because --file takes one path per
+          # flag and --files-from-stdin splits on NUL. Exclude deleted paths
+          # (--diff-filter=d) so tools are not invoked on missing files.
+          FILES="$(git diff --name-only --diff-filter=d "${{ github.event.before }}" HEAD)"
           if [[ -n "$FILES" ]]; then
-            lefthook run pre-commit --file $FILES
+            git diff --name-only -z --diff-filter=d "${{ github.event.before }}" HEAD \
+              | lefthook run pre-commit --files-from-stdin
           fi
 
       - name: Run lefthook (pull_request)
