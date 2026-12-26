@@ -109,13 +109,13 @@ lint: ## Run lefthook, fmt and lint for this project.
 
 # Feed NUL-separated paths on stdin because --file takes one path per flag and
 # --files-from-stdin splits on NUL. Exclude deleted paths (--diff-filter=d) so
-# tools are not invoked on missing files.
+# tools are not invoked on missing files, and fail if fixers modify files.
 .PHONY: lint-ci
 lint-ci: ## Run lefthook for CI
 	FILES="$$(git diff --name-only --diff-filter=d $(DIFF_FROM_BRANCH_NAME) HEAD)" && \
 	if [ -n "$$FILES" ]; then \
 		git diff --name-only -z --diff-filter=d $(DIFF_FROM_BRANCH_NAME) HEAD \
-			| lefthook run pre-commit --files-from-stdin; \
+			| lefthook run pre-commit --files-from-stdin --fail-on-changes; \
 	fi
 
 .PHONY: nilaway
