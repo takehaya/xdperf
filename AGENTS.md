@@ -18,6 +18,7 @@ make test               # 全テスト実行: go test -v -exec sudo -race ./...
 make test-runnable      # バイナリがパニックせず初期化できることを検証
 make examples           # vethベースのend-to-end exampleシナリオを一括実行 (examples/, sudo必要)
 make lint               # lefthookによるpre-commitチェック (golangci-lint, clang-format, yamllint等)
+make complexity         # cccc で Go と C の関数ごとの認知的複雑度と循環的複雑度を検査 (上限は cccc.toml で 30)
 make packetdefs-gen     # C共有ヘッダからguest用のGo型、定数、codecを再生成 (LLVM 22)
 make packetdefs-check   # 生成物の差分確認 (作業ファイルは変更しない)
 make packetdefs-test    # 再生成確認とGo/TinyGo fixture、guest、VXLANの検証
@@ -148,6 +149,7 @@ WASMプラグインがパケットテンプレートを生成。`plugins/`にリ
 - **コミットメッセージ:** Conventional Commits準拠 (feat/fix/docs/chore/perf等)
 - **Go:** lefthook経由のgolangci-lint
 - **C/Hファイル:** clang-formatで整形
+- **複雑度:** Go と C の関数は、認知的複雑度と循環的複雑度をどちらも 30 以下に保つ (cccc、設定は `cccc.toml`、pre-commit フックと CI の lint ジョブで検査)。超えたら上限を上げず、処理の段階や場合ごとに関数を分ける。テストと bpf2go の生成物は対象外。
 - **設定:** CLIフラグと `XDPERF_` 環境変数に対応。環境変数名はフラグの正式名を大文字にし、ハイフンをアンダースコアへ置き換える (例: `--tcp-flow-report` → `XDPERF_TCP_FLOW_REPORT`)。優先順位は CLIフラグ > 環境変数 > 既定値。ロガー専用の `XDPERF_LOGGERCONFIG_*` は `envconfig` で読み込む。詳細は [docs/cli.md](docs/cli.md#environment-variables) を参照。
 - **Goバージョン:** 1.25.5 (go.modで指定)
 

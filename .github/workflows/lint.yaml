@@ -84,6 +84,12 @@ jobs:
           fi
           make lint-ci DIFF_FROM_BRANCH_NAME=origin/$BASE_BRANCH
 
+      # lefthook checks only the changed Go and C files. Check every function,
+      # also when only cccc.toml or the pinned cccc version changed.
+      - name: Check complexity (cccc)
+        if: ${{ !cancelled() }}
+        run: make complexity
+
       - name: Check modified files
         if: failure()
         run: |

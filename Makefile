@@ -95,6 +95,14 @@ bpf-gen: ## generate ebpf code and object files
 install-lint-tools: ## install lint tools
 	./scripts/install_lint_tools.sh
 
+.PHONY: complexity
+complexity: ## Check cognitive and cyclomatic complexity of Go and C functions (cccc.toml)
+	@cccc --violations .; rc=$$?; \
+	if [ $$rc -eq 1 ]; then \
+		echo "Split the functions above into smaller ones; do not raise the limits in cccc.toml." >&2; \
+	fi; \
+	exit $$rc
+
 .PHONY: lint
 lint: ## Run lefthook, fmt and lint for this project.
 	lefthook run pre-commit --all-files
