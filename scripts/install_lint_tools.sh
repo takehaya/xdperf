@@ -45,6 +45,9 @@ install_tool "buf" "curl -sSL https://github.com/bufbuild/buf/releases/latest/do
 # /v2 module path at a fixed version so CI matches the committed config.
 install_tool "golangci-lint" "go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4"
 
+# cccc (complexity limits in cccc.toml), pinned with its sha256
+"${SCRIPT_DIR}/install_cccc.sh"
+
 # taplo (TOML linter)
 install_tool "taplo" "curl -fsSL https://github.com/tamasfe/taplo/releases/latest/download/taplo-linux-x86_64.gz | gzip -d - | install -m 755 /dev/stdin ~/.local/bin/taplo"
 

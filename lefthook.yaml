@@ -73,6 +73,13 @@ pre-commit:
       glob: "**/*.{c,h,cc,cpp}"
       run: clang-format -i {staged_files}
 
+    # The limits and the excluded paths are in cccc.toml.
+    cccc:
+      glob:
+        - "**/*.go"
+        - "**/*.{c,h}"
+      run: cccc --violations {staged_files}
+
 commit-msg:
   commands:
     msg-check:
