@@ -17,20 +17,17 @@ WebAssembly plugins describe the traffic, from plain UDP to tunnels and real TCP
 
 <div class="guide-grid">
 
-- <i class="fa fa-exchange" aria-hidden="true"></i> [Send TCP streams](../ja/tcp_stream.md)\
-  Open TCP connections from XDP with `tcpflow.go` and answer them with the XDP responder (in Japanese).
-- <i class="fa fa-random" aria-hidden="true"></i> [Mix packets and TCP flows](../ja/mixed_variants.md)\
-  Send UDP packets and TCP flows in one run with `mixed.go` (in Japanese).
-- <i class="fa fa-line-chart" aria-hidden="true"></i> [Export metrics over OTLP](../cli.md#--otlp-endpoint----otlp-interval----otlp-insecure----otlp-attributes)\
+- <i class="fa fa-exchange" aria-hidden="true"></i> [Send TCP streams](tcp_stream.md)\
+  Open TCP connections from XDP with `tcpflow.go` and answer them with the XDP responder.
+- <i class="fa fa-random" aria-hidden="true"></i> [Mix packets and TCP flows](mixed_variants.md)\
+  Send UDP packets and TCP flows in one run with `mixed.go`.
+- <i class="fa fa-line-chart" aria-hidden="true"></i> [Export metrics over OTLP](otlp_metrics.md)\
   Push TX and RX statistics to an OpenTelemetry Collector during a run.
-- <i class="fa fa-tachometer" aria-hidden="true"></i> [Compare veth and netkit](benchmarks/netkit-and-veth-io/README.md)\
-  See how XDPerf compares with seven other ways to send packets, and which test topology to use.
+- <i class="fa fa-tachometer" aria-hidden="true"></i> [Measure performance on real NICs](benchmark_realnic.md)\
+  One-way and round-trip throughput measured on 100G NICs, and the steps to repeat the measurement.
 
 </div>
 </div>
-
-Most guides are written in Japanese.
-A page without an English version links to the Japanese page.
 
 ## Install
 
@@ -79,32 +76,32 @@ To write a plugin, see the [plugin development guide](../../plugins/README.md).
 ### Usage
 
 - [CLI options reference](../cli.md)
-- [TCP stream transmission](../ja/tcp_stream.md) (Japanese)
-- [Mixing packets and TCP flows](../ja/mixed_variants.md) (Japanese)
-- [OTLP metrics](../ja/otlp_metrics.md) (Japanese)
-- [Troubleshooting and performance tuning](../ja/tips.md) (Japanese)
+- [TCP stream transmission](tcp_stream.md)
+- [Mixing packets and TCP flows](mixed_variants.md)
+- [OTLP metrics](otlp_metrics.md)
+- [Troubleshooting and performance tuning](tips.md)
 
 ### Design
 
-- [Layout of the eBPF/XDP programs](../ja/src_architecture.md) (Japanese)
-- [XDP TCP stream mode](../ja/design_xdp_tcp.md) (Japanese)
-- [Mixed packet and TCP variants](../ja/design_mixed_variants.md) (Japanese)
-- [TCP flow templates and encapsulation](../ja/design_tcp_flow_template.md) (Japanese)
-- [Faster mixed-mode startup](../ja/design_mixed_startup.md) (Japanese)
-- [Go definitions generated from shared C headers](../ja/design_c_to_go_shared_defs.md) (Japanese)
+- [Layout of the eBPF/XDP programs](src_architecture.md)
+- [XDP TCP stream mode](design_xdp_tcp.md)
+- [Mixed packet and TCP variants](design_mixed_variants.md)
+- [TCP flow templates and encapsulation](design_tcp_flow_template.md)
+- [Faster mixed-mode startup](design_mixed_startup.md)
+- [Go definitions generated from shared C headers](design_c_to_go_shared_defs.md)
 
 ### Benchmarks
 
-- [One-way and round-trip throughput on 100G NICs](../ja/benchmark_realnic.md) (Japanese)
-- [ConnectX-7 400G results (M3)](../ja/benchmarks/m3-realnic/README.md) (Japanese)
+- [One-way and round-trip throughput on 100G NICs](benchmark_realnic.md)
+- [ConnectX-7 400G results (M3)](benchmarks/m3-realnic/README.md)
 - [veth and netkit transmission benchmarks](benchmarks/netkit-and-veth-io/README.md)
 
 ### Measurement data for the design notes
 
-- [Mixed-mode startup time](../ja/benchmarks/mixed-startup/README.md) (Japanese)
-- [TCP without the optional features](../ja/benchmarks/tcp-flow-payload/README.md) (Japanese)
-- [Tunnel parsing on receive](../ja/benchmarks/tcp-rx-tunnels/README.md) (Japanese)
-- [Stage 6 checks with the Cilium Datapath Plugin](../ja/benchmarks/stage6-cilium/README.md) (Japanese)
+- [Mixed-mode startup time](benchmarks/mixed-startup/README.md)
+- [TCP without the optional features](benchmarks/tcp-flow-payload/README.md)
+- [Tunnel parsing on receive](benchmarks/tcp-rx-tunnels/README.md)
+- [Stage 6 checks with the Cilium Datapath Plugin](benchmarks/stage6-cilium/README.md)
 
 </div>
 
