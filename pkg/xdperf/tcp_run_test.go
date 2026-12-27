@@ -175,9 +175,13 @@ func TestRunTCPModes(t *testing.T) {
 		}
 	})
 
-	t.Run("worker setup failure aborts streamer", func(t *testing.T) {
+	t.Run("worker setup failure preserves prior report", func(t *testing.T) {
 		x, logs := client(t, true, 0, 65535, group(2, "128"))
-		// Clone fails after the streamer opens. Leave the shared program intact.
+		const previous = "previous run\n"
+		if err := os.WriteFile(x.cfg.TCPFlowReport, []byte(previous), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Force Clone to fail without closing the shared program.
 		local := *objs
 		closed, err := objs.XdpTxMixed.Clone()
 		if err != nil {
@@ -192,8 +196,8 @@ func TestRunTCPModes(t *testing.T) {
 			t.Fatalf("runTCP: %v", err)
 		}
 		checkNoLog(t, logs, "TCP stream started", "tcp flow report written")
-		if _, err := os.Stat(x.cfg.TCPFlowReport); err != nil {
-			t.Fatalf("streamer did not open the report: %v", err)
+		if got, err := os.ReadFile(x.cfg.TCPFlowReport); err != nil || string(got) != previous {
+			t.Fatalf("report after setup failure = %q, %v, want %q", got, err, previous)
 		}
 	})
 }

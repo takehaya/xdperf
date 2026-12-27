@@ -71,7 +71,7 @@ bytes_acked, retransmits (timeout / dupack 別), acks_rcvd, acks_sent, window_st
 
 ### フローごとの記録 (`--tcp-flow-report`)
 
-`--tcp-flow-report flows.csv` を付けると、終了時に 1 フロー 1 行の CSV を書き出します。フローが失敗した実行でも書き出します。
+`--tcp-flow-report flows.csv` を付けると、1 フロー 1 行の CSV を書き出します。ポートを再利用する場合は送信の準備が整ってからファイルを開き、実行中に順次書き込みます。それ以外の場合は終了時に書き出します。フローが失敗した実行でも書き出します。
 
 ```
 flow,src_port,state,tx_pkts,tx_data,tx_rtx,rx_pkts,rx_replies,bytes_acked
