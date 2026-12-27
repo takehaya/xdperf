@@ -8,8 +8,8 @@
 //
 // There is no timer: SYN-ACK and FIN+ACK are retransmitted only when the
 // peer retransmits its SYN / FIN (reactive, like dperf's server side). Flow
-// state lives in an LRU hash keyed by (peer address, peer port, local
-// address, local port, encap kind, encap id); stale entries are evicted by
+// state lives in an LRU hash keyed by the inner tuple, encapsulation kind
+// and ID, outer endpoints and VLANs. Stale entries are evicted by
 // the LRU or recycled by a new SYN from the same peer. Concurrent packets for
 // the same flow across multiple RX queues are serialized by a non-blocking
 // per-flow atomic trylock (busy): a colliding packet is dropped (busy_drops++)
@@ -54,14 +54,20 @@ enum tcp_srv_encap_kind {
 };
 
 struct tcp_srv_key {
-    __u32 addr[4];    // inner peer address, network byte order; IPv4 in addr[0]
-    __u32 local[4];   // inner local address (listen address may be wildcard)
-    __u32 encap_id;   // tenant discriminator (VNI / TEID / MPLS label / VLANs / GRE key)
+    __u32 addr[4];      // inner peer address, network byte order; IPv4 in addr[0]
+    __u32 local[4];     // inner local address (listen address may be wildcard)
+    __u32 outer_src[4]; // full endpoints distinguish tunnels carrying identical inner tuples
+    __u32 outer_dst[4];
+    __u32 encap_id;   // VNI / TEID / MPLS label / GRE key
+    __u32 vlan_pair;  // outer VID << 12 | inner VID
     __u16 port;       // inner peer port, host byte order
     __u16 local_port; // inner listen port, host byte order
-    __u32 encap_kind; // low byte: tcp_srv_encap_kind, high 24 bits: VLANs for keyed GRE
+    __u8 encap_kind;
+    __u8 outer_ip_ver;
+    __u8 outer_vlans; // distinguish a priority tag (VID 0) from an absent tag
+    __u8 pad;
 };
-_Static_assert(sizeof(struct tcp_srv_key) == 44, "tcp_srv_key size");
+_Static_assert(sizeof(struct tcp_srv_key) == 80, "tcp_srv_key size");
 
 struct tcp_srv_flow {
     __u32 busy; // atomic trylock: 0 = idle, 1 = held (kept 1 on delete)
@@ -234,8 +240,6 @@ struct tcp_srv_reply {
     __u32 ip_end;        // end of inner IP datagram
     __u32 inner_limit;   // enclosing tunnel or frame end bound for inner IP
     __u32 payload_len;   // inner IP payload length (before subtracting TCP hl)
-    __u32 encap_id;      // tenant discriminator
-    __u32 encap_kind;    // low byte: tcp_srv_encap_kind, high 24 bits: VLANs for keyed GRE
     __u32 src_ip[4];     // inner peer IP (network byte order)
     __u32 dst_ip[4];     // inner local IP (network byte order)
     __u64 outer_pseudo;  // outer IPv6 saddr+daddr 16-bit sum for LCO
@@ -393,10 +397,7 @@ enum tcp_srv_next {
 // GTP-U payload. After the VLAN tags, and when a stage returns
 // TCP_SRV_NEXT_IP, proto is the EtherType of the header at off. Past an outer
 // IP header or an MPLS label, proto still holds that header's EtherType, so a
-// later stage must set it before it returns TCP_SRV_NEXT_IP. vlans and
-// vlan_encap_id describe the outer VLAN tags. IPIP and GRE flows are keyed by
-// them, and so is TCP in the first IP header after them, unless the only tag
-// carries the configured vlan_id (tcp_srv_set_vlan_encap).
+// later stage must set it before it returns TCP_SRV_NEXT_IP.
 //
 // The stages load headers into h, tcp_srv_parse_tunnel's 40-byte buffer, and
 // advance c and record the envelope in rep as they go. A stage that passes
@@ -406,8 +407,7 @@ struct tcp_srv_cursor {
     __u32 off;
     __u32 limit;
     __u16 proto;
-    __u8 vlans;          // outer VLAN tags on the wire (0..2)
-    __u32 vlan_encap_id; // outer VID << 12 | inner VID
+    __u8 vlans; // outer VLAN tags on the wire (0..2)
 };
 
 // tcp_srv_reply_map[0] is per-CPU scratch: a field that only some envelopes
@@ -425,8 +425,6 @@ static __always_inline void tcp_srv_reset_envelope(struct tcp_srv_reply *rep)
     rep->ip_end = 0;
     rep->inner_limit = 0;
     rep->payload_len = 0;
-    rep->encap_id = 0;
-    rep->encap_kind = TCP_SRV_ENCAP_NONE;
     rep->outer_ip_ver = 0;
     rep->tagged = 0;
     rep->outer_vlans = 0;
@@ -525,7 +523,8 @@ static __always_inline int tcp_srv_parse_vlans(struct xdp_md *ctx, const struct 
 
     rep->outer_l3_off = c->off;
     rep->outer_vlans = c->vlans;
-    c->vlan_encap_id = ((__u32)outer_vid << 12) | inner_vid;
+    rep->key.outer_vlans = c->vlans;
+    rep->key.vlan_pair = ((__u32)outer_vid << 12) | inner_vid;
     return 1;
 }
 
@@ -566,8 +565,8 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_mpls(struct xdp_md *ctx, 
         return TCP_SRV_NEXT_PASS;
     __u32 label = ((__u32)h[0] << 12) | ((__u32)h[1] << 4) | (h[2] >> 4);
     rep->mpls_off = c->off;
-    rep->encap_kind = TCP_SRV_ENCAP_MPLS;
-    rep->encap_id = label;
+    rep->key.encap_kind = TCP_SRV_ENCAP_MPLS;
+    rep->key.encap_id = label;
     c->off += 4;
     return tcp_srv_peek_ip_version(ctx, h, c);
 }
@@ -669,6 +668,8 @@ static __always_inline int tcp_srv_parse_outer_ip4(struct xdp_md *ctx, struct tc
     if (tot < 20 || c->off + tot > c->limit)
         return 0;
     rep->outer_ip_ver = 4;
+    __builtin_memcpy(rep->key.outer_src, h + 12, 4);
+    __builtin_memcpy(rep->key.outer_dst, h + 16, 4);
     c->limit = c->off + tot;
     c->off += 20;
     return 1;
@@ -689,23 +690,13 @@ static __always_inline int tcp_srv_parse_outer_ip6(struct xdp_md *ctx, struct tc
     if (c->off + 40 + plen > c->limit)
         return 0;
     rep->outer_ip_ver = 6;
+    __builtin_memcpy(rep->key.outer_src, h + 8, 16);
+    __builtin_memcpy(rep->key.outer_dst, h + 24, 16);
     c->limit = c->off + 40 + plen;
     c->off += 40;
     if (tcp_srv_ip6_ext(*next))
         return tcp_srv_outer_ip6_ext(ctx, h, c, next);
     return 1;
-}
-
-// A frame whose first IP header after the outer VLAN tags carries the TCP
-// segment is keyed by those tags, unless the only tag carries the configured
-// vlan_id.
-static __always_inline void tcp_srv_set_vlan_encap(const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
-                                                   const struct tcp_srv_cursor *c)
-{
-    if (c->vlans > 0 && !(cfg->vlan_id && c->vlans == 1)) {
-        rep->encap_kind = TCP_SRV_ENCAP_VLAN;
-        rep->encap_id = c->vlan_encap_id;
-    }
 }
 
 // A symmetric GRE key is echoed in place. Use a distinct kind so key zero
@@ -724,11 +715,10 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_gre(struct xdp_md *ctx, s
         if (c->off + 4 > c->limit || bpf_xdp_load_bytes(ctx, c->off, &key, 4) < 0)
             return TCP_SRV_NEXT_PASS;
         c->off += 4;
-        rep->encap_kind = TCP_SRV_ENCAP_GRE_KEY | (c->vlan_encap_id << 8);
-        rep->encap_id = bpf_ntohl(key);
+        rep->key.encap_kind = TCP_SRV_ENCAP_GRE_KEY;
+        rep->key.encap_id = bpf_ntohl(key);
     } else {
-        rep->encap_kind = TCP_SRV_ENCAP_GRE;
-        rep->encap_id = c->vlan_encap_id;
+        rep->key.encap_kind = TCP_SRV_ENCAP_GRE;
     }
     return tcp_srv_encap_next(c->proto);
 }
@@ -739,8 +729,8 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_vxlan(struct tcp_srv_repl
     // VXLAN (RFC 7348)
     if (h[0] != 0x08 || h[1] || h[2] || h[3] || h[7])
         return TCP_SRV_NEXT_PASS;
-    rep->encap_kind = TCP_SRV_ENCAP_VXLAN;
-    rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
+    rep->key.encap_kind = TCP_SRV_ENCAP_VXLAN;
+    rep->key.encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
     c->off += 8;
     return TCP_SRV_NEXT_ETH;
 }
@@ -755,8 +745,8 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_geneve(struct tcp_srv_rep
     if (opt_bytes > 64)
         return TCP_SRV_NEXT_PASS;
     c->proto = ((__u16)h[2] << 8) | h[3];
-    rep->encap_kind = TCP_SRV_ENCAP_GENEVE;
-    rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
+    rep->key.encap_kind = TCP_SRV_ENCAP_GENEVE;
+    rep->key.encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
     c->off += 8 + opt_bytes;
     if (c->off > c->limit || c->off > 176)
         return TCP_SRV_NEXT_PASS;
@@ -775,8 +765,8 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_gtpu(struct xdp_md *ctx, 
     if (c->off + 8 + gtp_len > c->limit)
         return TCP_SRV_NEXT_PASS;
     rep->gtpu_off = c->off;
-    rep->encap_kind = TCP_SRV_ENCAP_GTPU;
-    rep->encap_id = ((__u32)h[4] << 24) | ((__u32)h[5] << 16) | ((__u32)h[6] << 8) | h[7];
+    rep->key.encap_kind = TCP_SRV_ENCAP_GTPU;
+    rep->key.encap_id = ((__u32)h[4] << 24) | ((__u32)h[5] << 16) | ((__u32)h[6] << 8) | h[7];
     c->limit = c->off + 8 + gtp_len;
     c->off += 8;
     return tcp_srv_peek_ip_version(ctx, h, c);
@@ -809,8 +799,8 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_udp_tunnel(struct xdp_md 
     return TCP_SRV_NEXT_PASS;
 }
 
-static __always_inline enum tcp_srv_next tcp_srv_parse_outer(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg,
-                                                             struct tcp_srv_reply *rep, __u8 *h, struct tcp_srv_cursor *c)
+static __always_inline enum tcp_srv_next tcp_srv_parse_outer(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h,
+                                                             struct tcp_srv_cursor *c)
 {
     // Check first IP header: either bare/VLAN inner TCP or outer tunnel IP.
     __u8 next = 0;
@@ -824,14 +814,14 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_outer(struct xdp_md *ctx,
     if (!ok)
         return TCP_SRV_NEXT_PASS;
     if (next == IPPROTO_TCP) {
-        tcp_srv_set_vlan_encap(cfg, rep, c);
+        if (c->vlans)
+            rep->key.encap_kind = TCP_SRV_ENCAP_VLAN;
         return TCP_SRV_NEXT_IP;
     }
 
     // Outer tunnel protocol dispatch (asymmetric SRv6 / GRE with C/R/S / GTP ext -> XDP_PASS).
     if (next == IPPROTO_IPIP || next == IPPROTO_IPV6) {
-        rep->encap_kind = TCP_SRV_ENCAP_IPIP;
-        rep->encap_id = c->vlan_encap_id;
+        rep->key.encap_kind = TCP_SRV_ENCAP_IPIP;
         c->proto = next == IPPROTO_IPIP ? ETH_P_IP : ETH_P_IPV6;
         return TCP_SRV_NEXT_IP;
     }
@@ -944,7 +934,7 @@ __noinline int tcp_srv_parse_tunnel(struct xdp_md *ctx)
     if (c.proto == ETH_P_MPLS_UC)
         stage = tcp_srv_parse_mpls(ctx, rep, h, &c);
     else
-        stage = tcp_srv_parse_outer(ctx, cfg, rep, h, &c);
+        stage = tcp_srv_parse_outer(ctx, rep, h, &c);
     if (stage == TCP_SRV_NEXT_ETH)
         stage = tcp_srv_parse_inner_eth(ctx, rep, h, &c);
     if (stage != TCP_SRV_NEXT_IP || c.off > TCP_SRV_MAX_L3_OFF)
@@ -1569,8 +1559,7 @@ static __always_inline int tcp_srv_parse_envelope(struct xdp_md *ctx, const stru
         env->tagged = rep->tagged;
         __builtin_memcpy(rep->key.addr, rep->src_ip, 16);
         __builtin_memcpy(rep->key.local, rep->dst_ip, 16);
-        rep->key.encap_id = rep->encap_id;
-        rep->key.encap_kind = rep->encap_kind;
+        rep->key.outer_ip_ver = rep->outer_ip_ver;
         return 1;
     }
     return tcp_srv_parse_bare(ctx, cfg, rep, env);

@@ -318,10 +318,12 @@ DPDK 系のステートフル負荷ツール (TRex ASTF、WARP17、dperf) はい
 struct tcp_srv_key {            // (内側 4-tuple + テナント識別子)。IPv4 は [0] のみ
     __u32 addr[4];
     __u32 local[4];             // 待ち受けがワイルドカードでも宛先 IP ごとに別フロー
-    __u32 encap_id;             // VNI / TEID / MPLS ラベル / VLAN 対 / GRE キー
+    __u32 outer_src[4], outer_dst[4]; // 外側 IP の送信元と宛先
+    __u32 encap_id;             // VNI / TEID / MPLS ラベル / GRE キー
+    __u32 vlan_pair;            // 外側 VID << 12 | 内側 VID
     __u16 port;
     __u16 local_port;           // 複数ポート待ち受け時にポート単位で分離
-    __u32 encap_kind;           // 下位 8 ビットが種別。キー付き GRE では上位 24 ビットが VLAN 対
+    __u8 encap_kind, outer_ip_ver, outer_vlans, pad;
 };
 
 enum tcp_srv_state { TS_SYN_RCVD = 1, TS_ESTABLISHED, TS_LAST_ACK, TS_FIN_WAIT, TS_TIME_WAIT };
@@ -367,6 +369,10 @@ struct tcp_srv_stats {  // PERCPU
 `tcp_srv_cfg_map` (ARRAY 1)、`tcp_srv_stats_map` (PERCPU_ARRAY 1)、`tcp_srv_reply_map` (PERCPU_ARRAY 1、応答パラメータ・オプション解析結果・ステージングした統計加算値 `rep->d`・および既存フローのロールバック用スナップショット `rep->new_flow` のスクラッチ)、
 `tcp_srv_resp_map` (ARRAY 1、`--tcp-respond` 用の応答バイト列と事前計算した O(1) プレフィックスチェックサム `csum_prefix[2049]`)。
 
+フローキーは 80 バイト。既定の 262144 エントリでキーが 20 MiB、値が 16 MiB を占める（LRU やハッシュ表の管理領域を除く）。
+`--tcp-tunnel` では外側 IPv4 / IPv6 の両端を省略せずに格納する。同じ内側 4 タプル、同じ VNI でも、外側のアドレスか VLAN が異なれば別の接続になる。
+VLAN タグの枚数と VID は設定したタグの復元後の値を使う。PCP と外側 UDP ポートは照合しない。
+
 クライアント側 (`tcp_flow_map`) と違い `bpf_spin_lock` は LRU_HASH に置けないため、
 各エントリの `busy` に対する non-blocking な atomic `cmpxchg` trylock で同一フローへの並列更新を防ぐ。
 すでに別の CPU が処理中 (`busy == 1`) のフローへのパケットはスピンせず即 `XDP_DROP` (`busy_drops++`) とし、
@@ -381,7 +387,7 @@ TCP の再送に委ねる。判定中の統計カウンタ増分は `rep->d` に
    `dport` が `listen_ports` ビットマップに立っているかのどれかが外れたら XDP_PASS。トンネル内では内側の宛先 IP とポートを照合する。未対応の外側ヘッダは照合前に XDP_PASS する。
 2. IP の申告長 (IPv4 `tot_len` / IPv6 `payload_len`) がフレームに収まり、TCP ヘッダ長 (`doff`) が IP の申告長に収まること、
    および TCP オプション長と TSopt が正当であることを確認する（長さ 4 以外の MSS オプションは Linux と同様、パケットを捨てずに無視して既定 MSS を維持する）。外れたら状態を変えずに DROP (`bad_len++`)。フレーム末尾の Ethernet パディングは許す。
-3. キー = (saddr, sport, daddr, dport, encap_kind, encap_id) で `tcp_srv_flow_map` を引く。
+3. 内側の 4 タプル、カプセル化の種別と識別子、外側 IP のバージョンと送受信アドレス、外側の VLAN タグ数と VID 対で `tcp_srv_flow_map` を引く。
 
    | 受信 | エントリ | 処理 | 応答 |
    |---|---|---|---|
@@ -490,7 +496,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 - 推定が無効な場合、タグが 2 枚見える場合、S タグだけが見える場合は、外側 VID が設定と異なれば `XDP_PASS` とし、`vlan_mismatch` に数える。推定が有効な場合、別の VLAN の C タグ 1 枚と内側だけが残った QinQ を区別できない。内外が同じ VID なら両タグをフレーム内に残す。設定 VID に一致するタグは通常モードでも TPID と PCP を保持する。
 - GRE v0 はオプションなし、またはキーのみ（`ikey == okey`）に対応する。32 ビットのキーは変更せず返信する。ip6gre / ip6tnl では外側 IPv6 直後の [Linux の encap limit](https://github.com/torvalds/linux/blob/master/net/ipv6/ip6_tunnel.c#L965-L976)（8 バイトの Destination Options、オプション種別 4、長さ 1 とパディング）を 1 個だけ保持する。
 - GRE のチェックサム (C)、ルーティング (R)、シーケンス (S)、外側 IPv4 のオプション・フラグメント、上記以外の外側 IPv6 拡張ヘッダは `XDP_PASS`。GRE・IPIP・IPv6 カプセル化のプロトコル番号または対象 UDP ポートで識別できた場合に `tunnel_unsupported` を加算する。診断のためにたどる IPv6 拡張ヘッダは最大 4 個で、後続断片の UDP ポートは推測しない。どちらのカウンタも内側 TCP の照合前に数え、最終統計と `--summary-json` の `tcp_server` に出す。
-- SRv6、GTP-U 拡張ヘッダ、多段 MPLS、内側 IPv6 の拡張ヘッダも `XDP_PASS`。外側の IP アドレスはフローキーに含めない。
+- SRv6、GTP-U 拡張ヘッダ、多段 MPLS、内側 IPv6 の拡張ヘッダも `XDP_PASS`。
 - 自前の再送タイマーが無いので、相手が再送してこない限り SYN-ACK / FIN+ACK は再送されない。Linux クライアントは
   SYN / FIN を再送するので実用上は問題ない。
 - `--tcp-listen` でカンマ区切り・範囲指定による複数ポートを 1 プロセスで待ち受けできる (`listen_ports[2048]`)。

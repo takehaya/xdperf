@@ -324,13 +324,19 @@ type BpfTcpSrvFlow struct {
 }
 
 type BpfTcpSrvKey struct {
-	_         structs.HostLayout
-	Addr      [4]uint32
-	Local     [4]uint32
-	EncapId   uint32
-	Port      uint16
-	LocalPort uint16
-	EncapKind uint32
+	_          structs.HostLayout
+	Addr       [4]uint32
+	Local      [4]uint32
+	OuterSrc   [4]uint32
+	OuterDst   [4]uint32
+	EncapId    uint32
+	VlanPair   uint32
+	Port       uint16
+	LocalPort  uint16
+	EncapKind  uint8
+	OuterIpVer uint8
+	OuterVlans uint8
+	Pad        uint8
 }
 
 type BpfTcpSrvReply struct {
@@ -365,8 +371,6 @@ type BpfTcpSrvReply struct {
 	IpEnd       uint32
 	InnerLimit  uint32
 	PayloadLen  uint32
-	EncapId     uint32
-	EncapKind   uint32
 	SrcIp       [4]uint32
 	DstIp       [4]uint32
 	OuterPseudo uint64
@@ -397,6 +401,7 @@ type BpfTcpSrvReply struct {
 		Pad     [3]uint8
 	}
 	Key     BpfTcpSrvKey
+	_       [4]byte
 	NewFlow BpfTcpSrvFlow
 	Scratch [64]uint8
 }
