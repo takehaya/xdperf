@@ -107,9 +107,13 @@ complexity: ## Check cognitive and cyclomatic complexity of Go and C functions (
 lint: ## Run lefthook, fmt and lint for this project.
 	lefthook run pre-commit --all-files
 
-# Check the diff before piping it to catch bad refs without pipefail and skip
-# empty lists. NUL separators preserve paths, and hooks can only open files
-# that still exist. Fail on fixer edits without stashing unstaged changes.
+# --file takes one path per flag and --files-from-stdin splits on NUL;
+# --diff-filter=d omits deleted paths that hooks cannot open. git diff runs
+# twice because sh has no pipefail (the piped call alone would exit 0 on a bad
+# base ref) and to skip lefthook when nothing changed. --fail-on-changes makes
+# the lefthook step itself fail and a local make lint-ci report fixer edits
+# (lefthook defaults to fail_on_changes: never); --no-stage-fixed is needed
+# because lint-ci is not a commit, so lefthook must not stash unstaged changes.
 # Deleting Go files can leave unused code. Force the package-wide check only
 # when no surviving Go path triggers it in the regular run.
 .PHONY: lint-ci
