@@ -297,14 +297,8 @@ func newApp(version string) *cli.App {
 
 func parseTCPResponderOptions(ctx *cli.Context, c *xdperf.Config) error {
 	if !c.TCPServer {
-		// IsSet catches explicit zero values without applying responder
-		// defaults such as the 200ms RTO to other modes.
-		for _, flag := range []string{"tcp-mss", "tcp-rto", "tcp-vlan-id", "tcp-vlan-pcp", "tcp-tunnel", "tcp-respond", "tcp-close-after", "tcp-respond-file"} {
-			if ctx.IsSet(flag) {
-				return fmt.Errorf("--%s requires --tcp-server", flag)
-			}
-		}
-		return nil
+		// Check explicit flags before copying defaults such as the 200ms RTO.
+		return c.CheckTCPResponderOnlyFlags(ctx.IsSet)
 	}
 	c.TCPMSS = ctx.Int("tcp-mss")
 	c.TCPRTO = ctx.Duration("tcp-rto")

@@ -25,6 +25,21 @@ func TestRemovedTCPFlags(t *testing.T) {
 	}
 }
 
+func TestTCPResponderDefaultRTO(t *testing.T) {
+	clearConfigEnv(t)
+	client, err := parseRunArgs("--device", "lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := parseRunArgs("--device", "lo", "--tcp-server")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.TCPRTO != 0 || server.TCPRTO != 200*time.Millisecond {
+		t.Errorf("default TCPRTO: client %v, server %v, want 0 and 200ms", client.TCPRTO, server.TCPRTO)
+	}
+}
+
 func TestTCPResponderOnlyFlags(t *testing.T) {
 	clearConfigEnv(t)
 	for flag, values := range map[string][]string{
