@@ -1885,12 +1885,14 @@ func TestTcpServerTimestampsAndPAWS(t *testing.T) {
 			t.Fatalf("v6=%v PAWS stats: %+v", v6, st)
 		}
 
-		// Missing TSopt on negotiated flow -> dropped (unexpected++).
+		// Missing negotiated timestamps must be distinguishable from PAWS and bad ACKs.
+		wantStats := srvStats(t, objs)
+		wantStats.TsMissing++
 		noTS := toServer(v6, 601, iss+1, tcpACK|tcpPSH, 200)
 		if ret, _ := srvRun(t, objs, noTS); ret != xdpDrop {
 			t.Fatalf("v6=%v missing TS: ret %d", v6, ret)
 		}
-		if st := srvStats(t, objs); st.Unexpected != 1 || st.BytesRcvd != 500 {
+		if st := srvStats(t, objs); st != wantStats {
 			t.Fatalf("v6=%v missing TS stats: %+v", v6, st)
 		}
 
@@ -2362,6 +2364,30 @@ func TestTcpServerStrippedVLANOuterChecksum(t *testing.T) {
 	d := decode(t, out[78:])
 	if tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != 101 {
 		t.Fatalf("bad SYN-ACK %+v", d.tcp)
+	}
+}
+
+func TestTcpServerTunnelSynMTUDrop(t *testing.T) {
+	objs := sharedTCPServerObjs(t)
+	// IPv4-in-IPv4 needs 60 header bytes and at least 64 bytes of MSS.
+	syn := buildSeg(t, toServer(false, 100, 0, tcpSYN, 0))
+	frame := wrapEth(macB, macA, 0x0800, wrapIPv4(ipA4, ipB4, 4, syn[14:]))
+	setupServerTunnel(t, objs, false, 123)
+	if ret, _ := runProg(t, objs.XdpRxTcpServer, frame); ret != xdpDrop {
+		t.Fatalf("MTU 123: got %d, want XDP_DROP", ret)
+	}
+	want := BpfTcpSrvStats{SynRcvd: 1, MtuDrops: 1}
+	if got := srvStats(t, objs); got != want {
+		t.Fatalf("MTU 123: got %+v, want %+v", got, want)
+	}
+	setupServerTunnel(t, objs, false, 124)
+	if ret, _ := runProg(t, objs.XdpRxTcpServer, frame); ret != xdpTx {
+		t.Fatalf("MTU 124: got %d, want XDP_TX", ret)
+	}
+	want.SynRcvd++
+	want.SynackSent++
+	if got := srvStats(t, objs); got != want {
+		t.Fatalf("MTU 124: got %+v, want %+v", got, want)
 	}
 }
 
@@ -3715,6 +3741,7 @@ func TestTcpServerRespondRound1Fixes(t *testing.T) {
 		// < R suppression and >= R resend boundary in tcp_srv_retrans_inflight while keeping
 		// the flow alive. (Linux zero-window payload drop + pure-ACK window update recovery is
 		// covered in TestTcpServerRespondRound5Fixes/zero_window_response_drop_recovers_on_window_update.)
+		wantStats := srvStats(t, objs)
 		zw := toServer(false, 101, iss+1, tcpACK|tcpPSH, 64)
 		zw.win = 0
 		if ret, _ := srvRun(t, objs, zw); ret != xdpDrop {
@@ -3730,6 +3757,20 @@ func TestTcpServerRespondRound1Fixes(t *testing.T) {
 			t.Fatalf("flow after small-window retransmits: ok=%v %+v", ok, f)
 		}
 
+		wantStats.RespWndSuppressed += 2
+		if got := srvStats(t, objs); got != wantStats {
+			t.Fatalf("small windows: got %+v, want %+v", got, wantStats)
+		}
+		// A coalesced retransmission with FIN must leave the FIN unaccepted.
+		small.flags |= tcpFIN
+		if ret, _ := srvRun(t, objs, small); ret != xdpDrop {
+			t.Fatalf("small window with FIN: got %d, want XDP_DROP", ret)
+		}
+		wantStats.RespWndSuppressed++
+		if got := srvStats(t, objs); got != wantStats {
+			t.Fatalf("small window with FIN: got %+v, want %+v", got, wantStats)
+		}
+
 		// Retransmission with window opened to 80 (>= R) -> resends the 80B response!
 		open := toServer(false, 101, iss+1, tcpACK|tcpPSH, 64)
 		open.win = 80
@@ -3738,7 +3779,7 @@ func TestTcpServerRespondRound1Fixes(t *testing.T) {
 			t.Fatalf("window-open retransmit (win=80): ret %d seq %d ack %d len %d",
 				ret, d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
 		}
-		if st := srvStats(t, objs); st.RespRetransmits != 1 || st.ResponsesSent != 1 {
+		if st := srvStats(t, objs); st.RespWndSuppressed != 3 || st.RespRetransmits != 1 || st.ResponsesSent != 1 {
 			t.Fatalf("window-open stats: %+v", st)
 		}
 
@@ -5848,8 +5889,8 @@ func TestTcpServerRespondRound5Fixes(t *testing.T) {
 		if f, ok := srvFlow(t, objs, false); !ok || f.RespWndBlocked != 1 {
 			t.Fatalf("flow mark after <R window update: ok=%v %+v, want RespWndBlocked=1", ok, f)
 		}
-		if st := srvStats(t, objs); st.RespRetransmits != 0 {
-			t.Fatalf("resp_retransmits before window >= R = %d, want 0", st.RespRetransmits)
+		if st := srvStats(t, objs); st.RespRetransmits != 0 || st.RespWndSuppressed != 2 {
+			t.Fatalf("before window >= R: got %+v, want two suppressions and no retransmits", st)
 		}
 
 		// First pure-ACK window update opening window to >= R (win=80) resends Response 1 once and clears mark.

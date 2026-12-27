@@ -271,7 +271,7 @@ func TestTCPServerMetrics(t *testing.T) {
 				return sumPerCPU([]coreelf.BpfTcpSrvStats{
 					{Accepted: 7, Closed: 2, BytesRcvd: 320, ResponsesSent: 5, BytesSent: 1280},
 					{Accepted: 3, Closed: 1, BytesRcvd: 128, ResponsesSent: 2, BytesSent: 512,
-						RespRetransmits: 1, BuildErrors: math.MaxUint64},
+						MtuDrops: 3, TsMissing: 4, RespWndSuppressed: 5, RespRetransmits: 1, BuildErrors: math.MaxUint64},
 				}), nil
 			}
 			sw := &tcpServerSweep{}
@@ -302,7 +302,8 @@ func TestTCPServerMetrics(t *testing.T) {
 				return metricdata.DataPoint[int64]{Attributes: attribute.NewSet(attribute.String(key, name)), Value: value}
 			}
 			connections := []metricdata.DataPoint[int64]{point("event", "accepted", 10), point("event", "closed", 5)}
-			failures := []metricdata.DataPoint[int64]{point("error.type", "build_errors", maxObservable)}
+			failures := []metricdata.DataPoint[int64]{point("error.type", "build_errors", maxObservable),
+				point("error.type", "mtu_drops", 3), point("error.type", "ts_missing", 4)}
 			bytes := []metricdata.DataPoint[int64]{{Attributes: receiveAttr(), Value: 448}}
 			checked := 2 // NIC metrics
 			check := func(name, unit string, points []metricdata.DataPoint[int64]) {
@@ -318,7 +319,7 @@ func TestTCPServerMetrics(t *testing.T) {
 			if tc.respond {
 				check("xdperf.tcp_server.responses", "{response}", []metricdata.DataPoint[int64]{{Value: 7}})
 				check("xdperf.tcp_server.retransmits", "{segment}", []metricdata.DataPoint[int64]{{Value: 1}})
-				failures = append(failures, point("error.type", "resp_too_large", 0))
+				failures = append(failures, point("error.type", "resp_too_large", 0), point("error.type", "resp_wnd_suppressed", 5))
 				bytes = append(bytes, metricdata.DataPoint[int64]{Attributes: transmitAttr(), Value: 1792})
 			}
 			check("xdperf.tcp_server.connections", "{event}", connections)

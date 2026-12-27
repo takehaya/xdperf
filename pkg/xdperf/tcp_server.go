@@ -730,12 +730,16 @@ func formatTCPServerStats(cur, prev coreelf.BpfTcpSrvStats, closedImplicit uint6
 		tcpServerActive(cur, closedImplicit), cur.Accepted, cur.Closed+closedImplicit, gbps,
 		safeDelta(cur.DataSegs, prev.DataSegs), safeDelta(cur.AcksSent, prev.AcksSent),
 		safeDelta(cur.OutOfOrder, prev.OutOfOrder), safeDelta(cur.RstRcvd, prev.RstRcvd))
+	busy, paws := safeDelta(cur.BusyDrops, prev.BusyDrops), safeDelta(cur.PawsDrops, prev.PawsDrops)
+	if busy != 0 || paws != 0 {
+		line += p.Sprintf(" | busy_drops %d/s, paws_drops %d/s", busy, paws)
+	}
 	if cur.VlanMismatch != 0 || cur.TunnelUnsupported != 0 {
 		line += p.Sprintf(" | vlan_mismatch %d, tunnel_unsupported %d", cur.VlanMismatch, cur.TunnelUnsupported)
 	}
 	if respond {
-		line += p.Sprintf(" | responses %d, response_bytes %d, resp_retransmits %d, resp_too_large %d",
-			cur.ResponsesSent, cur.BytesSent, cur.RespRetransmits, cur.RespTooLarge)
+		line += p.Sprintf(" | responses %d, response_bytes %d, resp_retransmits %d, resp_too_large %d, resp_wnd_suppressed %d",
+			cur.ResponsesSent, cur.BytesSent, cur.RespRetransmits, cur.RespTooLarge, cur.RespWndSuppressed)
 	}
 	return line
 }
@@ -790,6 +794,8 @@ func newTCPServerSummary(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep, respond b
 		ChallengeAcks:       s.ChallengeAcks,
 		BusyDrops:           s.BusyDrops,
 		PawsDrops:           s.PawsDrops,
+		MtuDrops:            s.MtuDrops,
+		TsMissing:           s.TsMissing,
 		VlanMismatch:        s.VlanMismatch,
 		TunnelUnsupported:   s.TunnelUnsupported,
 		BuildErrors:         s.BuildErrors,
@@ -799,10 +805,12 @@ func newTCPServerSummary(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep, respond b
 		rb := s.BytesSent
 		rtl := s.RespTooLarge
 		rrx := s.RespRetransmits
+		suppressed := s.RespWndSuppressed
 		srv.Responses = &r
 		srv.ResponseBytes = &rb
 		srv.RespTooLarge = &rtl
 		srv.RespRetransmits = &rrx
+		srv.RespWndSuppressed = &suppressed
 	}
 	return srv
 }
@@ -947,12 +955,15 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Uint64("challenge_acks", s.ChallengeAcks),
 		zap.Uint64("busy_drops", s.BusyDrops),
 		zap.Uint64("paws_drops", s.PawsDrops),
+		zap.Uint64("mtu_drops", s.MtuDrops),
+		zap.Uint64("ts_missing", s.TsMissing),
 		zap.Uint64("vlan_mismatch", s.VlanMismatch),
 		zap.Uint64("tunnel_unsupported", s.TunnelUnsupported),
 		zap.Uint64("responses", s.ResponsesSent),
 		zap.Uint64("response_bytes", s.BytesSent),
 		zap.Uint64("resp_too_large", s.RespTooLarge),
 		zap.Uint64("resp_retransmits", s.RespRetransmits),
+		zap.Uint64("resp_wnd_suppressed", s.RespWndSuppressed),
 		zap.Uint64("build_errors", s.BuildErrors),
 	)
 	return x.writeSummary()

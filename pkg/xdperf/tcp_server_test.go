@@ -69,10 +69,16 @@ func TestFormatTCPServerStats(t *testing.T) {
 	if got := formatTCPServerStats(cur, prev, 2, false); got != base {
 		t.Errorf("without responses: got %q, want %q", got, base)
 	}
-	const want = base + " | responses 8, response_bytes 2,048, resp_retransmits 1, resp_too_large 0"
+	const want = base + " | responses 8, response_bytes 2,048, resp_retransmits 1, resp_too_large 0, resp_wnd_suppressed 0"
 	if got := formatTCPServerStats(cur, prev, 2, true); got != want {
 		t.Errorf("with responses: got %q, want %q", got, want)
 	}
+	prev.BusyDrops, prev.PawsDrops = 4, 2
+	cur.BusyDrops, cur.PawsDrops = 7, 6
+	if got := formatTCPServerStats(cur, prev, 2, false); got != base+" | busy_drops 3/s, paws_drops 4/s" {
+		t.Errorf("drop rates: %q", got)
+	}
+	prev.BusyDrops, prev.PawsDrops = cur.BusyDrops, cur.PawsDrops
 	cur.VlanMismatch, cur.TunnelUnsupported = 2, 5
 	if got := formatTCPServerStats(cur, prev, 2, false); got != base+" | vlan_mismatch 2, tunnel_unsupported 5" {
 		t.Errorf("pass counters: %q", got)

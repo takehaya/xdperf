@@ -439,10 +439,13 @@ type BpfTcpSrvStats struct {
 	ChallengeAcks     uint64
 	BusyDrops         uint64
 	PawsDrops         uint64
+	MtuDrops          uint64
+	TsMissing         uint64
 	ResponsesSent     uint64
 	BytesSent         uint64
 	RespTooLarge      uint64
 	RespRetransmits   uint64
+	RespWndSuppressed uint64
 	VlanMismatch      uint64
 	TunnelUnsupported uint64
 }
