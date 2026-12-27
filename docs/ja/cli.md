@@ -31,11 +31,12 @@ xdperf <command> [options]
 | `--tcp-poll-interval` | `XDPERF_TCP_POLL_INTERVAL` | `300us` |
 | `--summary-json` | `XDPERF_SUMMARY_JSON` | `result.json` |
 | `--otlp-interval` | `XDPERF_OTLP_INTERVAL` | `5s` |
-| `--json`、`-j`（`probe`） | `XDPERF_JSON` | `true` |
+| `--json`、`-j`（`probe`）、`--json`（`check arrival`） | `XDPERF_JSON` | `true` |
 | `--expect`（`check arrival`） | `XDPERF_EXPECT` | `expect.json` |
 
 値には、回数や PPS の接尾辞および Go の時間形式を含め、CLI フラグと同じ形式と検証が適用されます。
 真偽値には `true` または `false` を設定します。環境変数に `true` が設定されていても、`--recv=false` のような CLI フラグで上書きできます。
+`XDPERF_CAPTURE` にはカンマで区切って複数のキャプチャを渡すため、カンマを含むパスは `--capture` で指定します。
 `--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp`、`--tcp-vlan-proto`、`--tcp-tunnel`、`--tcp-respond`、`--tcp-close-after`、`--tcp-respond-file` を明示的に指定するには、`XDPERF_TCP_*` で渡す場合も含めて `--tcp-server` が必須です。
 0 や既定値を明示した場合でも、レスポンダが有効でなければ拒否されます。
 
@@ -619,7 +620,7 @@ sudo xdperf run --device eth0 --count 1m --show-nic-stats
 | レベル | 説明 |
 |-------|-------------|
 | `0` | デバッグ出力を無効にします（既定） |
-| `1` 以上 | デバッグログを有効にし、BPF プログラムのロードに失敗したときは verifier ログも出力します。`1` より大きい値を指定しても `1` と同じ動作になります |
+| `1` 以上 | デバッグログを有効にし、基本のプログラムまたは `--tcp-server` のレスポンダのロードに失敗したときは verifier ログも出力します。`1` より大きい値を指定しても `1` と同じ動作になります |
 
 ```shell
 sudo xdperf run --device eth0 --count 100 --debugmode 1

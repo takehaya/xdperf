@@ -31,11 +31,12 @@ A required option such as `--device` can be supplied through its environment var
 | `--tcp-poll-interval` | `XDPERF_TCP_POLL_INTERVAL` | `300us` |
 | `--summary-json` | `XDPERF_SUMMARY_JSON` | `result.json` |
 | `--otlp-interval` | `XDPERF_OTLP_INTERVAL` | `5s` |
-| `--json`, `-j` (`probe`) | `XDPERF_JSON` | `true` |
+| `--json`, `-j` (`probe`), `--json` (`check arrival`) | `XDPERF_JSON` | `true` |
 | `--expect` (`check arrival`) | `XDPERF_EXPECT` | `expect.json` |
 
 Values use the same formats and validation as CLI flags, including count/PPS suffixes and Go durations.
 Set booleans to `true` or `false`; a CLI flag such as `--recv=false` overrides an environment value of `true`.
+`XDPERF_CAPTURE` takes several captures separated by commas, so give a path that contains a comma with `--capture`.
 Explicit `--tcp-mss`, `--tcp-rto`, `--tcp-vlan-id`, `--tcp-vlan-pcp`, `--tcp-vlan-proto`, `--tcp-tunnel`, `--tcp-respond`, `--tcp-close-after`, or `--tcp-respond-file` requires `--tcp-server`, including when supplied through `XDPERF_TCP_*`.
 Even explicit zero or default values are rejected without the responder.
 
@@ -639,7 +640,7 @@ Set debug output level.
 | Level | Description |
 |-------|-------------|
 | `0` | Debug output disabled (default) |
-| `1` or more | Debug logging, and the verifier log when a BPF program fails to load. Larger values do the same as `1` |
+| `1` or more | Debug logging, and the verifier log when the base programs or the `--tcp-server` responder fail to load. Larger values do the same as `1` |
 
 ```shell
 sudo xdperf run --device eth0 --count 100 --debugmode 1

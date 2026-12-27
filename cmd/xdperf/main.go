@@ -115,7 +115,7 @@ func newApp(version string) *cli.App {
 			Name:   "debugmode, D",
 			EnvVar: "XDPERF_DEBUGMODE",
 			Value:  0,
-			Usage:  "debug output (0: off, 1 or more: debug logs, and the BPF verifier log on a load failure)",
+			Usage:  "debug output (0: off, 1 or more: debug logs, and the verifier log if the base programs or the TCP responder fail to load)",
 		},
 		cli.StringFlag{
 			Name:   "pps",
