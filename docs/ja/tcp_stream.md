@@ -106,8 +106,9 @@ Datapath Plugin のような、経路上で観測するプログラムの計数�
 SYN には SYN-ACK、データには ACK (受信データは破棄)、FIN には FIN+ACK を返します。
 相手は一方向に送信する `tcpflow.go` クライアントでも、
 socat や nc のように「一方向に送って閉じる」普通の Linux TCP クライアントでも構いません。
-レスポンダはデータを送り返さないため、応答を待つクライアント (iperf3 の制御コネクション、curl、`response_bytes` を指定した `tcpflow.go` など) は使えません。
-往復通信の相手には `xdperf-sink -respond` を使います。
+`--tcp-respond Q:R` を指定すると、リクエスト `Q` バイトごとに単一セグメントの固定レスポンス `R` バイト (`1 <= R <= min(effective_mss, 2048)`) を返せるため、
+単一セグメント応答の `tcpflow.go` (`response_bytes` / `rounds`) や、`--tcp-close-after 1 --tcp-respond-file <path>` と組み合わせた `curl --http1.0` の対向にも使えます。
+`R > MSS` の複数セグメント応答や、制御コネクションを持つ iperf3 の対向には引き続き `xdperf-sink -respond` を使います。
 
 ```bash
 # 受信側: 10.0.0.2:5201 で待つ (10.0.0.2 は eth0 に付いていること。ARP/NDP はカーネルが答える)
@@ -129,6 +130,9 @@ sudo xdperf run --tcp-server --device eth0 --tcp-listen :5201 --tcp-ack-every 2
 | `--tcp-sweep-after` | `max(65 * --tcp-rto, 2s)` | 最終 ACK が来ない LAST_ACK や完了しない SYN_RCVD のエントリを、最後のパケットからこの時間で片付ける (下記)。相手の FIN / SYN 再送間隔 (最大 `rto << 6`) より長くないと、生きているフローを消して RST を返してしまう |
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | 802.1Q VLAN ID と PCP |
 | `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, 単一ラベル MPLS) 内側の TCP に XDP でそのまま折り返し応答する。非対称トンネル (SRv6, stateful GRE, GTP-U 拡張ヘッダ, 多段 MPLS) は `XDP_PASS` |
+| `--tcp-respond Q:R` | off | 単一セグメントの固定レスポンスモード。リクエスト `Q` バイトごとに `R` バイトを返す (`1 <= R <= min(effective_mss, 2048)`、`k`/`m`/`g` 接尾辞対応)。非パイプラインの 1 リクエスト 1 レスポンスを想定し、複数セグメント応答 (`R > MSS`) には `xdperf-sink -respond` を使う |
+| `--tcp-close-after N` | 0 | N 回目のレスポンスに `FIN` を相乗りさせてサーバ側から閉じる (`0` は相手から閉じるまで維持、`--tcp-respond` 必須) |
+| `--tcp-respond-file PATH` | off | レスポンス本体として送るちょうど `R` バイトのファイル（省略時は全ゼロ、`--tcp-respond` 必須） |
 | `--duration` | | 指定時間で終了。無指定なら SIGINT / SIGTERM まで |
 
 1 秒ごとの表示と、終了時の `tcp server final statistics` (`accepted` / `closed` / `bytes` は `xdperf-sink` の JSON と同じ意味):
@@ -171,9 +175,9 @@ VID 未指定 (0) では、`--tcp-tunnel` 未指定時にタグ付きフレー�
 - 送信元 IP は `--device` (または VLAN サブインターフェース) に付いている必要があります。ARP/NDP への応答はカーネルに任せます。
 - 混合 RX は内側 TCP のアドレスとポートで照合し、外側の VLAN ID は照合条件に含めません。
 - veth の対向では、live frames から作られた skb にフローハッシュが付かないため、全フローが GRO の同じバケットに入る。1 バケットに保持できるのは 8 フロー (`MAX_GRO_SKBS`) までなので、`ip_id: "flow"` でも 9 フロー以上はまとめられない (kind で 8 フローは 8 セグメント/skb、9 フローは 1)。RSS でハッシュが付く実 NIC ではこの制限は無い。
-- TCP フローでは `--rx-device` の分離と双方向データには未対応です。
+- TCP フローでは `--rx-device` の分離には未対応です。
   QinQ と各種トンネルの対応範囲は [混合送信ガイド](mixed_variants.md) を参照してください。
-  `--tcp-server` はサーバからのデータ送信 (固定レスポンス) に未対応です。
+  `--tcp-server --tcp-respond` のレスポンスは単一セグメント (`1 <= R <= min(effective_mss, 2048)`) に限られ、`R > MSS` の複数セグメント応答には `xdperf-sink -respond` を使います。
 - veth 上で試す場合は [examples/tcpstream](../../examples/tcpstream/README.md) の注意 (対向側に XDP プログラムが必要、ring が小さいので再送が出る) を参照してください。
 
 ## 検証 (veth)

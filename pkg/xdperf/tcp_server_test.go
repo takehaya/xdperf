@@ -95,6 +95,9 @@ func TestSweepTCPServerFlows(t *testing.T) {
 		3: {State: tcpSrvSynRcvd, Iss: 3, LastNs: old},          // swept, syn_timeouts
 		4: {State: tcpSrvEstablished, Iss: 4, LastNs: old},      // established: never swept
 		5: {Busy: 1, State: tcpSrvLastAck, Iss: 5, LastNs: old}, // held by a CPU: skipped
+		6: {State: tcpSrvFinWait, Iss: 6, LastNs: old},          // swept, closed_implicit
+		7: {State: tcpSrvTimeWait, Iss: 7, LastNs: old},         // swept, NOT counted (already closed)
+		8: {State: tcpSrvTimeWait, Iss: 8, LastNs: now},         // fresh: kept
 	}
 	for port, v := range entries {
 		k := coreelf.BpfTcpSrvKey{Port: port}
@@ -116,25 +119,28 @@ func TestSweepTCPServerFlows(t *testing.T) {
 	if err := x.sweepTCPServerFlows(sw, uint64(10*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if exists(1) || !exists(2) || exists(3) || !exists(4) || !exists(5) {
-		t.Fatalf("after sweep: 1=%v 2=%v 3=%v 4=%v 5=%v", exists(1), exists(2), exists(3), exists(4), exists(5))
+	if exists(1) || !exists(2) || exists(3) || !exists(4) || !exists(5) || exists(6) || exists(7) || !exists(8) {
+		t.Fatalf("after sweep: 1=%v 2=%v 3=%v 4=%v 5=%v 6=%v 7=%v 8=%v",
+			exists(1), exists(2), exists(3), exists(4), exists(5), exists(6), exists(7), exists(8))
 	}
-	if sw.closedImplicit.Load() != 1 || sw.synTimeouts.Load() != 1 {
+	if sw.closedImplicit.Load() != 2 || sw.synTimeouts.Load() != 1 {
 		t.Fatalf("counts: closed_implicit %d syn_timeouts %d", sw.closedImplicit.Load(), sw.synTimeouts.Load())
 	}
 	// A second sweep finds nothing new (no double counting).
 	if err := x.sweepTCPServerFlows(sw, uint64(10*time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if sw.closedImplicit.Load() != 1 {
+	if sw.closedImplicit.Load() != 2 {
 		t.Fatalf("double counted: %d", sw.closedImplicit.Load())
 	}
-	// Shutdown sweep (stale == 0, after XDP detach): retires fresh LAST_ACK (2)
-	// and even a stuck Busy=1 LAST_ACK (5); ESTABLISHED (4) stays.
+	// Shutdown sweep (stale == 0, after XDP detach): retires fresh LAST_ACK (2),
+	// stuck Busy=1 LAST_ACK (5), and fresh TIME_WAIT (8 without incrementing
+	// closedImplicit); ESTABLISHED (4) stays.
 	if err := x.sweepTCPServerFlows(sw, 0); err != nil {
 		t.Fatal(err)
 	}
-	if exists(2) || !exists(4) || exists(5) || sw.closedImplicit.Load() != 3 {
-		t.Fatalf("shutdown sweep: 2=%v 4=%v 5=%v closed_implicit %d", exists(2), exists(4), exists(5), sw.closedImplicit.Load())
+	if exists(2) || !exists(4) || exists(5) || exists(8) || sw.closedImplicit.Load() != 4 {
+		t.Fatalf("shutdown sweep: 2=%v 4=%v 5=%v 8=%v closed_implicit %d",
+			exists(2), exists(4), exists(5), exists(8), sw.closedImplicit.Load())
 	}
 }

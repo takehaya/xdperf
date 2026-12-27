@@ -239,6 +239,9 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 | `--tcp-rto` | `200ms` | Responder only: stale-flow retention timeout basis |
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | Responder only: 802.1Q VID and PCP; with a nonzero VID, tag replies even to untagged frames (veth/rx offload). VID 0 passes tagged frames to the kernel unless `--tcp-tunnel` is set |
 | `--tcp-tunnel` | `false` | Responder only: parse and reply inside symmetric outer tunnels (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, single-label MPLS); asymmetric tunnels pass via `XDP_PASS` |
+| `--tcp-respond` | disabled | Responder only: single-segment response mode `Q:R` (send `R` bytes after every `Q` request bytes; `1 <= R <= min(effective_mss, 2048)`; supports `k`/`m`/`g` suffixes; use `xdperf-sink -respond` when `R > MSS`) |
+| `--tcp-close-after` | `0` | Responder only: piggyback `FIN` on the N-th response (`0` = keep open until peer closes; requires `--tcp-respond`) |
+| `--tcp-respond-file` | disabled | Responder only: file containing exact `R` bytes to send as the response payload (default all-zero; requires `--tcp-respond`) |
 
 The responder accepts duration without PPS and rejects `--swap-resp`,
 `--rx-device`, `--count`, and `--infinite`.

@@ -191,5 +191,7 @@ type tcpServerSummary struct {
 	ChallengeAcks       uint64 `json:"challenge_acks"`
 	BusyDrops           uint64 `json:"busy_drops"`
 	PawsDrops           uint64 `json:"paws_drops"`
+	Responses           uint64 `json:"responses,omitempty"`
+	ResponseBytes       uint64 `json:"response_bytes,omitempty"`
 	BuildErrors         uint64 `json:"build_errors"`
 }

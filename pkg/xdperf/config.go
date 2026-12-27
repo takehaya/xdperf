@@ -65,11 +65,14 @@ type Config struct {
 
 	// TCP responder (--tcp-server): the TCP counterpart of --recv --swap-resp.
 	// Answers SYN / data / FIN from XDP on one or more listen ports; no kernel socket.
-	TCPServer   bool
-	TCPListen   string // "[ip]:<port|lo-hi>[,<port|lo-hi>...]"; empty host = any IPv4, "[::]:..." = any IPv6
-	TCPMaxConns int    // flow table size (LRU)
-	TCPAckEvery int    // ACK every N in-order data segments
-	TCPTunnel   bool   // parse and reply inside symmetric outer tunnels
+	TCPServer      bool
+	TCPListen      string // "[ip]:<port|lo-hi>[,<port|lo-hi>...]"; empty host = any IPv4, "[::]:..." = any IPv6
+	TCPMaxConns    int    // flow table size (LRU)
+	TCPAckEvery    int    // ACK every N in-order data segments
+	TCPTunnel      bool   // parse and reply inside symmetric outer tunnels
+	TCPRespond     string // "Q:R" single-segment response mode (1 <= R <= min(effective_mss, 2048))
+	TCPCloseAfter  int    // piggyback FIN on N-th response (requires TCPRespond)
+	TCPRespondFile string // file with exact R bytes to send as response payload (requires TCPRespond)
 	// TCPSweepAfter retires LAST_ACK / SYN_RCVD entries idle for this long;
 	// 0 = max(65 * TCPRTO, 2s), longer than any FIN/SYN retransmission gap.
 	TCPSweepAfter time.Duration
@@ -265,6 +268,9 @@ func (c *Config) validateTCPServer() error {
 	}
 	if c.TCPVlanPCP < 0 || c.TCPVlanPCP > 7 {
 		return fmt.Errorf("--tcp-vlan-pcp must be in 0..7")
+	}
+	if _, _, err := ParseTCPRespond(c.TCPRespond, c.TCPCloseAfter, c.TCPRespondFile); err != nil {
+		return err
 	}
 	if c.Duration < 0 {
 		return fmt.Errorf("duration must be non-negative")

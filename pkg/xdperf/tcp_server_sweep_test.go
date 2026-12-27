@@ -55,7 +55,7 @@ func TestSweepTCPServerFlowsCases(t *testing.T) {
 			2:  {coreelf.BpfTcpSrvFlow{State: tcpSrvSynRcvd, Iss: 2, LastNs: old}, false, false},
 			3:  {coreelf.BpfTcpSrvFlow{State: tcpSrvEstablished, Iss: 3, LastNs: old}, true, true},
 			4:  {coreelf.BpfTcpSrvFlow{State: 0, LastNs: old}, true, true},
-			5:  {coreelf.BpfTcpSrvFlow{State: tcpSrvLastAck + 1, LastNs: old}, true, true},
+			5:  {coreelf.BpfTcpSrvFlow{State: tcpSrvTimeWait + 1, LastNs: old}, true, true},
 			6:  {coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvLastAck, LastNs: old}, true, false},
 			7:  {coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvSynRcvd, LastNs: old}, true, false},
 			8:  {coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvEstablished, LastNs: old}, true, true},

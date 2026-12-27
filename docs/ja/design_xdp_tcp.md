@@ -323,39 +323,45 @@ struct tcp_srv_key {            // (内側 4-tuple + テナント識別子)。IP
     __u32 encap_kind;           // enum tcp_srv_encap_kind (0=裸/設定VLAN一致)
 };
 
-enum tcp_srv_state { TS_SYN_RCVD = 1, TS_ESTABLISHED, TS_LAST_ACK };
+enum tcp_srv_state { TS_SYN_RCVD = 1, TS_ESTABLISHED, TS_LAST_ACK, TS_FIN_WAIT, TS_TIME_WAIT };
 
 struct tcp_srv_flow {
     __u32 busy;           // atomic trylock (0=空き、1=処理中または削除済み)
     __u8  state;
     __u8  wscale_ok;      // クライアントが SYN で WS を提示した
     __u8  ts_ok;          // クライアントが SYN で RFC 7323 Timestamps を提示した
-    __u8  pad8;
+    __u8  fin_sent;       // 自分の FIN を送出済み
     __u16 unacked_segs;   // 最後に ACK を返してから受けたデータセグメント数 (ack_every 用)
-    __u16 pad16;
-    __u32 iss, snd_nxt, rcv_nxt;
+    __u16 resp_in_flight; // 未 ACK の単一セグメント応答長 (0 または cfg->resp_bytes)
+    __u32 iss, snd_una, snd_nxt, rcv_nxt;
     __u32 ts_recent;      // 直近の相手 TSval (RFC 7323 4.3)
     __u32 ts_clock;       // 単調増加 1ms クロック
+    __u32 resps_sent;     // 送出済みレスポンス回数 (--tcp-close-after 用)
+    __u64 req_bytes;      // 次回レスポンスまでの累積リクエストバイト数
     __u64 bytes_rcvd;
     __u64 last_ns;
 };
 
 struct tcp_srv_cfg {
-    __u16 vlan_id, mss, mtu; // SYN-ACK で広告する MSS、トンネル動的クランプ用 MTU
-    __u8  vlan_pcp, ip_version, ack_every, any_addr, tunnel, pad;
+    __u16 vlan_id, mss, mtu, resp_bytes; // SYN-ACK 広告 MSS、トンネル動的クランプ用 MTU、単一セグメント応答長
+    __u8  vlan_pcp, ip_version, ack_every, any_addr, tunnel, pad[3];
     __u32 listen_ip[4];
+    __u32 close_after;    // N 回目のレスポンスに FIN を相乗り (0=無効)
+    __u32 req_bytes;      // Q バイト受信ごとに R バイト応答
     __u32 listen_ports[2048]; // 65536-bit ポートビットマップ
 };
 
 struct tcp_srv_stats {  // PERCPU
     __u64 syn_rcvd, synack_sent, accepted, data_segs, bytes_rcvd, acks_sent, dup_acks_sent, out_of_order,
           fin_rcvd, fin_sent, closed, rst_rcvd, recycled, table_full, stray, unexpected, build_errors,
-          rst_sent, reset_est, recycled_est, bad_len, challenge_acks, busy_drops, paws_drops;
+          rst_sent, reset_est, recycled_est, bad_len, challenge_acks, busy_drops, paws_drops,
+          responses_sent, bytes_sent;
 };
 ```
 
 マップ: `tcp_srv_flow_map` (LRU_HASH、`--tcp-max-conns`、既定 262144。`--tcp-server` 以外のモードでは 1 に縮める)、
-`tcp_srv_cfg_map` (ARRAY 1)、`tcp_srv_stats_map` (PERCPU_ARRAY 1)、`tcp_srv_reply_map` (PERCPU_ARRAY 1、応答パラメータとオプション解析結果のスクラッチ)。
+`tcp_srv_cfg_map` (ARRAY 1)、`tcp_srv_stats_map` (PERCPU_ARRAY 1)、`tcp_srv_reply_map` (PERCPU_ARRAY 1、応答パラメータとオプション解析結果のスクラッチ)、
+`tcp_srv_resp_map` (ARRAY 1、`--tcp-respond` 用の応答バイト列と事前計算した O(1) プレフィックスチェックサム `csum_prefix[2049]`)。
 
 クライアント側 (`tcp_flow_map`) と違い `bpf_spin_lock` は LRU_HASH に置けないため、
 各エントリの `busy` に対する non-blocking な atomic `cmpxchg` trylock で同一フローへの並列更新を防ぐ。
@@ -416,6 +422,8 @@ RTO を待たずに FIN に進めるため。
 | `--tcp-sweep-after` | `max(65 * --tcp-rto, 2s)` | この時間より古い LAST_ACK / SYN_RCVD エントリを回収する |
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | クライアントと同じ |
 | `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, 単一ラベル MPLS) 内側の TCP へ応答。外側 UDP ポートは保持し、外側 IPv6 UDP チェックサムは LCO で O(1) 計算、SYN-ACK MSS は MTU から動的にクランプする |
+| `--tcp-respond Q:R` | off | リクエスト Q バイトごとに単一セグメントの固定レスポンス R バイト (`1 <= R <= min(effective_mss, 2048)`) を返す。ペイロードチェックサムは `tcp_srv_resp_map.csum_prefix[R]` で O(1) 合算し、未 ACK 応答の再送と `--tcp-close-after` による active close (`TS_FIN_WAIT` / `TS_TIME_WAIT`) を扱う |
+| `--tcp-close-after N` / `--tcp-respond-file PATH` | 0 / off | N 回目の応答に FIN を相乗りさせる設定と、応答ペイロード (厳密に R バイト) のファイル指定 (`--tcp-respond` 必須) |
 | `--duration` | | 指定時間で終了。無指定なら SIGINT / SIGTERM まで |
 
 処理: 待ち受けアドレスの解釈 → `tcp_srv_cfg` 書込 → `xdp_rx_tcp_server` を `--device` に attach → 1 秒ごとに統計表示と
@@ -451,7 +459,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 - 自前の再送タイマーが無いので、相手が再送してこない限り SYN-ACK / FIN+ACK は再送されない。Linux クライアントは
   SYN / FIN を再送するので実用上は問題ない。
 - `--tcp-listen` でカンマ区切り・範囲指定による複数ポートを 1 プロセスで待ち受けできる (`listen_ports[2048]`)。
-- 固定レスポンス (HTTP 風) の送信、SACK、非対称トンネル (SRv6、stateful GRE、GTP-U 拡張ヘッダ、多段 MPLS)、IPv6 拡張ヘッダは未対応 (`XDP_PASS`)。
+- 複数セグメント応答 (`R > effective_mss` または `R > 2048`、1 RX = 最大 1 XDP_TX の制約による遅延 ACK / 2 セグメント目ロス時の停滞回避)、SACK、非対称トンネル (SRv6、stateful GRE、GTP-U 拡張ヘッダ、多段 MPLS)、IPv6 拡張ヘッダは未対応 (`XDP_PASS` または `xdperf-sink -respond` を使用)。
 - 受信した TCP / IPv4 ヘッダのチェックサムは検証しない (クライアント RX も同じ)。ペイロード全体の和を XDP で取ると
   100G でのレスポンダのコストが数倍になるため。壊れたセグメントを ACK すると相手は再送しないので、バイト数は
   「届いたと主張された量」になる。NIC の RX チェックサムオフロード結果を XDP から読めるようになれば

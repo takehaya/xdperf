@@ -45,6 +45,8 @@ const (
 	tsSynRcvd     = 1
 	tsEstablished = 2
 	tsLastAck     = 3
+	tsFinWait     = 4
+	tsTimeWait    = 5
 
 	testDstPort  = 5201
 	testPortBase = 10000
@@ -1142,6 +1144,10 @@ func srvStats(t *testing.T, objs *BpfObjects) BpfTcpSrvStats {
 		s.TableFull += r.TableFull
 		s.Closed += r.Closed
 		s.ResetEst += r.ResetEst
+		s.FinSent += r.FinSent
+		s.ResponsesSent += r.ResponsesSent
+		s.BytesSent += r.BytesSent
+		s.BuildErrors += r.BuildErrors
 	}
 	return s
 }
@@ -2360,6 +2366,269 @@ func TestTcpServerTunnels(t *testing.T) {
 			wrapIPv4(outerSrc4, outerDst4, 17, wrapUDP(55555, 4789, append(vx, innerSyn4...))))
 		if ret, out := runProg(t, objs.XdpRxTcpServer, vxPkt); ret != xdpPass || !bytes.Equal(out[:len(vxPkt)], vxPkt) {
 			t.Fatalf("tunnel off VXLAN: ret %d, want unchanged XDP_PASS", ret)
+		}
+	})
+}
+
+func setupServerRespond(t *testing.T, objs *BpfObjects, v6 bool, tunnel bool, reqBytes uint32, respPayload []byte, closeAfter uint32) {
+	t.Helper()
+	cfg := BpfTcpSrvCfg{
+		IpVersion:  4,
+		AckEvery:   1,
+		Mss:        1448,
+		Mtu:        1500,
+		RespBytes:  uint16(len(respPayload)),
+		CloseAfter: closeAfter,
+		ReqBytes:   reqBytes,
+		ListenIp:   ipWords(ipB4),
+	}
+	if v6 {
+		cfg.IpVersion = 6
+		cfg.Mss = 1428
+		cfg.ListenIp = ipWords(ipB6)
+	}
+	if tunnel {
+		cfg.Tunnel = 1
+	}
+	cfg.ListenPorts[testDstPort>>5] |= 1 << (testDstPort & 31)
+	zero := uint32(0)
+	if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	var resp BpfTcpSrvResp
+	copy(resp.Data[:], respPayload)
+	var acc uint32
+	for i := 0; i < len(respPayload); i++ {
+		if i&1 == 0 {
+			acc += uint32(respPayload[i]) << 8
+		} else {
+			acc += uint32(respPayload[i])
+		}
+		resp.CsumPrefix[i+1] = acc
+	}
+	if err := objs.TcpSrvRespMap.Put(&zero, &resp); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func deterministicPayload(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte((i*7 + 3) & 0xff)
+	}
+	return b
+}
+
+func TestTcpServerRespondSingleSegmentAndLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		v6   bool
+		rLen int
+	}{
+		{"v4_even_256", false, 256},
+		{"v4_odd_137", false, 137},
+		{"v4_tiny_1", false, 1},
+		{"v4_small_37", false, 37},
+		{"v6_odd_137", true, 137},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := loadTCPObjs(t)
+			want := deterministicPayload(tc.rLen)
+			setupServerRespond(t, objs, tc.v6, false, 300, want, 0)
+			iss := handshake(t, objs, tc.v6)
+
+			// Multi-segment request accumulation: 150B < Q=300 -> bare ACK, no payload.
+			ret, d := srvRun(t, objs, toServer(tc.v6, 101, iss+1, tcpACK|tcpPSH, 150))
+			if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Ack != 251 || len(d.tcp.Payload) != 0 {
+				t.Fatalf("partial req: ret %d flags %#x ack %d payload %d", ret, tcpFlags(d.tcp), d.tcp.Ack, len(d.tcp.Payload))
+			}
+
+			// Second 150B reaches Q=300 -> single-segment response with exact payload & valid csum.
+			ret, d = srvRun(t, objs, toServer(tc.v6, 251, iss+1, tcpACK|tcpPSH, 150))
+			if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 401 {
+				t.Fatalf("resp 1: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+			}
+			if !bytes.Equal(d.tcp.Payload, want) {
+				t.Fatalf("resp 1 payload mismatch (len %d vs %d)", len(d.tcp.Payload), len(want))
+			}
+			if st := srvStats(t, objs); st.ResponsesSent != 1 || st.BytesSent != uint64(tc.rLen) || st.BytesRcvd != 300 {
+				t.Fatalf("after resp 1 stats: %+v", st)
+			}
+
+			// Simulate lost response: retransmitted request (ack == snd_una) retransmits response
+			// without double-counting ResponsesSent, BytesSent, or BytesRcvd.
+			ret, d = srvRun(t, objs, toServer(tc.v6, 251, iss+1, tcpACK|tcpPSH, 150))
+			if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 401 || !bytes.Equal(d.tcp.Payload, want) {
+				t.Fatalf("retransmitted resp 1 invalid: ret %d seq %d ack %d len %d", ret, d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+			}
+			// Pipelined data arriving while resp_in_flight > 0 also retransmits instead of advancing rcv_nxt.
+			ret, d = srvRun(t, objs, toServer(tc.v6, 401, iss+1, tcpACK|tcpPSH, 300))
+			if ret != xdpTx || d.tcp.Seq != iss+1 || d.tcp.Ack != 401 || !bytes.Equal(d.tcp.Payload, want) {
+				t.Fatalf("pipelined while in-flight: ret %d seq %d ack %d len %d", ret, d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+			}
+			if st := srvStats(t, objs); st.ResponsesSent != 1 || st.BytesSent != uint64(tc.rLen) || st.BytesRcvd != 300 {
+				t.Fatalf("retransmit double-counted stats: %+v", st)
+			}
+
+			// Round 2 request piggybacked on ACK of response 1 clears resp_in_flight and triggers response 2.
+			resp2Seq := iss + 1 + uint32(tc.rLen)
+			ret, d = srvRun(t, objs, toServer(tc.v6, 401, resp2Seq, tcpACK|tcpPSH, 300))
+			if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != resp2Seq || d.tcp.Ack != 701 || !bytes.Equal(d.tcp.Payload, want) {
+				t.Fatalf("resp 2: ret %d flags %#x seq %d ack %d len %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+			}
+			// Pure ACK of response 2 clears resp_in_flight and drops quietly.
+			resp3Seq := resp2Seq + uint32(tc.rLen)
+			if ret, _ := srvRun(t, objs, toServer(tc.v6, 701, resp3Seq, tcpACK, 0)); ret != xdpDrop {
+				t.Fatalf("pure ACK of resp 2: ret %d, want XDP_DROP", ret)
+			}
+			if f, ok := srvFlow(t, objs, tc.v6); !ok || f.RespInFlight != 0 || f.RespsSent != 2 {
+				t.Fatalf("after pure ACK: ok=%v %+v", ok, f)
+			}
+			if st := srvStats(t, objs); st.ResponsesSent != 2 || st.BytesSent != uint64(2*tc.rLen) || st.BytesRcvd != 600 {
+				t.Fatalf("final stats: %+v", st)
+			}
+		})
+	}
+
+	t.Run("vxlan ipv6 LCO with odd response payload", func(t *testing.T) {
+		objs := loadTCPObjs(t)
+		want := deterministicPayload(137)
+		setupServerRespond(t, objs, false, true, 64, want, 0)
+
+		outerSrcMAC := net.HardwareAddr{0x02, 0xaa, 0x00, 0x00, 0x00, 0x01}
+		outerDstMAC := net.HardwareAddr{0x02, 0xbb, 0x00, 0x00, 0x00, 0x02}
+		outerSrc6 := net.ParseIP("2001:db8::1")
+		outerDst6 := net.ParseIP("2001:db8::2")
+		wrapVXLAN6 := func(inner []byte) []byte {
+			vx := []byte{0x08, 0, 0, 0, 0, 0, 99, 0}
+			return wrapEth(outerDstMAC, outerSrcMAC, 0x86dd,
+				wrapIPv6(outerSrc6, outerDst6, 17, wrapUDP(49152, 4789, append(vx, inner...))))
+		}
+
+		ret, out := runProg(t, objs.XdpRxTcpServer, wrapVXLAN6(buildSeg(t, toServer(false, 100, 0, tcpSYN, 0))))
+		if ret != xdpTx {
+			t.Fatalf("SYN: ret %d", ret)
+		}
+		iss := decode(t, out[70:]).tcp.Seq
+		if ret, _ := runProg(t, objs.XdpRxTcpServer, wrapVXLAN6(buildSeg(t, toServer(false, 101, iss+1, tcpACK, 0)))); ret != xdpDrop {
+			t.Fatalf("handshake ACK: ret %d", ret)
+		}
+		ret, out = runProg(t, objs.XdpRxTcpServer, wrapVXLAN6(buildSeg(t, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))))
+		if ret != xdpTx {
+			t.Fatalf("VXLAN6 respond: ret %d", ret)
+		}
+		verifyIPv6UDPCsum(t, out[14:54], out[54:])
+		inner := decode(t, out[70:])
+		if !bytes.Equal(inner.tcp.Payload, want) {
+			t.Fatalf("VXLAN6 odd payload mismatch (len %d)", len(inner.tcp.Payload))
+		}
+	})
+}
+
+func TestTcpServerRespondCloseAfterAndTimeWait(t *testing.T) {
+	t.Run("close_after_2_and_time_wait_recycle", func(t *testing.T) {
+		objs := loadTCPObjs(t)
+		want := deterministicPayload(100)
+		setupServerRespond(t, objs, false, false, 64, want, 2)
+		iss := handshake(t, objs, false)
+
+		// 1st response: PSH|ACK (no FIN yet), stays ESTABLISHED.
+		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("resp 1: ret %d flags %#x", ret, tcpFlags(d.tcp))
+		}
+		// 2nd response: piggybacks FIN (TS_FIN_WAIT).
+		seq2 := iss + 1 + 100
+		ret, d = srvRun(t, objs, toServer(false, 165, seq2, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != seq2 || d.tcp.Ack != 229 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("resp 2+FIN: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsFinWait || f.FinSent != 1 || f.SndNxt != seq2+101 {
+			t.Fatalf("after resp 2+FIN: ok=%v %+v", ok, f)
+		}
+
+		// Lost 2nd response+FIN: duplicate request retransmits FIN|PSH|ACK + payload.
+		ret, d = srvRun(t, objs, toServer(false, 165, seq2, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != seq2 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("retransmit resp 2+FIN: ret %d flags %#x seq %d", ret, tcpFlags(d.tcp), d.tcp.Seq)
+		}
+
+		// Peer acks data only (ack == snd_nxt - 1): resp_in_flight clears and bare FIN|ACK is resent.
+		ret, d = srvRun(t, objs, toServer(false, 229, seq2+100, tcpACK, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK || d.tcp.Seq != seq2+100 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("data-only ACK in FIN_WAIT: ret %d flags %#x seq %d len %d", ret, tcpFlags(d.tcp), d.tcp.Seq, len(d.tcp.Payload))
+		}
+
+		// Peer sends FIN|ACK acking our FIN -> TS_TIME_WAIT, Closed=1, bare ACK.
+		ret, d = srvRun(t, objs, toServer(false, 229, seq2+101, tcpFIN|tcpACK, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != seq2+101 || d.tcp.Ack != 230 {
+			t.Fatalf("peer FIN|ACK: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsTimeWait {
+			t.Fatalf("expected TS_TIME_WAIT: ok=%v %+v", ok, f)
+		}
+		if st := srvStats(t, objs); st.Closed != 1 {
+			t.Fatalf("closed = %d, want 1", st.Closed)
+		}
+
+		// Retransmitted peer FIN|ACK in TIME_WAIT gets bare ACK; Closed stays 1.
+		ret, d = srvRun(t, objs, toServer(false, 229, seq2+101, tcpFIN|tcpACK, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Ack != 230 {
+			t.Fatalf("TIME_WAIT FIN retransmit: ret %d flags %#x", ret, tcpFlags(d.tcp))
+		}
+		if st := srvStats(t, objs); st.Closed != 1 {
+			t.Fatalf("TIME_WAIT double-counted closed = %d", st.Closed)
+		}
+
+		// SYN recycle on TIME_WAIT must NOT increment RecycledEst.
+		ret, d = srvRun(t, objs, toServer(false, 9000, 0, tcpSYN, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != 9001 {
+			t.Fatalf("TIME_WAIT recycle SYN: ret %d flags %#x", ret, tcpFlags(d.tcp))
+		}
+		if st := srvStats(t, objs); st.Recycled != 1 || st.RecycledEst != 0 {
+			t.Fatalf("TIME_WAIT recycle stats: recycled=%d recycled_est=%d, want 1/0", st.Recycled, st.RecycledEst)
+		}
+	})
+
+	t.Run("simultaneous_close_and_time_wait_rst", func(t *testing.T) {
+		objs := loadTCPObjs(t)
+		want := deterministicPayload(80)
+		setupServerRespond(t, objs, false, false, 64, want, 1)
+		iss := handshake(t, objs, false)
+
+		// 1st response+FIN -> TS_FIN_WAIT (snd_nxt = iss + 1 + 80 + 1 = iss + 82).
+		ret, _ := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx {
+			t.Fatalf("resp+FIN: ret %d", ret)
+		}
+		// Peer sends FIN|ACK acking data only (ack == snd_nxt - 1): simultaneous close -> TS_LAST_ACK.
+		ret, d := srvRun(t, objs, toServer(false, 165, iss+81, tcpFIN|tcpACK, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK || d.tcp.Seq != iss+81 || d.tcp.Ack != 166 {
+			t.Fatalf("simultaneous FIN: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsLastAck {
+			t.Fatalf("expected TS_LAST_ACK: ok=%v %+v", ok, f)
+		}
+		// Final ACK deletes entry and increments Closed.
+		if ret, _ := srvRun(t, objs, toServer(false, 166, iss+82, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("final ACK: ret %d", ret)
+		}
+		if _, ok := srvFlow(t, objs, false); ok {
+			t.Fatal("entry not deleted after simultaneous close")
+		}
+		if st := srvStats(t, objs); st.Closed != 1 {
+			t.Fatalf("closed = %d, want 1", st.Closed)
+		}
+
+		// Open a 2nd flow into TIME_WAIT, then send RST at rcv_nxt: ResetEst must stay 0.
+		iss2 := handshake(t, objs, false)
+		srvRun(t, objs, toServer(false, 101, iss2+1, tcpACK|tcpPSH, 64))
+		srvRun(t, objs, toServer(false, 165, iss2+82, tcpFIN|tcpACK, 0))
+		if ret, _ := srvRun(t, objs, toServer(false, 166, 0, tcpRST, 0)); ret != xdpDrop {
+			t.Fatalf("RST in TIME_WAIT: ret %d", ret)
+		}
+		if st := srvStats(t, objs); st.Closed != 2 || st.ResetEst != 0 {
+			t.Fatalf("RST in TIME_WAIT stats: closed=%d reset_est=%d, want 2/0", st.Closed, st.ResetEst)
 		}
 	})
 }

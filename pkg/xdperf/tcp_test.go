@@ -122,6 +122,11 @@ func TestValidateTCPServer(t *testing.T) {
 		{"ipv6 multiport", func(c *Config) { c.TCPListen = "[::]:80,443,8080-8083" }, false},
 		{"with duration", func(c *Config) { c.Duration = time.Second }, false},
 		{"with tunnel", func(c *Config) { c.TCPTunnel = true }, false},
+		{"with respond", func(c *Config) { c.TCPRespond = "64:256" }, false},
+		{"with respond and close-after", func(c *Config) { c.TCPRespond = "1:512"; c.TCPCloseAfter = 1 }, false},
+		{"close-after without respond", func(c *Config) { c.TCPCloseAfter = 1 }, true},
+		{"respond-file without respond", func(c *Config) { c.TCPRespondFile = "resp.bin" }, true},
+		{"bad respond", func(c *Config) { c.TCPRespond = "64:2049" }, true},
 		{"swap-resp", func(c *Config) { c.SwapResp = true }, true},
 		{"flow report needs TCP variants", func(c *Config) { c.TCPFlowReport = "flows.csv" }, true},
 		{"rx-device", func(c *Config) { c.RxDevice = "eth1" }, true},
@@ -246,6 +251,45 @@ func TestParseTCPListenSpec(t *testing.T) {
 				if hasPort(bm, p) {
 					t.Errorf("did not expect port %d in bitmap", p)
 				}
+			}
+		})
+	}
+}
+
+func TestParseTCPRespond(t *testing.T) {
+	cases := []struct {
+		spec       string
+		closeAfter int
+		file       string
+		wantQ      uint32
+		wantR      uint16
+		wantErr    bool
+	}{
+		{"", 0, "", 0, 0, false},
+		{"64:256", 0, "", 64, 256, false},
+		{"1k:2048", 2, "resp.bin", 1000, 2048, false},
+		{"1:1", 1, "", 1, 1, false},
+		{"1m:137", 0, "", 1000000, 137, false},
+		{"", 1, "", 0, 0, true},
+		{"", -1, "", 0, 0, true},
+		{"", 0, "resp.bin", 0, 0, true},
+		{"64:256", -1, "", 0, 0, true},
+		{"64", 0, "", 0, 0, true},
+		{":256", 0, "", 0, 0, true},
+		{"64:", 0, "", 0, 0, true},
+		{"0:256", 0, "", 0, 0, true},
+		{"64:0", 0, "", 0, 0, true},
+		{"64:2049", 0, "", 0, 0, true},
+		{"abc:256", 0, "", 0, 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.spec, func(t *testing.T) {
+			q, r, err := ParseTCPRespond(tc.spec, tc.closeAfter, tc.file)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ParseTCPRespond(%q, %d, %q) err = %v, wantErr %v", tc.spec, tc.closeAfter, tc.file, err, tc.wantErr)
+			}
+			if err == nil && (q != tc.wantQ || r != tc.wantR) {
+				t.Fatalf("got Q=%d R=%d, want Q=%d R=%d", q, r, tc.wantQ, tc.wantR)
 			}
 		})
 	}
