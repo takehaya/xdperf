@@ -190,7 +190,7 @@ func newApp(version string) *cli.App {
 		cli.IntFlag{
 			Name:   "tcp-vlan-id",
 			EnvVar: "XDPERF_TCP_VLAN_ID",
-			Usage:  "TCP responder: restore this outer VLAN ID on untagged frames (0 disables restoration and accepts in-frame tags only with --tcp-tunnel)",
+			Usage:  "TCP responder: match this outer VLAN ID on receive and restore it on replies to untagged frames (0: untagged only, or any VID with --tcp-tunnel)",
 		},
 		cli.IntFlag{
 			Name:   "tcp-vlan-pcp",

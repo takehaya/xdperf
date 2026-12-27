@@ -174,7 +174,7 @@ func registerTCPServerMetricsSource(meter metric.Meter, read func() (coreelf.Bpf
 		return err
 	}
 	errCounter, err := meter.Int64ObservableCounter("xdperf.tcp_server.errors",
-		metric.WithUnit("{error}"), metric.WithDescription("TCP responder drops, reply build failures and suppressed responses"))
+		metric.WithUnit("{error}"), metric.WithDescription("TCP responder drops due to MTU limits or missing timestamps, reply build failures, oversized responses and window-blocked retransmissions"))
 	if err != nil {
 		return err
 	}
