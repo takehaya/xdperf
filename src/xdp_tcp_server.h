@@ -1020,10 +1020,11 @@ static __always_inline int tcp_srv_write_payload_large(struct xdp_md *ctx, struc
 static __always_inline int tcp_srv_store_small_pair(struct xdp_md *ctx, struct tcp_srv_resp *resp, __u32 payload_off, __u32 r_len,
                                                     __u32 chunk)
 {
-    __u32 last = (r_len - chunk) & (chunk - 1);
-    asm volatile("" : "+r"(last));
     if (bpf_xdp_store_bytes(ctx, payload_off, &resp->data[0], chunk) < 0)
         return -1;
+    __u32 last = r_len - chunk;
+    asm volatile("" : "+r"(last));
+    last &= (chunk - 1);
     if (last > 0 && bpf_xdp_store_bytes(ctx, payload_off + last, &resp->data[last], chunk) < 0)
         return -1;
     return 0;
@@ -1123,9 +1124,14 @@ __noinline int tcp_srv_reply_inner(struct xdp_md *ctx)
         struct tcp_srv_resp *resp = bpf_map_lookup_elem(&tcp_srv_resp_map, &zero);
         if (!resp)
             return -1;
+        // Older verifiers lose the narrowed resp_len bound across stack spills.
+        __u64 csum_idx = resp_len;
+        asm volatile("" : "+r"(csum_idx));
+        if (csum_idx > TCP_SRV_MAX_RESP)
+            return -1;
         // TCP header + options is always a multiple of 4B (even), so payload
-        // starts on a 16-bit boundary and csum_prefix[resp_len] is exact.
-        tsum += resp->csum_prefix[resp_len];
+        // starts on a 16-bit boundary and csum_prefix[csum_idx] is exact.
+        tsum += resp->csum_prefix[csum_idx];
     }
     __builtin_memset(r->scratch, 0, 40);
     r->scratch[0] = r->scratch[42]; // source <- received destination
