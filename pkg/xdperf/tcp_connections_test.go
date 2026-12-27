@@ -529,8 +529,6 @@ func TestTCP2DGridReuseAndRXBPF(t *testing.T) {
 	cfg.Count = 0
 	cfg.Sender = true
 
-	// Verify calculateTCPMapSizes covers the 2D grid.
-	flowSz, slotSz, srcSz, rxSz := calculateTCPMapSizes(cfg, resp)
 	spec, err := coreelf.LoadBpf()
 	if err != nil {
 		t.Fatal(err)
@@ -542,6 +540,7 @@ func TestTCP2DGridReuseAndRXBPF(t *testing.T) {
 	if !x.mixed.features.Grid2DRX || x.mixed.connections != tuples || x.mixed.groups[0].gridIPs != ips || x.mixed.groups[0].gridPorts != ports {
 		t.Fatalf("unexpected 2D plan: %+v group=%+v", x.mixed, x.mixed.groups[0])
 	}
+	flowSz, slotSz, srcSz, rxSz := tcpMapEntries(x)
 	if flowSz < uint32(x.mixed.connections) || slotSz < uint32(x.mixed.flows) || srcSz < ips+1 || rxSz < ips {
 		t.Fatalf("map sizes too small: flow=%d slot=%d src=%d rx=%d", flowSz, slotSz, srcSz, rxSz)
 	}
@@ -690,7 +689,6 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 		cfg.Count = 0
 		cfg.Duration = time.Second
 		cfg.Sender = true
-		flowSz, slotSz, srcSz, rxSz := calculateTCPMapSizes(cfg, resp)
 		x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
 		if err := x.prepareMixed(resp); err != nil {
 			t.Fatalf("unexpected error: %v", err)
@@ -699,9 +697,12 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 			t.Fatalf("total flows %d exceeds cap %d", x.mixed.connections, maxTCPFlows)
 		}
 		g0, g1 := x.mixed.groups[0], x.mixed.groups[1]
-		if g0.gridIPs != 256 || g0.gridPorts != 8083 || g1.gridIPs != 1 || g1.flowCount != 27768 || g1.portFirst != 18083 || g1.flowFirst != 2069248 {
-			t.Fatalf("unexpected groups: g0=%+v g1=%+v", g0, g1)
+		// One flow for each of 55536 ports leaves room for another 255
+		// addresses on floor((2097152-55536)/255) = 8006 grid ports.
+		if g0.gridIPs != 256 || g0.gridPorts != 8006 || g1.gridIPs != 1 || g1.flowCount != 47530 || g1.portFirst != 18006 || g1.flowFirst != 2049536 {
+			t.Fatalf("ports %d + %d, second group starts at port %d, flow %d", g0.gridPorts, g1.flowCount, g1.portFirst, g1.flowFirst)
 		}
+		flowSz, slotSz, srcSz, rxSz := tcpMapEntries(x)
 		if flowSz < uint32(x.mixed.connections) || slotSz < uint32(x.mixed.flows) || srcSz < 257 || rxSz < 256 {
 			t.Fatalf("map sizes under-allocated: flow=%d slot=%d src=%d rx=%d", flowSz, slotSz, srcSz, rxSz)
 		}
@@ -718,12 +719,12 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 		cfg.Count = 0
 		cfg.Duration = time.Second
 		cfg.Sender = true
-		flowSz, _, _, rxSz := calculateTCPMapSizes(cfg, resp)
 		x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
 		if err := x.prepareMixed(resp); err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		g0, g1 := x.mixed.groups[0], x.mixed.groups[1]
+		flowSz, _, _, rxSz := tcpMapEntries(x)
 		if g0.gridPorts != 4096 || g1.gridPorts != 4096 || x.mixed.connections != maxTCPFlows || flowSz != maxTCPFlows || rxSz < 512 {
 			t.Fatalf("unfair 2D water-fill: g0.ports=%d g1.ports=%d total=%d flowSz=%d rxSz=%d", g0.gridPorts, g1.gridPorts, x.mixed.connections, flowSz, rxSz)
 		}

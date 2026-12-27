@@ -58,91 +58,66 @@ type Xdperf struct {
 }
 
 // calculateDiffMapSize requires a validated config with positive Parallelism.
-func calculateDiffMapSize(cfg Config, resp *guest.GeneratorProcessResponse) uint32 {
-	if !cfg.Sender {
+func calculateDiffMapSize(cfg Config, plan *mixedPlan) uint32 {
+	if !cfg.Sender || (plan != nil && plan.packetWeight == 0) {
 		return 1
-	}
-	if resp != nil && resp.TemplateType == guest.GeneratorTemplateTypeVariable && len(resp.VariablePacketTemplate.Variants) > 0 {
-		tcpOnly := true
-		for _, variant := range resp.VariablePacketTemplate.Variants {
-			if variant.Kind != "tcp_flow" {
-				tcpOnly = false
-				break
-			}
-		}
-		if tcpOnly {
-			return 1
-		}
 	}
 	// Clamp before adding the spare entry and narrowing, avoiding both uint64
 	// overflow at MaxUint64 and uint32 truncation for large packet budgets.
 	return uint32(min(cfg.Count/uint64(cfg.Parallelism), uint64(coreelf.MaxDiffEntries)-1) + 1)
 }
 
-// calculateTCPMapSizes right-sizes tcp_flow_map, tcp_slot_map, tcp_src_ip_map,
-// and tcp_rx_ip_map before loading base BPF maps so non-TCP runs avoid
-// allocating unused flow state while 2D multi-source-IP grids scale up to 2M flows.
-func calculateTCPMapSizes(cfg Config, resp *guest.GeneratorProcessResponse) (flowEntries, slotEntries, srcIPEntries, rxIPEntries uint32) {
-	if !cfg.Sender || resp == nil || resp.TemplateType != guest.GeneratorTemplateTypeVariable {
-		return 1, 1, 1, 1
+// baseMapSizes uses the same layout as initTCPMaps. Even unused maps need
+// one entry, and the ring must accommodate a 64 KiB kernel page.
+func (x *Xdperf) baseMapSizes() map[string]uint32 {
+	sizes := map[string]uint32{
+		"diff_map":          calculateDiffMapSize(x.cfg, x.mixed),
+		"tcp_srv_flow_map":  1,
+		"tcp_flow_map":      1,
+		"tcp_slot_map":      1,
+		"tcp_src_ip_map":    1,
+		"tcp_rx_ip_map":     1,
+		"tcp_flow_rb":       65536,
+		"tcp_template_map":  1,
+		"tcp_payload_map":   1,
+		"tcp_group_cpu_map": 1,
+		"mixed_group_map":   1,
+		"mixed_closed_map":  1,
 	}
-	set := resp.VariablePacketTemplate
-	portBase := uint64(set.TCPPortBase)
-	if portBase == 0 {
-		portBase = 10000
+	if x.cfg.TCPServer {
+		sizes["tcp_srv_flow_map"] = uint32(x.cfg.TCPMaxConns)
 	}
-	capacity := uint64(1)
-	if portBase <= 65535 {
-		capacity = 65536 - portBase
+	plan := x.mixed
+	if plan == nil {
+		return sizes
 	}
-	var hasTCP, hasRepeat bool
-	var total1DFlows, total2DFlows, totalSlots, maxSrcIPs, maxRxIPs uint64
-	for _, v := range set.Variants {
-		if v.Kind != "tcp_flow" || v.TCPFlow == nil {
-			continue
-		}
-		hasTCP = true
-		kIPs := uint64(1)
-		if len(v.Params) != 0 {
-			kIPs = uint64(max(tcpFlowParamCardinality(v.Params, len(v.TCPFlow.Flows)), 1))
-			maxSrcIPs += max(kIPs, uint64(len(v.TCPFlow.Flows)))
-		}
-		if v.TCPFlow.Connections != nil {
-			hasRepeat = true
-			totalSlots += uint64(len(v.TCPFlow.Flows))
-			if kIPs > 1 {
-				maxRxIPs += kIPs
-				if *v.TCPFlow.Connections == 0 {
-					total2DFlows += capacity * kIPs
-				} else {
-					// 2D grids round port allocation up to ceil(attempts/kIPs)*kIPs.
-					total2DFlows += min(uint64(*v.TCPFlow.Connections)+kIPs-1, capacity*kIPs)
-				}
-			} else {
-				if *v.TCPFlow.Connections == 0 {
-					total1DFlows += capacity
-				} else {
-					total1DFlows += min(uint64(*v.TCPFlow.Connections), capacity)
-				}
-			}
-		} else {
-			total1DFlows += uint64(len(v.TCPFlow.Flows))
-			totalSlots += uint64(len(v.TCPFlow.Flows))
+	groups := uint32(len(plan.groups))
+	sizes["tcp_template_map"] = groups
+	sizes["tcp_payload_map"] = groups
+	sizes["tcp_group_cpu_map"] = groups
+	sizes["mixed_group_map"] = groups
+	sizes["mixed_closed_map"] = uint32(min(max(len(x.cpus), 1), 65536))
+	sizes["tcp_flow_map"] = uint32(plan.connections)
+	if plan.repeat {
+		sizes["tcp_slot_map"] = uint32(plan.flows)
+	}
+	if plan.features.FlowReport {
+		sizes["tcp_flow_rb"] = 16 << 20
+	}
+	// Source ID zero selects the template. A grid has one RX key per
+	// distinct address per group. A 1D override can use one ID per slot
+	// because its addresses are generated and deduplicated at init time.
+	var rx uint32
+	for _, g := range plan.groups {
+		if g.gridIPs > 1 {
+			rx += g.gridIPs
+			sizes["tcp_src_ip_map"] += g.gridIPs
+		} else if len(g.variant.Params) != 0 {
+			sizes["tcp_src_ip_map"] += g.slots
 		}
 	}
-	if !hasTCP {
-		return 1, 1, 1, 1
-	}
-	totalFlows := min(total1DFlows, capacity) + total2DFlows
-	flowEntries = uint32(min(max(totalFlows, 1), maxTCPFlows))
-	if hasRepeat {
-		slotEntries = uint32(min(max(totalSlots, 1), maxTCPFlows))
-	} else {
-		slotEntries = 1
-	}
-	srcIPEntries = uint32(min(max(1+maxSrcIPs, 1), maxTCPFlows))
-	rxIPEntries = uint32(min(max(maxRxIPs, 1), 65536))
-	return flowEntries, slotEntries, srcIPEntries, rxIPEntries
+	sizes["tcp_rx_ip_map"] = max(1, rx)
+	return sizes
 }
 
 // calculatePacketPoolSize requires a validated config with positive Parallelism.
@@ -153,28 +128,19 @@ func calculatePacketPoolSize(cfg Config) int {
 }
 
 func NewXdperf(cfg Config) (_ *Xdperf, err error) {
-	var cleanupFnList []CancelFunc
-	var xd *Xdperf
-	// On any construction error the caller never gets a handle to Close(), so
-	// release everything initialized up to that point here. Once xd exists it
-	// owns the (possibly extended) cleanup list.
-	defer func() {
-		if err == nil {
-			return
-		}
-		list := cleanupFnList
-		if xd != nil {
-			list = xd.cleanupFnList
-		}
-		for _, fn := range list {
-			_ = fn(context.Background())
-		}
-	}()
 	logger, cleanup, err := logger.NewLogger(cfg.LoggerConfig)
 	if err != nil {
 		return nil, fmt.Errorf("failed init logger: %w", err)
 	}
-	cleanupFnList = append(cleanupFnList, cleanup)
+	xd := &Xdperf{Logger: logger, cfg: cfg, cleanupFnList: []CancelFunc{cleanup}}
+	// The caller cannot close a partially constructed instance.
+	defer func() {
+		if err != nil {
+			for _, fn := range xd.cleanupFnList {
+				_ = fn(context.Background())
+			}
+		}
+	}()
 	if cfg.Device == "" {
 		return nil, fmt.Errorf("device is required")
 	}
@@ -182,75 +148,57 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed get device %s: %w", cfg.Device, err)
 	}
+	// Probe before the plugin runs: on a device that cannot send live
+	// frames the plugin's own lookups would otherwise fail first and hide
+	// the guidance. Run bounds are still checked before the BPF objects load;
+	// on kernels without netdev features the probe loads a test program first.
 	if cfg.Sender {
 		if err := checkLiveFrameTXSupport(dev); err != nil {
 			return nil, err
 		}
 	}
-	var pm *plugin.Manager
-	if cfg.Sender {
-		pm, cleanupFnList, err = startPlugin(cfg, logger, cleanupFnList)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	// Generate once before loading maps so TCP-only plugins do not allocate an
-	// unused packet diff pool. Union/bounds validation remains in StartClient.
-	var resp *guest.GeneratorProcessResponse
-	if cfg.Sender {
-		client := &Xdperf{Logger: logger, PluginManager: pm, cfg: cfg, Device: dev}
-		resp, err = client.callPlugin(context.Background())
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	obj, bpfSpec, err := loadBaseObjects(cfg, resp, logger)
+	xd.Device, xd.RxDevice = dev, dev
+	// An explicit CPU list overrides parallelism for both map sizing and polling.
+	xd.cpus, err = numa.SelectCPUs(cfg.CPUMode, cfg.Parallelism, cfg.Device)
 	if err != nil {
+		return nil, fmt.Errorf("failed to select CPUs: %w", err)
+	}
+	xd.cfg.Parallelism = len(xd.cpus)
+	if cfg.Sender {
+		xd.PluginManager, xd.cleanupFnList, err = startPlugin(cfg, logger, xd.cleanupFnList)
+		if err != nil {
+			return nil, err
+		}
+		xd.pluginResponse, err = xd.callPlugin(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		if err := xd.prepareClient(xd.pluginResponse); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := xd.loadBaseObjects(); err != nil {
 		return nil, err
 	}
-	cleanupFnList = append(cleanupFnList, func(ctx context.Context) error {
-		return obj.Close()
+	xd.cleanupFnList = append(xd.cleanupFnList, func(ctx context.Context) error {
+		return xd.bpfobjs.Close()
 	})
 	logger.Info("xdperf xdp code loader initialized")
 
-	rxdev := dev
 	if cfg.RxDevice != "" && cfg.RxDevice != cfg.Device {
-		rxdev, err = net.InterfaceByName(cfg.RxDevice)
+		xd.RxDevice, err = net.InterfaceByName(cfg.RxDevice)
 		if err != nil {
 			return nil, fmt.Errorf("failed get rx device %s: %w", cfg.RxDevice, err)
 		}
 	}
-
-	// Resolve CPU list based on NUMA topology
-	cpus, err := numa.SelectCPUs(cfg.CPUMode, cfg.Parallelism, cfg.Device)
-	if err != nil {
-		return nil, fmt.Errorf("failed to select CPUs: %w", err)
-	}
-	if len(cpus) != cfg.Parallelism {
-		cfg.Parallelism = len(cpus)
-	}
 	logger.Info("CPU selection",
 		zap.String("mode", cfg.CPUMode),
-		zap.Ints("selected_cpus", cpus),
-		zap.Int("parallelism", cfg.Parallelism),
+		zap.Ints("selected_cpus", xd.cpus),
+		zap.Int("parallelism", xd.cfg.Parallelism),
 	)
 	if cfg.Sender {
-		warnVethQueues(logger, cfg.Device, len(cpus))
-	}
-
-	xd = &Xdperf{
-		Logger:         logger,
-		PluginManager:  pm,
-		pluginResponse: resp,
-		cleanupFnList:  cleanupFnList,
-		bpfobjs:        obj,
-		cfg:            cfg,
-		Device:         dev,
-		RxDevice:       rxdev,
-		bpfSpec:        bpfSpec,
-		cpus:           cpus,
+		warnVethQueues(logger, cfg.Device, len(xd.cpus))
 	}
 
 	if cfg.OTLPEndpoint != "" {
@@ -260,6 +208,16 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	}
 
 	return xd, nil
+}
+
+// prepareClient validates run bounds as soon as the plugin determines
+// whether a packet pool is needed. Keep the sampled grid for initialization:
+// a second draw could exceed the map sizes chosen for the first.
+func (x *Xdperf) prepareClient(resp *guest.GeneratorProcessResponse) error {
+	if err := x.prepareMixed(resp); err != nil {
+		return err
+	}
+	return x.cfg.validateRunBounds(x.mixed)
 }
 
 // startPlugin starts the plugin manager and loads the plugin. Once the manager
@@ -294,55 +252,29 @@ func startPlugin(cfg Config, logger *zap.Logger, cleanupFnList []CancelFunc) (*p
 
 // loadBaseObjects loads the base BPF collection with its maps sized for this
 // run, and in --tcp-server mode the responder program.
-func loadBaseObjects(cfg Config, resp *guest.GeneratorProcessResponse, logger *zap.Logger) (*coreelf.BpfObjects, *ebpf.CollectionSpec, error) {
-	consts := map[string]interface{}{
-		"swap_resp": func() uint32 {
-			if cfg.Receiver && cfg.SwapResp {
-				return 1
-			}
-			return 0
-		}(),
+func (x *Xdperf) loadBaseObjects() error {
+	var swap uint32
+	if x.cfg.Receiver && x.cfg.SwapResp {
+		swap = 1
 	}
-
-	// Calculate diff_map size based on mode. The kernel hard-caps the per-CPU
-	// round-robin pool to coreelf.MaxDiffEntries (= MAX_DIFF_ENTRIES); sizing the
-	// map beyond that just wastes entries the data plane never reads, so clamp here.
-	diffMapSize := calculateDiffMapSize(cfg, resp)
-	logger.Info("calculated diff_map size",
-		zap.Uint32("diff_map_size", diffMapSize),
+	sizes := x.baseMapSizes()
+	x.Logger.Info("calculated diff_map size",
+		zap.Uint32("diff_map_size", sizes["diff_map"]),
 		zap.Uint32("max_diff_entries", coreelf.MaxDiffEntries),
 	)
-
-	// The --tcp-server flow table is an LRU hash preallocated at load time:
-	// size it only in that mode so the other modes do not pay for it.
-	tcpSrvFlows := uint32(1)
-	if cfg.TCPServer {
-		tcpSrvFlows = uint32(cfg.TCPMaxConns)
-	}
-	tcpFlowRB := uint32(65536)
-	if cfg.Sender && cfg.TCPFlowReport != "" {
-		tcpFlowRB = 16 * 1024 * 1024
-	}
-	tcpFlows, tcpSlots, tcpSrcIPs, tcpRxIPs := calculateTCPMapSizes(cfg, resp)
-	obj, bpfSpec, err := coreelf.ReadBaseCollectionWithSizes(consts, map[string]uint32{
-		"diff_map":         diffMapSize,
-		"tcp_srv_flow_map": tcpSrvFlows,
-		"tcp_flow_map":     tcpFlows,
-		"tcp_slot_map":     tcpSlots,
-		"tcp_src_ip_map":   tcpSrcIPs,
-		"tcp_rx_ip_map":    tcpRxIPs,
-		"tcp_flow_rb":      tcpFlowRB,
-	}, cfg.DebugMode > 0)
+	debug := x.cfg.DebugMode > 0
+	obj, spec, err := coreelf.ReadBaseCollectionWithSizes(map[string]any{"swap_resp": swap}, sizes, debug)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to load eBPF objects: %w", err)
+		return fmt.Errorf("failed to load eBPF objects: %w", err)
 	}
-	if cfg.TCPServer {
-		if err := coreelf.LoadTCPServerProgram(obj, bpfSpec, cfg.DebugMode > 0); err != nil {
+	if x.cfg.TCPServer {
+		if err := coreelf.LoadTCPServerProgram(obj, spec, debug); err != nil {
 			obj.Close()
-			return nil, nil, fmt.Errorf("failed to load TCP responder eBPF program: %w", err)
+			return fmt.Errorf("failed to load TCP responder eBPF program: %w", err)
 		}
 	}
-	return obj, bpfSpec, nil
+	x.bpfobjs, x.bpfSpec = obj, spec
+	return nil
 }
 
 // setupOTLPMetrics wires the OTLP push exporter. Shutdown goes through
@@ -414,9 +346,6 @@ func (x *Xdperf) StartClient(ctx context.Context) error {
 
 	x.Logger.Debug("plugin call successful for verbose logging", zap.Any("response", resp))
 
-	if err := x.prepareMixed(resp); err != nil {
-		return err
-	}
 	if err := x.cfg.validateRunBounds(x.mixed); err != nil {
 		return err
 	}
