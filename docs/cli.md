@@ -1,7 +1,6 @@
+# CLI Options Reference
 
-## CLI Options Reference
-
-### Commands
+## Commands
 
 ```shell
 xdperf <command> [options]
@@ -13,9 +12,9 @@ xdperf <command> [options]
 | `probe` | `p` | Probe XDP capabilities of a network device |
 | `check` | `c` | Compare what arrived with what was meant to be sent |
 
-### Environment Variables
+## Environment Variables
 
-Every option defined for `run` and `probe` accepts an environment variable.
+Every option defined for `run`, `probe` and `check` accepts an environment variable.
 Use `XDPERF_` followed by the long option name in uppercase, replacing hyphens with underscores.
 Aliases use the same variable as the long option.
 Values take precedence in this order: **CLI flag > environment variable > default**.
@@ -33,6 +32,7 @@ A required option such as `--device` can be supplied through its environment var
 | `--summary-json` | `XDPERF_SUMMARY_JSON` | `result.json` |
 | `--otlp-interval` | `XDPERF_OTLP_INTERVAL` | `5s` |
 | `--json`, `-j` (`probe`) | `XDPERF_JSON` | `true` |
+| `--expect` (`check arrival`) | `XDPERF_EXPECT` | `expect.json` |
 
 Values use the same formats and validation as CLI flags, including count/PPS suffixes and Go durations.
 Set booleans to `true` or `false`; a CLI flag such as `--recv=false` overrides an environment value of `true`.
@@ -52,7 +52,7 @@ Use `XDPERF_PLUGIN`, `XDPERF_PLUGIN_PATH`, and `XDPERF_SEND` instead.
 Logger-only variables remain supported: `XDPERF_LOGGERCONFIG_JSON`, `XDPERF_LOGGERCONFIG_NOCOLOR`, `XDPERF_LOGGERCONFIG_VERBOSE`, `XDPERF_LOGGERCONFIG_QUIET`, and `XDPERF_LOGGERCONFIG_ADDCALLER`.
 All logger settings default to `false` or `0`; `--debugmode` greater than zero sets logger verbosity to `1`.
 
-### Probe Command Options
+## Probe Command Options
 
 | Option | Short | Required | Default | Description |
 |--------|-------|----------|---------|-------------|
@@ -83,7 +83,7 @@ Its live-frame check runs an unattached `XDP_DROP` program on loopback: it sends
 The fallback omits `xdp_features` and cannot detect hardware offload support unless an offloaded program is already attached.
 Other netlink errors, including missing feature attributes, are returned without attempting an attach.
 
-### Check Command
+## Check Command
 
 `xdperf check <kind>` runs on the receiving side and compares what arrived with
 what the sender was meant to send.
@@ -93,7 +93,7 @@ what the sender was meant to send.
 | `timing` | When each packet arrived, with the intended schedule | A device to attach XDP to (root) |
 | `arrival` | Where each flow arrived and the bytes its frames carry, with an expectation file | Captures of the receiving ports |
 
-#### `check timing`
+### `check timing`
 
 Records the arrival time of every untagged IPv4/UDP packet without IP options
 to one destination port, then drops it; other traffic passes. It prints
@@ -108,7 +108,7 @@ See the [measurement guide](ja/tx_schedule_measurement.md) (Japanese) for the co
 
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
-| `--device` | `-d` | - | Receiving interface (required) |
+| `--device` | `-d` | - | Receiving interface (required unless `--header` is given) |
 | `--port` | - | `5678` | UDP destination port to record |
 | `--clock` | - | `auto` | Timestamp source: `hw` (NIC receive time), `sw` or `auto`, which prefers `hw` |
 | `--count` | `-c` | - | Packets the sender sends (e.g., `100k`); needed for the `err_*` columns |
@@ -117,7 +117,7 @@ See the [measurement guide](ja/tx_schedule_measurement.md) (Japanese) for the co
 | `--drop-only` | - | `false` | Drop matching packets without recording or counting them; cannot be combined with `--count` |
 | `--header` | - | `false` | Print the CSV column names and exit |
 
-#### `check arrival`
+### `check arrival`
 
 Reads captures of the receiving ports and an expectation file, and compares
 them at three levels. Each level is stricter than the one before:
@@ -134,7 +134,7 @@ destinations of two flows passes `total` and `flow_counts` and fails `arrival`.
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
 | `--expect` | - | - | Expectation file (required) |
-| `--capture` | - | - | `<name>=<pcap file>`, the frames one receiving port saw; repeat for every port (pcap or pcapng, whole frames) |
+| `--capture` | - | - | `<name>=<pcap file>`, the frames one receiving port saw; repeat for every port, at least one is required (pcap or pcapng, whole frames) |
 | `--json` | `-j` | `false` | Output the report in JSON format |
 
 The expectation file names the flows. `key` says where a frame carries the
@@ -163,7 +163,7 @@ from the specification and the intended routing, not from the code that
 generates or forwards the traffic: an expectation derived from that code
 repeats its mistakes. See [examples/check-arrival](../examples/check-arrival/).
 
-### Run Command - Operating Modes
+## Run Command - Operating Modes
 
 For packet traffic, `xdperf run` uses the modes below.
 `--tcp-server` and plugin-driven TCP traffic have additional rules described
@@ -187,7 +187,7 @@ in [TCP and mixed modes](#tcp-and-mixed-modes).
 | false | true | false | Count received only |
 | false | true | true | Echo server |
 
-### Option Reference
+## Option Reference
 
 | Option | Short | Required | Default | Description |
 |--------|-------|----------|---------|-------------|
@@ -210,7 +210,7 @@ in [TCP and mixed modes](#tcp-and-mixed-modes).
 | `--plugin-language` | `-L` | No | (auto-detected) | Plugin language (`go`, `tinygo`, or `c`) |
 | `--plugin-config` | `--cfg` | No | - | Plugin configuration in JSON format |
 | `--plugin-config-path` | `--cfgpath` | No | - | Path to JSON configuration file |
-| `--debugmode` | `-D` | No | `0` | Debug level (0: off, 1: on, 2: verbose) |
+| `--debugmode` | `-D` | No | `0` | Debug output (0: off, 1 or more: on) |
 | `--infinite` | - | No | `false` | Send until interrupted, at maximum speed unless the plugin sets a schedule |
 | `--batch-size` | - | No | `256` (`8` for TCP with `cps` on veth) | Syscall batch size tuning |
 | `--otlp-endpoint` | - | No | - | OTLP gRPC endpoint (`host:port`) to export metrics. Empty to disable |
@@ -218,7 +218,7 @@ in [TCP and mixed modes](#tcp-and-mixed-modes).
 | `--otlp-insecure` | - | No | `false` | Use insecure (plaintext) gRPC connection for OTLP export |
 | `--otlp-attributes` | - | No | - | Additional OTLP resource attributes (`key=value,key=value`) |
 
-### TCP and Mixed Modes
+## TCP and Mixed Modes
 
 TCP senders use `--plugin tcpflow.go` or another plugin returning `kind: "tcp_flow"`.
 TCP-only sets and mixed packet/TCP sets share the mixed engine.
@@ -325,12 +325,12 @@ The [RX diagnostic table](ja/tcp_stream.md#混合モードの-rx-診断) explain
 `rx_other`, and `rx_invalid_tcp` counters; these are classifications, not a
 measurement of lost replies.
 
-### Option Details
+## Option Details
 
 The count/duration/PPS constraints below apply to the plugin packet and mixed
 sender modes. Receive-only and TCP-only modes use the rules above.
 
-#### `--device`, `-d` (Required)
+### `--device`, `-d` (Required)
 
 Specifies the network interface to send packets through.
 
@@ -338,7 +338,7 @@ Specifies the network interface to send packets through.
 sudo xdperf run --device eth0 --count 1000
 ```
 
-#### `--count`, `-c` / `--duration`, `-t`
+### `--count`, `-c` / `--duration`, `-t`
 
 Specify a frame limit or duration; explicit `--count` and `--duration` cannot be combined.
 Finite TCP-only sets can omit both; sets containing packets require one.
@@ -346,6 +346,9 @@ Finite TCP-only sets can omit both; sets containing packets require one.
 **`--count`**: Total TX worker frame limit (mixed TCP may finish earlier). Supports suffixes:
 - `k` = 1,000 (e.g., `100k` = 100,000)
 - `m` = 1,000,000 (e.g., `1m` = 1,000,000)
+- `g` = 1,000,000,000 (e.g., `2g` = 2,000,000,000)
+
+Suffixes are case-insensitive.
 
 **Note**: When `--infinite` is set, `--count` specifies the number of packet pools (packet templates) instead of total packets to send.
 
@@ -389,9 +392,9 @@ sudo xdperf run --device eth0 --duration 10s --pps 100k
 sudo xdperf run --device eth0 --count 1000 --duration 10s
 ```
 
-#### `--pps`
+### `--pps`
 
-Target packets per second. Supports the same suffixes as `--count` (`k`, `m`).
+Target packets per second. Supports the same suffixes as `--count` (`k`, `m`, `g`).
 If not specified, packets are sent at maximum speed.
 
 Packet-only runs space packets evenly: with several workers, each sends every Nth packet of one common schedule.
@@ -424,7 +427,7 @@ sudo xdperf run --device eth0 --count 1m
 sudo xdperf run --device eth0 --pps 100k  # requires --count or --duration
 ```
 
-#### `--parallelism`, `-l`
+### `--parallelism`, `-l`
 
 Number of parallel threads for packet sending. Each thread is pinned to a separate CPU core.
 
@@ -447,7 +450,7 @@ sudo xdperf run --device eth0 --count 100k --parallelism 16
 sudo xdperf run --device eth0 --count 5 --parallelism 10
 ```
 
-#### `--cpu-mode`
+### `--cpu-mode`
 
 Controls which CPU cores the parallel sending threads are pinned to. By default (`auto`), XDPerf detects the NIC's NUMA node and pins worker threads to CPUs on that node, reducing cross-node memory access on multi-socket servers.
 
@@ -494,7 +497,7 @@ sudo xdperf run --device eth0 --count 10k --infinite --cpu-mode 8,10,12,14
 sudo xdperf run --device eth0 --count 10k --parallelism 16 --infinite --cpu-mode balanced
 ```
 
-#### `--send`, `-s` / `--recv`, `-r`
+### `--send`, `-s` / `--recv`, `-r`
 
 Control send and receive modes. By default, `--send` is enabled and `--recv` is disabled.
 
@@ -515,7 +518,7 @@ sudo xdperf run --device eth0 --count 1m --recv
 sudo xdperf run --device eth0 --send=false --recv
 ```
 
-#### `--swap-resp`, `--swap`
+### `--swap-resp`, `--swap`
 
 When enabled, swap source and destination in response packets. Useful for echo server scenarios.
 
@@ -523,7 +526,7 @@ When enabled, swap source and destination in response packets. Useful for echo s
 sudo xdperf run --device eth0 --send=false --recv --swap-resp
 ```
 
-#### `--plugin`, `-p`
+### `--plugin`, `-p`
 
 Plugin name must follow the format `<name>.<language>`.
 
@@ -542,7 +545,7 @@ sudo xdperf run --device eth0 --count 1000 --plugin simpleudp.tinygo
 sudo xdperf run --device eth0 --count 1000 --plugin simpleudp.go
 ```
 
-#### `--plugin-language`, `-L`
+### `--plugin-language`, `-L`
 
 Explicitly specify the plugin language. If omitted, it is automatically detected from the plugin name suffix.
 
@@ -555,13 +558,13 @@ not identify the language or when overriding it.
 sudo xdperf run --device eth0 --count 1000 --plugin myplug --plugin-language go
 ```
 
-#### `--plugin-config`, `--cfg`
+### `--plugin-config`, `--cfg`
 
 Pass plugin configuration as a JSON string. The available parameters depend on the plugin.
 
 For plugin-specific configuration options, see [Plugin Development Guide](../plugins/README.md#simpleudp-plugin-configuration).
 
-#### `--plugin-config-path`, `--cfgpath`
+### `--plugin-config-path`, `--cfgpath`
 
 Load plugin configuration from a JSON file.
 
@@ -574,7 +577,7 @@ sudo xdperf run --device eth0 --count 1m --cfgpath ./config.json
 
 **Note:** If both `--plugin-config` and `--plugin-config-path` are specified, `--plugin-config` takes precedence.
 
-#### `--summary-json`
+### `--summary-json`
 
 Write one JSON object at shutdown with `--summary-json result.json` (or `XDPERF_SUMMARY_JSON=result.json`).
 This works for clients, receive servers, and `--tcp-server`.
@@ -621,7 +624,7 @@ Initialization errors, worker errors, and final statistics/report errors skip th
 SIGKILL and crashes cannot produce a summary.
 A JSON statistics read or file write failure returns a nonzero exit status; a file write failure may leave a partial file.
 
-#### `--show-nic-stats`
+### `--show-nic-stats`
 
 Display NIC-level statistics during execution. Note that these statistics may include other traffic on the same interface.
 
@@ -629,20 +632,20 @@ Display NIC-level statistics during execution. Note that these statistics may in
 sudo xdperf run --device eth0 --count 1m --show-nic-stats
 ```
 
-#### `--debugmode`, `-D`
+### `--debugmode`, `-D`
 
 Set debug output level.
 
 | Level | Description |
 |-------|-------------|
 | `0` | Debug output disabled (default) |
-| `1` | Debug logging enabled |
+| `1` or more | Debug logging, and the verifier log when a BPF program fails to load. Larger values do the same as `1` |
 
 ```shell
 sudo xdperf run --device eth0 --count 100 --debugmode 1
 ```
 
-#### `--infinite`
+### `--infinite`
 
 Enable infinite mode. In this mode, packets are sent continuously, at maximum speed or at the times of the plugin's schedule when it returns one, until Ctrl-C (SIGINT) or SIGTERM stops the run at once.
 With TCP flow variants (TCP-only or mixed), the first signal starts a drain instead: packet variants, new TCP connections and new TCP data stop, and each open TCP flow is closed with FIN once its outstanding data is acknowledged.
@@ -665,7 +668,7 @@ sudo xdperf run --device eth0 --count 10k --parallelism 4 --infinite
 sudo xdperf run --device eth0 --count 10k --parallelism 8 --infinite --batch-size 256
 ```
 
-#### `--batch-size`
+### `--batch-size`
 
 Tune the syscall batch size for `bpf_prog_run` (applies to infinite and
 max-speed modes; packet-only runs with `--pps` or a plugin schedule always use 1,
@@ -688,7 +691,7 @@ sudo xdperf run --device eth0 --count 1m --batch-size 64
 sudo xdperf run --device eth0 --count 10k --infinite --batch-size 256 --parallelism 8
 ```
 
-#### `--otlp-endpoint` / `--otlp-interval` / `--otlp-insecure` / `--otlp-attributes`
+### `--otlp-endpoint` / `--otlp-interval` / `--otlp-insecure` / `--otlp-attributes`
 
 Export runtime statistics to an OpenTelemetry Collector over OTLP/gRPC.
 Setting `--otlp-endpoint` opts in; without it, no OTel SDK code runs and
@@ -766,7 +769,7 @@ service:
       exporters: [debug]
 ```
 
-#### Capturing transmitted packets (xdp-ninja)
+### Capturing transmitted packets (xdp-ninja)
 
 `xdperf run` transmits via XDP and does not write a pcap itself. Capture the
 generated traffic with [xdp-ninja](https://github.com/takehaya/xdp-ninja), an
@@ -785,7 +788,7 @@ sudo xdp-ninja -i eth0 "eth/ipv4/udp/gtp/ipv4/udp" | tcpdump -n -r -
 See the [xdp-ninja README](https://github.com/takehaya/xdp-ninja) for the full
 DSL filter syntax and capture modes.
 
-### Option Constraints Summary
+## Option Constraints Summary
 
 These are plugin-sender constraints; TCP and responder exceptions are listed
 in [TCP and mixed modes](#tcp-and-mixed-modes).
