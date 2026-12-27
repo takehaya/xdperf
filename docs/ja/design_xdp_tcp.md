@@ -612,7 +612,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 テンプレートが最大セグメント長ちょうどだと、フルサイズのセグメントはサイズ調整をしないので `data_end` が変わらない。
 その結果、前回そのページを使った側の長さが残る。veth では、対向の XDP プログラムが同じページをその場で 54 バイトの ACK に縮めて返している。
 対策として、live frames に渡すフレームを最大セグメント長 + 1 バイトにし、毎回 `bpf_xdp_adjust_tail` が走るようにした。
-example のレスポンダケースでは `bad_length == 0` も検査する。
+`tcpstream` のストリーム転送とリクエスト応答のテストでは、レスポンダの最終統計で `bad_length`、`unexpected`、`ts_missing`、`mtu_drops` がすべて 0 であることも確認する。
 
 2 回目のレビュー:
 

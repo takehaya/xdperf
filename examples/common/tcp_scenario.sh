@@ -288,12 +288,13 @@ check_respond_server() {
     local vals
     vals="$(summary_fields responder "$summary" tcp_server \
         accepted closed closed_implicit bytes responses response_bytes \
-        resp_too_large unexpected bad_length build_errors \
+        resp_too_large unexpected bad_length ts_missing mtu_drops build_errors \
         fin_sent fin_rcvd rst_rcvd rst_sent)" || return 1
     local srv_accepted srv_closed srv_closed_implicit srv_bytes srv_responses srv_resp_bytes
-    local srv_too_large srv_unexpected srv_badlen srv_build_err srv_fin_sent srv_fin_rcvd srv_rst_rcvd srv_rst_sent
+    local srv_too_large srv_unexpected srv_badlen srv_ts_missing srv_mtu_drops srv_build_err
+    local srv_fin_sent srv_fin_rcvd srv_rst_rcvd srv_rst_sent
     read -r srv_accepted srv_closed srv_closed_implicit srv_bytes srv_responses srv_resp_bytes \
-        srv_too_large srv_unexpected srv_badlen srv_build_err \
+        srv_too_large srv_unexpected srv_badlen srv_ts_missing srv_mtu_drops srv_build_err \
         srv_fin_sent srv_fin_rcvd srv_rst_rcvd srv_rst_sent <<< "$vals"
 
     echo "  responder: accepted=${srv_accepted} closed=${srv_closed} closed_implicit=${srv_closed_implicit} bytes=${srv_bytes} responses=${srv_responses} response_bytes=${srv_resp_bytes} resp_too_large=${srv_too_large}"
@@ -307,6 +308,8 @@ check_respond_server() {
     assert_num_eq responder resp_too_large "$srv_too_large" 0 || ok=0
     assert_num_eq responder unexpected "$srv_unexpected" 0 || ok=0
     assert_num_eq responder bad_length "$srv_badlen" 0 || ok=0
+    assert_num_eq responder ts_missing "$srv_ts_missing" 0 || ok=0
+    assert_num_eq responder mtu_drops "$srv_mtu_drops" 0 || ok=0
     assert_num_eq responder build_errors "$srv_build_err" 0 || ok=0
     if [ "$strict_close" -eq 1 ]; then
         assert_num_eq responder closed_implicit "$srv_closed_implicit" 0 || ok=0
@@ -466,6 +469,15 @@ run_tcp_case() {
     return 1
 }
 
+# Both streaming clients can finish even if a later segment masks a drop.
+check_stream_server_errors() {
+    local field ok=1
+    for field in unexpected bad_length ts_missing mtu_drops; do
+        assert_num_eq responder "$field" "$(srv_field "$field")" 0 || ok=0
+    done
+    [ "$ok" -eq 1 ]
+}
+
 # Run one case against the XDP responder: <name> <listen> <tcp-dst> <server args> [client args...]
 # (server args is a single string, split on spaces; "" for none)
 run_tcp_server_case() {
@@ -491,13 +503,12 @@ run_tcp_server_case() {
     sleep 0.5
     stop_xdp_server
 
-    local tx_done tx_failed tx_acked tx_rtx tx_segs srv_accepted srv_closed srv_bytes srv_unexpected srv_badlen
+    local tx_done tx_failed tx_acked tx_rtx tx_segs srv_accepted srv_closed srv_bytes
     tx_done="$(tx_field done)"; tx_failed="$(tx_field failed)"; tx_acked="$(tx_field bytes_acked)"; tx_rtx="$(tx_field retransmits)"
     tx_segs="$(tx_field data_segments)"
-    srv_accepted="$(srv_field accepted)"; srv_closed="$(srv_field closed)"; srv_bytes="$(srv_field bytes)"; srv_unexpected="$(srv_field unexpected)"
-    srv_badlen="$(srv_field bad_length)"
+    srv_accepted="$(srv_field accepted)"; srv_closed="$(srv_field closed)"; srv_bytes="$(srv_field bytes)"
     echo "  sender:    done=${tx_done} failed=${tx_failed} bytes_acked=${tx_acked} retransmits=${tx_rtx}"
-    echo "  responder: accepted=${srv_accepted} closed=${srv_closed} bytes=${srv_bytes} unexpected=${srv_unexpected}"
+    echo "  responder: accepted=${srv_accepted} closed=${srv_closed} bytes=${srv_bytes}"
 
     local ok=1
     [ "${tx_done:-0}" -eq "${FLOWS}" ] || { print_error "sender: done=${tx_done} != ${FLOWS}"; ok=0; }
@@ -506,9 +517,7 @@ run_tcp_server_case() {
     [ "${srv_accepted:-0}" -eq "${FLOWS}" ] || { print_error "responder: accepted=${srv_accepted} != ${FLOWS}"; ok=0; }
     [ "${srv_closed:-0}" -eq "${FLOWS}" ] || { print_error "responder: closed=${srv_closed} != ${FLOWS}"; ok=0; }
     [ "${srv_bytes:-0}" -eq "${expected_bytes}" ] || { print_error "responder: bytes=${srv_bytes} != ${expected_bytes}"; ok=0; }
-    [ "${srv_unexpected:-1}" -eq 0 ] || { print_error "responder: unexpected=${srv_unexpected}"; ok=0; }
-    # truncated frames (IP length beyond the frame) must never reach the responder
-    [ "${srv_badlen:-1}" -eq 0 ] || { print_error "responder: bad_length=${srv_badlen}"; ok=0; }
+    check_stream_server_errors || ok=0
     # No loss is injected here, so retransmissions mean the client and the
     # responder disagree (e.g. a missing PSH leaves the tail of each window
     # unacked until RTO with --tcp-ack-every). Allow 1% for scheduling noise.
@@ -604,17 +613,14 @@ run_linux_client_case() {
         return 1
     fi
 
-    local srv_accepted srv_closed srv_bytes srv_unexpected srv_badlen
-    srv_accepted="$(srv_field accepted)"; srv_closed="$(srv_field closed)"; srv_bytes="$(srv_field bytes)"; srv_unexpected="$(srv_field unexpected)"
-    srv_badlen="$(srv_field bad_length)"
-    echo "  responder: accepted=${srv_accepted} closed=${srv_closed} bytes=${srv_bytes} unexpected=${srv_unexpected}"
+    local srv_accepted srv_closed srv_bytes
+    srv_accepted="$(srv_field accepted)"; srv_closed="$(srv_field closed)"; srv_bytes="$(srv_field bytes)"
+    echo "  responder: accepted=${srv_accepted} closed=${srv_closed} bytes=${srv_bytes}"
     local ok=1
     [ "${srv_accepted:-0}" -eq 1 ] || { print_error "responder: accepted=${srv_accepted} != 1"; ok=0; }
     [ "${srv_closed:-0}" -eq 1 ] || { print_error "responder: closed=${srv_closed} != 1"; ok=0; }
     [ "${srv_bytes:-0}" -eq "${expected_bytes}" ] || { print_error "responder: bytes=${srv_bytes} != ${expected_bytes}"; ok=0; }
-    [ "${srv_unexpected:-1}" -eq 0 ] || { print_error "responder: unexpected=${srv_unexpected}"; ok=0; }
-    # truncated frames (IP length beyond the frame) must never reach the responder
-    [ "${srv_badlen:-1}" -eq 0 ] || { print_error "responder: bad_length=${srv_badlen}"; ok=0; }
+    check_stream_server_errors || ok=0
     if [ "$ok" -eq 1 ]; then
         print_success "case ${name}: PASS"
         return 0
