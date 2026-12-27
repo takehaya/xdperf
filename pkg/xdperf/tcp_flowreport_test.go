@@ -2,6 +2,7 @@ package xdperf
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/csv"
 	"net"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/ringbuf"
 	"github.com/takehaya/xdperf/pkg/coreelf"
 	"github.com/takehaya/xdperf/pkg/guest"
 	"go.uber.org/zap"
@@ -181,5 +183,48 @@ func TestTCPFlowReportRingbufBPF(t *testing.T) {
 	// Verify tcpRunError reports ringbuf drops with non-zero error.
 	if err := x.tcpRunError(coreelf.BpfTcpStats{RingbufDrops: 2}); err == nil {
 		t.Fatal("tcpRunError ignored RingbufDrops")
+	}
+}
+
+func TestTCPFlowRecordLayout(t *testing.T) {
+	want := tcpFlowRecord{ConnectionID: 1<<40 + 1, TxPkts: 2, TxData: 3, TxRtx: 4, RxPkts: 5, RxReplies: 6,
+		BytesAcked: 7, FlowIdx: 0x12345678, SrcPort: 0xabcd, State: 8, TemplateID: 9}
+	raw, err := binary.Append(nil, binary.NativeEndian, want)
+	if err != nil || len(raw) != 64 || tcpFlowRecordSize != 64 {
+		t.Fatalf("record size %d, decoder size %d: %v", len(raw), tcpFlowRecordSize, err)
+	}
+	if got, err := decodeTCPFlowRecord(raw); err != nil || got != want {
+		t.Fatalf("decoded %+v, want %+v: %v", got, want, err)
+	}
+	if _, err := decodeTCPFlowRecord(raw[:63]); err == nil {
+		t.Fatal("accepted a truncated flow record")
+	}
+}
+
+// tcp_flow_record has no BTF type. Check the bytes emitted by the program
+// before CSV formatting discards the flow index and merges the two IDs.
+func checkTCPFlowRecords(t *testing.T, rd *ringbuf.Reader) {
+	t.Helper()
+	if err := rd.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	// Slot 1 wraps from flow 3 to 1. Slot 2 recycles flow 2 twice.
+	evicted := map[uint64]uint32{0: 1, 1: 2, 3: 2}
+	for range 3 {
+		sample, err := rd.Read()
+		if err != nil || len(sample.RawSample) != 64 {
+			t.Fatalf("expected a 64-byte tcp_flow_record, got %d bytes: %v", len(sample.RawSample), err)
+		}
+		got, err := decodeTCPFlowRecord(sample.RawSample)
+		idx, ok := evicted[got.ConnectionID]
+		want := tcpFlowRecord{ConnectionID: got.ConnectionID, TxPkts: 11, TxData: 12, TxRtx: 13, RxPkts: 14, RxReplies: 15,
+			BytesAcked: 1<<40 + 16, FlowIdx: idx, SrcPort: 65530 + uint16(idx), State: tcpFlowDone, TemplateID: 1}
+		if err != nil || !ok || got != want {
+			t.Fatalf("evicted record %+v, want %+v (remaining IDs %v): %v", got, want, evicted, err)
+		}
+		delete(evicted, got.ConnectionID)
+	}
+	if n := rd.AvailableBytes(); n != 0 {
+		t.Fatalf("unexpected %d bytes after three evictions", n)
 	}
 }

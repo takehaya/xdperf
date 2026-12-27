@@ -742,8 +742,11 @@ func (x *Xdperf) tcpWorker(ctx context.Context, cpu int, prog *ebpf.Program, run
 	}
 }
 
-// runTCP drives TCP flow variants through the mixed engine.
-func (x *Xdperf) runTCP(ctx context.Context) error {
+type tcpWorkerFunc func(context.Context, int, *ebpf.Program, *ebpf.RunOptions, time.Duration, time.Duration) error
+
+// runTCP drives TCP flow variants through the mixed engine. Passing the worker
+// lets live tests bound TX calls without adding checks to the packet loop.
+func (x *Xdperf) runTCP(ctx context.Context, worker tcpWorkerFunc) error {
 	t, template, err := x.tcpRunTarget()
 	if err != nil {
 		return err
@@ -842,7 +845,7 @@ func (x *Xdperf) runTCP(ctx context.Context) error {
 		go func(slot, cpu int, p *ebpf.Program) {
 			defer wg.Done()
 			defer p.Close()
-			if err := x.tcpWorker(ctx, cpu, p, runOpts, interval, sleep); err != nil {
+			if err := worker(ctx, cpu, p, runOpts, interval, sleep); err != nil {
 				x.Logger.Error("tcp worker failed", zap.Int("cpu", cpu), zap.Int("slot", slot), zap.Error(err))
 				stop.once.Do(func() { stop.firstErr = err; cancel() })
 			}
