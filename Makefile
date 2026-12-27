@@ -107,15 +107,19 @@ complexity: ## Check cognitive and cyclomatic complexity of Go and C functions (
 lint: ## Run lefthook, fmt and lint for this project.
 	lefthook run pre-commit --all-files
 
-# Feed NUL-separated paths on stdin because --file takes one path per flag and
-# --files-from-stdin splits on NUL. Exclude deleted paths (--diff-filter=d) so
-# tools are not invoked on missing files, and fail if fixers modify files.
+# --file takes one path per flag and --files-from-stdin splits on NUL;
+# --diff-filter=d omits deleted paths that hooks cannot open. git diff runs
+# twice because sh has no pipefail (the piped call alone would exit 0 on a bad
+# base ref) and to skip lefthook when nothing changed. --fail-on-changes is
+# needed because lefthook defaults to fail_on_changes: never, which lets CI
+# pass after a fixer edits a file; --no-stage-fixed is needed because lint-ci
+# is not a commit, so lefthook must not stash unstaged changes.
 .PHONY: lint-ci
 lint-ci: ## Run lefthook for CI
 	FILES="$$(git diff --name-only --diff-filter=d $(DIFF_FROM_BRANCH_NAME) HEAD)" && \
 	if [ -n "$$FILES" ]; then \
 		git diff --name-only -z --diff-filter=d $(DIFF_FROM_BRANCH_NAME) HEAD \
-			| lefthook run pre-commit --files-from-stdin --fail-on-changes; \
+			| lefthook run pre-commit --files-from-stdin --fail-on-changes --no-stage-fixed; \
 	fi
 
 .PHONY: nilaway
