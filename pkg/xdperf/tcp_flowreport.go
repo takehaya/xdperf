@@ -210,19 +210,24 @@ func (x *Xdperf) startTCPFlowReportStreamer() (*tcpFlowReportStreamer, error) {
 	if x.cfg.TCPFlowReport == "" || !x.mixed.features.FlowReport {
 		return nil, nil
 	}
+	rd, err := ringbuf.NewReader(x.bpfobjs.TcpFlowRb)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open tcp_flow_rb reader: %w", err)
+	}
 	f, err := os.Create(x.cfg.TCPFlowReport)
 	if err != nil {
+		_ = rd.Close()
 		return nil, fmt.Errorf("failed to create flow report: %w", err)
 	}
 	cw := csv.NewWriter(f)
-	if err := cw.Write(tcpFlowReportHeader); err != nil {
+	if err = cw.Write(tcpFlowReportHeader); err == nil {
+		cw.Flush()
+		err = cw.Error()
+	}
+	if err != nil {
+		_ = rd.Close()
 		_ = f.Close()
 		return nil, fmt.Errorf("failed to write flow report header: %w", err)
-	}
-	rd, err := ringbuf.NewReader(x.bpfobjs.TcpFlowRb)
-	if err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("failed to open tcp_flow_rb reader: %w", err)
 	}
 	s := &tcpFlowReportStreamer{
 		path:      x.cfg.TCPFlowReport,
@@ -264,15 +269,6 @@ func (s *tcpFlowReportStreamer) run() {
 		s.rx += rec.RxPkts
 		s.replies += rec.RxReplies
 	}
-}
-
-func (s *tcpFlowReportStreamer) abort() {
-	if s == nil {
-		return
-	}
-	_ = s.rd.Close()
-	<-s.done
-	_ = s.file.Close()
 }
 
 // finish flushes remaining ringbuf records (without discarding tail records),

@@ -95,12 +95,7 @@ func readCollection(constants map[string]any, sizes map[string]uint32, mixed boo
 	if !mixed {
 		target = &base
 	}
-	err = spec.LoadAndAssign(target, nil)
-	if err != nil {
-		if debugMode {
-			// Retry with verbose verifier log (expensive — can OOM in small VMs)
-			return nil, nil, fmt.Errorf("fail to load bpf objects: %w", loadWithVerifierLog(spec, target))
-		}
+	if err := loadWithDebugRetry(spec.LoadAndAssign, target, nil, debugMode); err != nil {
 		return nil, nil, fmt.Errorf("fail to load bpf objects: %w", err)
 	}
 
@@ -233,29 +228,25 @@ func LoadDummyProgram() (*ebpf.Program, func(), error) {
 	return prog, cleanup, nil
 }
 
-// loadWithVerifierLog retries loading with verbose verifier log and returns the error.
-// Only called in debug mode — instruction-level verifier logging is expensive and
-// can OOM in memory-constrained CI VMs (especially on older kernels like 6.1).
-func loadWithVerifierLog(spec *ebpf.CollectionSpec, objs any) error {
-	return loadWithVerifierLogOpts(spec, objs, nil)
-}
-
-func loadWithVerifierLogOpts(spec *ebpf.CollectionSpec, objs any, base *ebpf.CollectionOptions) error {
-	opts := ebpf.CollectionOptions{
-		Programs: ebpf.ProgramOptions{LogSizeStart: 1 << 30, LogLevel: ebpf.LogLevelInstruction},
-	}
-	if base != nil {
-		opts.MapReplacements = base.MapReplacements
-	}
-	err := spec.LoadAndAssign(objs, &opts)
-	if err == nil {
-		return nil
-	}
-	var verr *ebpf.VerifierError
-	if !errors.As(err, &verr) {
+// Retry only in debug mode: instruction logging can exhaust a small VM.
+// Both attempts assign to the same target, so a successful retry transfers
+// ownership to the caller just like a successful first load.
+func loadWithDebugRetry(load func(any, *ebpf.CollectionOptions) error, target any, base *ebpf.CollectionOptions, debug bool) error {
+	err := load(target, base)
+	if err == nil || !debug {
 		return err
 	}
-	fmt.Printf("%+v\n", verr)
+	opts := ebpf.CollectionOptions{}
+	if base != nil {
+		opts = *base
+	}
+	opts.Programs.LogSizeStart = 1 << 30
+	opts.Programs.LogLevel = ebpf.LogLevelInstruction
+	err = load(target, &opts)
+	var verr *ebpf.VerifierError
+	if errors.As(err, &verr) {
+		fmt.Printf("%+v\n", verr)
+	}
 	return err
 }
 
@@ -302,10 +293,7 @@ func LoadTCPServerProgram(objs *BpfObjects, spec *ebpf.CollectionSpec, debug ...
 		XdpRxTcpServer *ebpf.Program `ebpf:"xdp_rx_tcp_server"`
 	}
 	opts := &ebpf.CollectionOptions{MapReplacements: mapReplacements(objs)}
-	if err := spec.LoadAndAssign(&srv, opts); err != nil {
-		if debugMode {
-			return fmt.Errorf("load tcp server program: %w", loadWithVerifierLogOpts(spec, &srv, opts))
-		}
+	if err := loadWithDebugRetry(spec.LoadAndAssign, &srv, opts, debugMode); err != nil {
 		return fmt.Errorf("load tcp server program: %w", err)
 	}
 	objs.XdpRxTcpServer = srv.XdpRxTcpServer

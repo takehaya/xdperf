@@ -8,12 +8,12 @@
 //
 // There is no timer: SYN-ACK and FIN+ACK are retransmitted only when the
 // peer retransmits its SYN / FIN (reactive, like dperf's server side). Flow
-// state lives in an LRU hash keyed by (peer address, peer port, local
-// address, local port, encap kind, encap id); stale entries are evicted by
+// state lives in an LRU hash keyed by the inner tuple, encapsulation kind
+// and ID, outer endpoints and VLANs. Stale entries are evicted by
 // the LRU or recycled by a new SYN from the same peer. Concurrent packets for
 // the same flow across multiple RX queues are serialized by a non-blocking
-// per-flow atomic trylock (busy): a colliding packet is dropped (busy_drops++)
-// rather than spinning in NAPI, letting TCP retransmission recover cleanly.
+// per-flow atomic trylock (busy). A contended RST is handed to the owner
+// because it will not be retransmitted. Other collisions count as busy_drops.
 // With --tcp-tunnel enabled, symmetric outer envelopes (QinQ, VXLAN, GENEVE,
 // GTP-U, GRE v0 with optional key, IPIP/SIT, single-label MPLS) are parsed and rewritten
 // in place; asymmetric tunnels (SRv6, GRE with C/R/S, GTP-U ext, multi-MPLS)
@@ -54,17 +54,23 @@ enum tcp_srv_encap_kind {
 };
 
 struct tcp_srv_key {
-    __u32 addr[4];    // inner peer address, network byte order; IPv4 in addr[0]
-    __u32 local[4];   // inner local address (listen address may be wildcard)
-    __u32 encap_id;   // tenant discriminator (VNI / TEID / MPLS label / VLANs / GRE key)
+    __u32 addr[4];      // inner peer address, network byte order; IPv4 in addr[0]
+    __u32 local[4];     // inner local address (listen address may be wildcard)
+    __u32 outer_src[4]; // full endpoints distinguish tunnels carrying identical inner tuples
+    __u32 outer_dst[4];
+    __u32 encap_id;   // VNI / TEID / MPLS label / GRE key
+    __u32 vlan_pair;  // outer VID << 12 | inner VID
     __u16 port;       // inner peer port, host byte order
     __u16 local_port; // inner listen port, host byte order
-    __u32 encap_kind; // low byte: tcp_srv_encap_kind, high 24 bits: VLANs for keyed GRE
+    __u8 encap_kind;
+    __u8 outer_ip_ver;
+    __u8 outer_vlans; // distinguish a priority tag (VID 0) from an absent tag
+    __u8 pad;
 };
-_Static_assert(sizeof(struct tcp_srv_key) == 44, "tcp_srv_key size");
+_Static_assert(sizeof(struct tcp_srv_key) == 80, "tcp_srv_key size");
 
 struct tcp_srv_flow {
-    __u32 busy; // atomic trylock: 0 = idle, 1 = held (kept 1 on delete)
+    __u64 busy; // 0 = idle, 1 = held, (seq << 32) | 2 = held with pending RST
     __u8 state;
     __u8 wscale_ok;        // peer offered window scaling in its SYN
     __u8 ts_ok;            // peer offered RFC 7323 Timestamps in its SYN
@@ -85,17 +91,11 @@ struct tcp_srv_flow {
     __u64 bytes_rcvd;
     __u64 last_ns;
 };
-_Static_assert(sizeof(struct tcp_srv_flow) == 64, "tcp_srv_flow size");
+_Static_assert(sizeof(struct tcp_srv_flow) == 72, "tcp_srv_flow size");
 
 static __always_inline int tcp_srv_trylock(struct tcp_srv_flow *f)
 {
     return __sync_val_compare_and_swap(&f->busy, 0, 1) == 0;
-}
-
-static __always_inline void tcp_srv_unlock(struct tcp_srv_flow *f)
-{
-    // BPF_XCHG provides full barrier semantics on all architectures (including ARM64).
-    (void)__sync_lock_test_and_set(&f->busy, 0);
 }
 
 static __always_inline __u32 tcp_srv_ts_clock(struct tcp_srv_flow *f, __u64 now)
@@ -234,8 +234,6 @@ struct tcp_srv_reply {
     __u32 ip_end;        // end of inner IP datagram
     __u32 inner_limit;   // enclosing tunnel or frame end bound for inner IP
     __u32 payload_len;   // inner IP payload length (before subtracting TCP hl)
-    __u32 encap_id;      // tenant discriminator
-    __u32 encap_kind;    // low byte: tcp_srv_encap_kind, high 24 bits: VLANs for keyed GRE
     __u32 src_ip[4];     // inner peer IP (network byte order)
     __u32 dst_ip[4];     // inner local IP (network byte order)
     __u64 outer_pseudo;  // outer IPv6 saddr+daddr 16-bit sum for LCO
@@ -393,10 +391,7 @@ enum tcp_srv_next {
 // GTP-U payload. After the VLAN tags, and when a stage returns
 // TCP_SRV_NEXT_IP, proto is the EtherType of the header at off. Past an outer
 // IP header or an MPLS label, proto still holds that header's EtherType, so a
-// later stage must set it before it returns TCP_SRV_NEXT_IP. vlans and
-// vlan_encap_id describe the outer VLAN tags. IPIP and GRE flows are keyed by
-// them, and so is TCP in the first IP header after them, unless the only tag
-// carries the configured vlan_id (tcp_srv_set_vlan_encap).
+// later stage must set it before it returns TCP_SRV_NEXT_IP.
 //
 // The stages load headers into h, tcp_srv_parse_tunnel's 40-byte buffer, and
 // advance c and record the envelope in rep as they go. A stage that passes
@@ -406,8 +401,7 @@ struct tcp_srv_cursor {
     __u32 off;
     __u32 limit;
     __u16 proto;
-    __u8 vlans;          // outer VLAN tags on the wire (0..2)
-    __u32 vlan_encap_id; // outer VID << 12 | inner VID
+    __u8 vlans; // outer VLAN tags on the wire (0..2)
 };
 
 // tcp_srv_reply_map[0] is per-CPU scratch: a field that only some envelopes
@@ -425,8 +419,6 @@ static __always_inline void tcp_srv_reset_envelope(struct tcp_srv_reply *rep)
     rep->ip_end = 0;
     rep->inner_limit = 0;
     rep->payload_len = 0;
-    rep->encap_id = 0;
-    rep->encap_kind = TCP_SRV_ENCAP_NONE;
     rep->outer_ip_ver = 0;
     rep->tagged = 0;
     rep->outer_vlans = 0;
@@ -525,7 +517,8 @@ static __always_inline int tcp_srv_parse_vlans(struct xdp_md *ctx, const struct 
 
     rep->outer_l3_off = c->off;
     rep->outer_vlans = c->vlans;
-    c->vlan_encap_id = ((__u32)outer_vid << 12) | inner_vid;
+    rep->key.outer_vlans = c->vlans;
+    rep->key.vlan_pair = ((__u32)outer_vid << 12) | inner_vid;
     return 1;
 }
 
@@ -566,8 +559,8 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_mpls(struct xdp_md *ctx, 
         return TCP_SRV_NEXT_PASS;
     __u32 label = ((__u32)h[0] << 12) | ((__u32)h[1] << 4) | (h[2] >> 4);
     rep->mpls_off = c->off;
-    rep->encap_kind = TCP_SRV_ENCAP_MPLS;
-    rep->encap_id = label;
+    rep->key.encap_kind = TCP_SRV_ENCAP_MPLS;
+    rep->key.encap_id = label;
     c->off += 4;
     return tcp_srv_peek_ip_version(ctx, h, c);
 }
@@ -669,6 +662,8 @@ static __always_inline int tcp_srv_parse_outer_ip4(struct xdp_md *ctx, struct tc
     if (tot < 20 || c->off + tot > c->limit)
         return 0;
     rep->outer_ip_ver = 4;
+    __builtin_memcpy(rep->key.outer_src, h + 12, 4);
+    __builtin_memcpy(rep->key.outer_dst, h + 16, 4);
     c->limit = c->off + tot;
     c->off += 20;
     return 1;
@@ -689,23 +684,13 @@ static __always_inline int tcp_srv_parse_outer_ip6(struct xdp_md *ctx, struct tc
     if (c->off + 40 + plen > c->limit)
         return 0;
     rep->outer_ip_ver = 6;
+    __builtin_memcpy(rep->key.outer_src, h + 8, 16);
+    __builtin_memcpy(rep->key.outer_dst, h + 24, 16);
     c->limit = c->off + 40 + plen;
     c->off += 40;
     if (tcp_srv_ip6_ext(*next))
         return tcp_srv_outer_ip6_ext(ctx, h, c, next);
     return 1;
-}
-
-// A frame whose first IP header after the outer VLAN tags carries the TCP
-// segment is keyed by those tags, unless the only tag carries the configured
-// vlan_id.
-static __always_inline void tcp_srv_set_vlan_encap(const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
-                                                   const struct tcp_srv_cursor *c)
-{
-    if (c->vlans > 0 && !(cfg->vlan_id && c->vlans == 1)) {
-        rep->encap_kind = TCP_SRV_ENCAP_VLAN;
-        rep->encap_id = c->vlan_encap_id;
-    }
 }
 
 // A symmetric GRE key is echoed in place. Use a distinct kind so key zero
@@ -724,11 +709,10 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_gre(struct xdp_md *ctx, s
         if (c->off + 4 > c->limit || bpf_xdp_load_bytes(ctx, c->off, &key, 4) < 0)
             return TCP_SRV_NEXT_PASS;
         c->off += 4;
-        rep->encap_kind = TCP_SRV_ENCAP_GRE_KEY | (c->vlan_encap_id << 8);
-        rep->encap_id = bpf_ntohl(key);
+        rep->key.encap_kind = TCP_SRV_ENCAP_GRE_KEY;
+        rep->key.encap_id = bpf_ntohl(key);
     } else {
-        rep->encap_kind = TCP_SRV_ENCAP_GRE;
-        rep->encap_id = c->vlan_encap_id;
+        rep->key.encap_kind = TCP_SRV_ENCAP_GRE;
     }
     return tcp_srv_encap_next(c->proto);
 }
@@ -739,8 +723,8 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_vxlan(struct tcp_srv_repl
     // VXLAN (RFC 7348)
     if (h[0] != 0x08 || h[1] || h[2] || h[3] || h[7])
         return TCP_SRV_NEXT_PASS;
-    rep->encap_kind = TCP_SRV_ENCAP_VXLAN;
-    rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
+    rep->key.encap_kind = TCP_SRV_ENCAP_VXLAN;
+    rep->key.encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
     c->off += 8;
     return TCP_SRV_NEXT_ETH;
 }
@@ -755,8 +739,8 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_geneve(struct tcp_srv_rep
     if (opt_bytes > 64)
         return TCP_SRV_NEXT_PASS;
     c->proto = ((__u16)h[2] << 8) | h[3];
-    rep->encap_kind = TCP_SRV_ENCAP_GENEVE;
-    rep->encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
+    rep->key.encap_kind = TCP_SRV_ENCAP_GENEVE;
+    rep->key.encap_id = ((__u32)h[4] << 16) | ((__u32)h[5] << 8) | h[6];
     c->off += 8 + opt_bytes;
     if (c->off > c->limit || c->off > 176)
         return TCP_SRV_NEXT_PASS;
@@ -775,8 +759,8 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_gtpu(struct xdp_md *ctx, 
     if (c->off + 8 + gtp_len > c->limit)
         return TCP_SRV_NEXT_PASS;
     rep->gtpu_off = c->off;
-    rep->encap_kind = TCP_SRV_ENCAP_GTPU;
-    rep->encap_id = ((__u32)h[4] << 24) | ((__u32)h[5] << 16) | ((__u32)h[6] << 8) | h[7];
+    rep->key.encap_kind = TCP_SRV_ENCAP_GTPU;
+    rep->key.encap_id = ((__u32)h[4] << 24) | ((__u32)h[5] << 16) | ((__u32)h[6] << 8) | h[7];
     c->limit = c->off + 8 + gtp_len;
     c->off += 8;
     return tcp_srv_peek_ip_version(ctx, h, c);
@@ -809,8 +793,8 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_udp_tunnel(struct xdp_md 
     return TCP_SRV_NEXT_PASS;
 }
 
-static __always_inline enum tcp_srv_next tcp_srv_parse_outer(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg,
-                                                             struct tcp_srv_reply *rep, __u8 *h, struct tcp_srv_cursor *c)
+static __always_inline enum tcp_srv_next tcp_srv_parse_outer(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u8 *h,
+                                                             struct tcp_srv_cursor *c)
 {
     // Check first IP header: either bare/VLAN inner TCP or outer tunnel IP.
     __u8 next = 0;
@@ -824,14 +808,14 @@ static __always_inline enum tcp_srv_next tcp_srv_parse_outer(struct xdp_md *ctx,
     if (!ok)
         return TCP_SRV_NEXT_PASS;
     if (next == IPPROTO_TCP) {
-        tcp_srv_set_vlan_encap(cfg, rep, c);
+        if (c->vlans)
+            rep->key.encap_kind = TCP_SRV_ENCAP_VLAN;
         return TCP_SRV_NEXT_IP;
     }
 
     // Outer tunnel protocol dispatch (asymmetric SRv6 / GRE with C/R/S / GTP ext -> XDP_PASS).
     if (next == IPPROTO_IPIP || next == IPPROTO_IPV6) {
-        rep->encap_kind = TCP_SRV_ENCAP_IPIP;
-        rep->encap_id = c->vlan_encap_id;
+        rep->key.encap_kind = TCP_SRV_ENCAP_IPIP;
         c->proto = next == IPPROTO_IPIP ? ETH_P_IP : ETH_P_IPV6;
         return TCP_SRV_NEXT_IP;
     }
@@ -944,7 +928,7 @@ __noinline int tcp_srv_parse_tunnel(struct xdp_md *ctx)
     if (c.proto == ETH_P_MPLS_UC)
         stage = tcp_srv_parse_mpls(ctx, rep, h, &c);
     else
-        stage = tcp_srv_parse_outer(ctx, cfg, rep, h, &c);
+        stage = tcp_srv_parse_outer(ctx, rep, h, &c);
     if (stage == TCP_SRV_NEXT_ETH)
         stage = tcp_srv_parse_inner_eth(ctx, rep, h, &c);
     if (stage != TCP_SRV_NEXT_IP || c.off > TCP_SRV_MAX_L3_OFF)
@@ -1569,8 +1553,7 @@ static __always_inline int tcp_srv_parse_envelope(struct xdp_md *ctx, const stru
         env->tagged = rep->tagged;
         __builtin_memcpy(rep->key.addr, rep->src_ip, 16);
         __builtin_memcpy(rep->key.local, rep->dst_ip, 16);
-        rep->key.encap_id = rep->encap_id;
-        rep->key.encap_kind = rep->encap_kind;
+        rep->key.outer_ip_ver = rep->outer_ip_ver;
         return 1;
     }
     return tcp_srv_parse_bare(ctx, cfg, rep, env);
@@ -2358,7 +2341,7 @@ static __always_inline enum tcp_srv_verdict tcp_srv_decide(const struct tcp_srv_
     return v;
 }
 
-// Fast recycle in place while holding f->busy == 1 (a SYN_RCVD flow with
+// Fast recycle in place while holding f->busy (a SYN_RCVD flow with
 // another ISN, LAST_ACK, FIN_WAIT, or TIME_WAIT): avoids a map allocation and
 // keeps updates serialized across CPUs. TIME_WAIT was already counted in
 // st->closed.
@@ -2536,6 +2519,63 @@ __noinline int tcp_srv_build_reply(struct xdp_md *ctx)
     return 0;
 }
 
+static __always_inline __u64 tcp_srv_pending_rst(__u32 seq)
+{
+    return ((__u64)seq << 32) | 2;
+}
+
+// A reset races with the owner's release, never with an unlocked delete.
+// If the owner advanced rcv_nxt or rolled back a reply, discard the stale
+// request only if a newer matching request has not taken its place.
+static __always_inline void tcp_srv_release(struct tcp_srv_flow *f, struct tcp_srv_stats *st, const struct tcp_srv_key *key)
+{
+    __u64 pending = __sync_val_compare_and_swap(&f->busy, 1, 0);
+    if (pending == 1 || pending == 0)
+        return;
+    __u64 want = tcp_srv_pending_rst(f->rcv_nxt);
+    if (pending != want) {
+        __u64 current = __sync_val_compare_and_swap(&f->busy, pending, 0);
+        if (current == pending)
+            return;
+        if (current != want)
+            goto unlock;
+    }
+    __u8 state = f->state;
+    long err = bpf_map_delete_elem(&tcp_srv_flow_map, key);
+    if (err == 0) {
+        if (state != TS_SYN_RCVD && state != TS_TIME_WAIT)
+            st->reset_est++;
+        return;
+    }
+    if (err == -ENOENT)
+        return;
+unlock:
+    (void)__sync_lock_test_and_set(&f->busy, 0);
+}
+
+// Only the owner knows where the receive point will be after commit or
+// rollback. Hand it the first contended reset without sampling rcv_nxt.
+static __always_inline int tcp_srv_acquire(struct tcp_srv_flow *f, const struct tcp_srv_seg *seg, struct tcp_srv_stats *st,
+                                           const struct tcp_srv_key *key)
+{
+    if (tcp_srv_trylock(f))
+        return 1;
+    if (seg->flags & TCPF_RST) {
+        __u64 pending = tcp_srv_pending_rst(seg->seq);
+        __u64 prev = __sync_val_compare_and_swap(&f->busy, 1, pending);
+        if (prev <= 1) {
+            st->rst_rcvd++;
+            // If the owner already released, claim the idle entry or
+            // transfer the reset to an intervening owner in one exchange.
+            if (!prev && !__sync_lock_test_and_set(&f->busy, pending))
+                tcp_srv_release(f, st, key);
+            return 0;
+        }
+    }
+    st->busy_drops++;
+    return 0;
+}
+
 static __always_inline int tcp_srv_send_reply(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
                                               struct tcp_srv_reply *rep, struct tcp_srv_flow *f, struct tcp_srv_decision *d,
                                               __u8 tagged, __u64 now)
@@ -2546,14 +2586,15 @@ static __always_inline int tcp_srv_send_reply(struct xdp_md *ctx, const struct t
     if (tcp_srv_build_reply(ctx) < 0) {
         st->build_errors++;
         if (f) {
-            __builtin_memcpy((__u8 *)f + 4, (__u8 *)&rep->new_flow + 4, sizeof(*f) - 4);
-            tcp_srv_unlock(f);
+            // Preserve a reset published while the reply was being built.
+            __builtin_memcpy(&f->state, &rep->new_flow.state, sizeof(*f) - sizeof(f->busy));
+            tcp_srv_release(f, st, &rep->key);
         }
         return XDP_DROP;
     }
     tcp_srv_flush_stats(rep);
     if (f)
-        tcp_srv_unlock(f);
+        tcp_srv_release(f, st, &rep->key);
     return XDP_TX;
 }
 
@@ -2593,10 +2634,8 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
     __u64 now = bpf_ktime_get_ns();
     struct tcp_srv_flow *f = bpf_map_lookup_elem(&tcp_srv_flow_map, &rep->key);
     if (f) {
-        if (!tcp_srv_trylock(f)) {
-            st->busy_drops++;
+        if (!tcp_srv_acquire(f, &seg, st, &rep->key))
             return XDP_DROP;
-        }
         rep->new_flow = *f;
     }
 
@@ -2622,7 +2661,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
         else if (err < 0 && err != -ENOENT)
             goto drop; // entry still in map: release lock
         tcp_srv_flush_stats(rep);
-        // Leave f->busy = 1 (delete poisoning) until LRU reuse overwrites the slot.
+        // Leave f->busy set (delete poisoning) until LRU reuse overwrites the slot.
         return XDP_DROP;
     }
     if (v != TCP_SRV_SEND)
@@ -2633,7 +2672,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
 drop:
     tcp_srv_flush_stats(rep);
     if (f)
-        tcp_srv_unlock(f);
+        tcp_srv_release(f, st, &rep->key);
     return XDP_DROP;
 }
 

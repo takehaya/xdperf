@@ -808,48 +808,43 @@ func (x *Xdperf) runTCP(ctx context.Context, worker tcpWorkerFunc) error {
 		BatchSize: x.tcpBatchSize(veth),
 	}
 
+	// No worker may start or truncate a previous report until every clone
+	// is ready. Keep ownership here so a partial setup closes all clones.
+	programs := make([]*ebpf.Program, len(x.cpus))
+	for i := range programs {
+		p, err := x.bpfobjs.XdpTxMixed.Clone()
+		if err != nil {
+			return fmt.Errorf("failed to clone XDP program: %w", err)
+		}
+		defer p.Close()
+		programs[i] = p
+	}
+
 	x.beginSummary()
+	started, err := x.initTCPStartClock()
+	if err != nil {
+		return err
+	}
 	flowReport, err := x.startTCPFlowReportStreamer()
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if flowReport != nil {
-			flowReport.abort()
-		}
-	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	statsDone := make(chan struct{})
-	started := time.Now()
-	if x.mixed.repeat {
-		// Give every worker the same clock and stagger its first opportunity.
-		started, err = x.initTCPStartClock()
-		if err != nil {
-			return err
-		}
-	}
 	go func() { defer close(statsDone); x.showTCPStats(ctx, started) }()
 
 	stop := x.newTCPRunStop(started, repeat, interval, sleep)
 	var wg sync.WaitGroup
 	for k, cpu := range x.cpus {
-		txProg := x.bpfobjs.XdpTxMixed
-		p, err := txProg.Clone()
-		if err != nil {
-			cancel()
-			wg.Wait()
-			return fmt.Errorf("failed to clone XDP program: %w", err)
-		}
 		wg.Add(1)
 		go func(slot, cpu int, p *ebpf.Program) {
 			defer wg.Done()
-			defer p.Close()
 			if err := worker(ctx, cpu, p, runOpts, interval, sleep); err != nil {
 				x.Logger.Error("tcp worker failed", zap.Int("cpu", cpu), zap.Int("slot", slot), zap.Error(err))
 				stop.once.Do(func() { stop.firstErr = err; cancel() })
 			}
-		}(k, cpu, p)
+		}(k, cpu, programs[k])
 	}
 	x.Logger.Info("TCP stream started", zap.Int("workers", len(x.cpus)), zap.Uint32("repeat", repeat), zap.Uint32("batch_size", runOpts.BatchSize), zap.Duration("interval", interval), zap.Duration("poll_interval", sleep))
 
@@ -883,7 +878,6 @@ func (x *Xdperf) runTCP(ctx context.Context, worker tcpWorkerFunc) error {
 	if err := x.finishTCPFlowReport(flowReport); err != nil && statsErr == nil {
 		statsErr = err
 	}
-	flowReport = nil
 	if stop.firstErr != nil {
 		return fmt.Errorf("worker failed: %w", stop.firstErr)
 	}
@@ -1529,6 +1523,10 @@ func (x *Xdperf) showTCPFinalStats(recs []coreelf.BpfTcpStats) (coreelf.BpfTcpSt
 
 // initTCPStartClock is called after RX attach and map initialization, before TX starts.
 func (x *Xdperf) initTCPStartClock() (time.Time, error) {
+	if !x.mixed.repeat {
+		return time.Now(), nil
+	}
+	// Give repeating workers the same clock and stagger their first opportunities.
 	var clock unix.Timespec
 	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &clock); err != nil {
 		return time.Time{}, err

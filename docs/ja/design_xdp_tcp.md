@@ -318,16 +318,18 @@ DPDK 系のステートフル負荷ツール (TRex ASTF、WARP17、dperf) はい
 struct tcp_srv_key {            // (内側 4-tuple + テナント識別子)。IPv4 は [0] のみ
     __u32 addr[4];
     __u32 local[4];             // 待ち受けがワイルドカードでも宛先 IP ごとに別フロー
-    __u32 encap_id;             // VNI / TEID / MPLS ラベル / VLAN 対 / GRE キー
+    __u32 outer_src[4], outer_dst[4]; // 外側 IP の送信元と宛先
+    __u32 encap_id;             // VNI / TEID / MPLS ラベル / GRE キー
+    __u32 vlan_pair;            // 外側 VID << 12 | 内側 VID
     __u16 port;
     __u16 local_port;           // 複数ポート待ち受け時にポート単位で分離
-    __u32 encap_kind;           // 下位 8 ビットが種別。キー付き GRE では上位 24 ビットが VLAN 対
+    __u8 encap_kind, outer_ip_ver, outer_vlans, pad;
 };
 
 enum tcp_srv_state { TS_SYN_RCVD = 1, TS_ESTABLISHED, TS_LAST_ACK, TS_FIN_WAIT, TS_TIME_WAIT };
 
 struct tcp_srv_flow {
-    __u32 busy;           // atomic trylock (0=空き、1=処理中または削除済み)
+    __u64 busy;           // 0=空き、1=処理中、(seq << 32) | 2=処理中に RST を受信
     __u8  state;
     __u8  wscale_ok;      // クライアントが SYN で WS を提示した
     __u8  ts_ok;          // クライアントが SYN で RFC 7323 Timestamps を提示した
@@ -344,7 +346,7 @@ struct tcp_srv_flow {
     __u8  resp_wnd_blocked; // 未確認応答を < R の窓へ送出したか、< R の窓で再送を抑止した印
     __u64 bytes_rcvd;
     __u64 last_ns;
-}; // 64B (_Static_assert)
+}; // 72B (_Static_assert)
 
 struct tcp_srv_cfg {
     __u16 vlan_id, mss, mtu, resp_bytes; // SYN-ACK 広告 MSS、トンネル動的クランプ用 MTU、単一セグメント応答長
@@ -367,13 +369,41 @@ struct tcp_srv_stats {  // PERCPU
 `tcp_srv_cfg_map` (ARRAY 1)、`tcp_srv_stats_map` (PERCPU_ARRAY 1)、`tcp_srv_reply_map` (PERCPU_ARRAY 1、応答パラメータ・オプション解析結果・ステージングした統計加算値 `rep->d`・および既存フローのロールバック用スナップショット `rep->new_flow` のスクラッチ)、
 `tcp_srv_resp_map` (ARRAY 1、`--tcp-respond` 用の応答バイト列と事前計算した O(1) プレフィックスチェックサム `csum_prefix[2049]`)。
 
+フローキーは 80 バイト。既定の 262144 エントリでキーが 20 MiB、値が 18 MiB を占める（LRU やハッシュ表の管理領域を除く）。
+`--tcp-tunnel` では外側 IPv4 / IPv6 の両端を省略せずに格納する。同じ内側 4 タプル、同じ VNI でも、外側のアドレスか VLAN が異なれば別の接続になる。
+VLAN タグの枚数と VID は設定したタグの復元後の値を使う。PCP と外側 UDP ポートは照合しない。
+
 クライアント側 (`tcp_flow_map`) と違い `bpf_spin_lock` は LRU_HASH に置けないため、
 各エントリの `busy` に対する non-blocking な atomic `cmpxchg` trylock で同一フローへの並列更新を防ぐ。
-すでに別の CPU が処理中 (`busy == 1`) のフローへのパケットはスピンせず即 `XDP_DROP` (`busy_drops++`) とし、
-TCP の再送に委ねる。判定中の統計カウンタ増分は `rep->d` にステージングし、応答フレームの組み立て (`tcp_srv_build_reply`、サイズ調整・最大 2 KB の応答ペイロード書き込み・外側ヘッダ更新を含む) が成功した後にのみ (`TCP_SRV_DROP` / `TCP_SRV_DELETE` で応答フレームを組み立てない場合はその場で) `tcp_srv_commit_stats` により `tcp_srv_stats_map` へ反映する。構築失敗時はステージングした増分を破棄して `build_errors++` のみを加算し (統計カウンタが減少することはない)、既存フローの状態を受信前のスナップショット (`rep->new_flow`) へ巻き戻すため、`tcp_srv_send_reply` はフレーム構築完了まで `busy` を保持してから解放する（同一フローのパケットが複数 CPU に散る環境では、このクリティカルセクションの分だけ `busy_drops` の競合窓が広くなる）。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` を `busy_drops++` として数え、
+別の CPU が処理中のフローに届いたパケットは、下記の RST を除き、スピンせず `XDP_DROP` として `busy_drops` に数える。
+データや FIN は再送されるが、単独の ACK と RST は再送されない。
+
+RST もまずロックを取り、取得できれば 12.4 節の規則で処理する。
+競合した場合は、別の CPU がデータや FIN を処理する間に受信位置が変わり得るため、ロック解放時に `rcv_nxt` と照合する。
+RST を受信した CPU は `cmpxchg` で `busy` が 1 ならシーケンス番号と保留の印を書き込む。
+この時点ですでに RST が 1 件あれば後続の RST は `busy_drops` に数える。
+
+`cmpxchg` の時点でロックが解放されていた場合は、atomic exchange で番号と印を書き込む。
+交換前の値が 0 なら受信した CPU 自身が解放処理を行う。
+この 2 操作の間に別の CPU がロックを取り、さらに別の RST が保留されると、その番号は交換時に上書きされる。
+どちらの方法でも、保留した RST は `rst_rcvd` に数える。
+
+通常の解放は `cmpxchg(1, 0)` で行う。
+RST の印があれば、応答の確定または巻き戻し後の `rcv_nxt` と番号が一致した場合だけ接続を削除する。
+例えば受信位置が 101 のときに 50 バイトのデータと番号 151 の RST が続けて届くと、50 バイトを受理した場合は接続を削除し、受信位置を 101 に戻した場合は RST を破棄する。
+削除に成功した確立済みの接続（`LAST_ACK`、`FIN_WAIT` を含む）を `reset_est` に数える。
+
+判定中の統計カウンタ増分は `rep->d` にステージングし、応答フレームの組み立て (`tcp_srv_build_reply`、サイズ調整・最大 2 KB の応答ペイロード書き込み・外側ヘッダ更新を含む) が成功した後にのみ (`TCP_SRV_DROP` / `TCP_SRV_DELETE` で応答フレームを組み立てない場合はその場で) `tcp_srv_commit_stats` により `tcp_srv_stats_map` へ反映する。構築失敗時はステージングした増分を破棄して `build_errors++` のみを加算し (統計カウンタが減少することはない)、既存フローの状態を受信前のスナップショット (`rep->new_flow`) へ巻き戻すため、`tcp_srv_send_reply` はフレーム構築完了まで `busy` を保持してから解放する（同一フローのパケットが複数 CPU に散る環境では、このクリティカルセクションの分だけ `busy_drops` の競合窓が広くなる）。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` を `busy_drops++` として数え、
 既存エントリの再利用 (fast recycle) はロックを保持したまま in-place で書き換える。
-削除時は `busy = 1` のまま `bpf_map_delete_elem` する (delete poisoning) ことで、LRU 再利用で上書きされるまでの
-並行参照 CPU による誤操作を防ぎ、稼働中スイーパも `busy != 0` のエントリをスキップする。
+
+削除時は `busy != 0` のまま `bpf_map_delete_elem` を呼ぶ (delete poisoning)。
+すでに同じエントリを参照している別の CPU がロックを取れないのは、LRU がその領域を再利用するまでに限られる。
+
+- CPU A がキー K1 を検索してからロックを取るまでの間に、CPU B が K1 を削除し、別の SYN が同じ領域に K2 を `busy = 0` で挿入することがある。A は古い参照で K2 のロックを取り、K1 のパケットで K2 の状態を書き換え得る。
+- LRU の追い出しは `busy` を参照しない。稼働中のスイーパも削除直前に `busy == 0` と状態、ISN、最終受信時刻の一致を確認するが、再検索と削除は別のシステムコールである。その間に XDP がロックを取り、再接続用に初期化したエントリをスイーパが削除すると、次の ACK は該当フローを見つけられず RST が返る。保持中の領域が別のキーに再利用されると、元の CPU の書き込みやロック解放が別のフローに及ぶこともある。
+- 同じ間に `SYN_RCVD` が `ESTABLISHED` に進むと、XDP は `accepted`、スイーパは `syn_timeouts` に数える。削除した接続が `active` に残る。
+
+ロック取得後にキーを再照合しても、照合直後の追い出しや削除は防げない。エントリの寿命をロックと連動させるには、マップの管理方法とスイーパの削除手順を合わせて変更する必要がある。
 
 ### 12.4 受信プログラム `xdp_rx_tcp_server`
 
@@ -381,7 +411,7 @@ TCP の再送に委ねる。判定中の統計カウンタ増分は `rep->d` に
    `dport` が `listen_ports` ビットマップに立っているかのどれかが外れたら XDP_PASS。トンネル内では内側の宛先 IP とポートを照合する。未対応の外側ヘッダは照合前に XDP_PASS する。
 2. IP の申告長 (IPv4 `tot_len` / IPv6 `payload_len`) がフレームに収まり、TCP ヘッダ長 (`doff`) が IP の申告長に収まること、
    および TCP オプション長と TSopt が正当であることを確認する（長さ 4 以外の MSS オプションは Linux と同様、パケットを捨てずに無視して既定 MSS を維持する）。外れたら状態を変えずに DROP (`bad_len++`)。フレーム末尾の Ethernet パディングは許す。
-3. キー = (saddr, sport, daddr, dport, encap_kind, encap_id) で `tcp_srv_flow_map` を引く。
+3. 内側の 4 タプル、カプセル化の種別と識別子、外側 IP のバージョンと送受信アドレス、外側の VLAN タグ数と VID 対で `tcp_srv_flow_map` を引く。
 
    | 受信 | エントリ | 処理 | 応答 |
    |---|---|---|---|
@@ -490,7 +520,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 - 推定が無効な場合、タグが 2 枚見える場合、S タグだけが見える場合は、外側 VID が設定と異なれば `XDP_PASS` とし、`vlan_mismatch` に数える。推定が有効な場合、別の VLAN の C タグ 1 枚と内側だけが残った QinQ を区別できない。内外が同じ VID なら両タグをフレーム内に残す。設定 VID に一致するタグは通常モードでも TPID と PCP を保持する。
 - GRE v0 はオプションなし、またはキーのみ（`ikey == okey`）に対応する。32 ビットのキーは変更せず返信する。ip6gre / ip6tnl では外側 IPv6 直後の [Linux の encap limit](https://github.com/torvalds/linux/blob/master/net/ipv6/ip6_tunnel.c#L965-L976)（8 バイトの Destination Options、オプション種別 4、長さ 1 とパディング）を 1 個だけ保持する。
 - GRE のチェックサム (C)、ルーティング (R)、シーケンス (S)、外側 IPv4 のオプション・フラグメント、上記以外の外側 IPv6 拡張ヘッダは `XDP_PASS`。GRE・IPIP・IPv6 カプセル化のプロトコル番号または対象 UDP ポートで識別できた場合に `tunnel_unsupported` を加算する。診断のためにたどる IPv6 拡張ヘッダは最大 4 個で、後続断片の UDP ポートは推測しない。どちらのカウンタも内側 TCP の照合前に数え、最終統計と `--summary-json` の `tcp_server` に出す。
-- SRv6、GTP-U 拡張ヘッダ、多段 MPLS、内側 IPv6 の拡張ヘッダも `XDP_PASS`。外側の IP アドレスはフローキーに含めない。
+- SRv6、GTP-U 拡張ヘッダ、多段 MPLS、内側 IPv6 の拡張ヘッダも `XDP_PASS`。
 - 自前の再送タイマーが無いので、相手が再送してこない限り SYN-ACK / FIN+ACK は再送されない。Linux クライアントは
   SYN / FIN を再送するので実用上は問題ない。
 - `--tcp-listen` でカンマ区切り・範囲指定による複数ポートを 1 プロセスで待ち受けできる (`listen_ports[2048]`)。
@@ -503,7 +533,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
   「届いたと主張された量」になる。NIC の RX チェックサムオフロード結果を XDP から読めるようになれば
   (`bpf_xdp_metadata_rx_*` に checksum が入れば) そこで落とす。
 - 同じフローのパケットが複数の CPU で同時に到着した場合は、`busy` の atomic trylock で直列化し、後着の競合パケットは
-  スピンせず `busy_drops` として落として TCP の再送に委ねる。実 NIC では RSS が 4-tuple で同じキューに振るため通常
+  保留した RST を除いて `busy_drops` として落とす（12.3 節）。単独の ACK は再送されない。実 NIC では RSS が 4-tuple で同じキューに振るため通常
   `busy_drops` は 0 になる。RSS が効かない環境や veth で複数キューに散る場合に `busy_drops` が増えれば送信キュー配置を見直す。
 - LRU による追い出し (テーブル満杯) は検出できないので、表示上の active には残る。`table_full` が 0 でなければ
   `--tcp-max-conns` を増やす。

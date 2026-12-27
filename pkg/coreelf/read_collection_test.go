@@ -182,3 +182,31 @@ func TestReadBaseCollectionSizesAndTailCalls(t *testing.T) {
 		t.Errorf("pace_progs[0] is set in the base collection (%v)", err)
 	}
 }
+
+// Simulate a transient first failure without asking the kernel for a 1 GiB log.
+func TestLoadWithDebugRetry(t *testing.T) {
+	for _, base := range []*ebpf.CollectionOptions{nil, {MapReplacements: map[string]*ebpf.Map{"shared": {}}}} {
+		var assigned bool
+		calls := 0
+		load := func(target any, opts *ebpf.CollectionOptions) error {
+			calls++
+			if calls == 1 {
+				if opts != base {
+					t.Fatal("first attempt changed load options")
+				}
+				return unix.ENOMEM
+			}
+			if opts == nil || opts.Programs.LogLevel != ebpf.LogLevelInstruction {
+				t.Fatal("retry missing verifier log")
+			}
+			if base != nil && opts.MapReplacements["shared"] != base.MapReplacements["shared"] {
+				t.Fatal("retry lost the shared map")
+			}
+			*target.(*bool) = true
+			return nil
+		}
+		if err := loadWithDebugRetry(load, &assigned, base, true); err != nil || !assigned || calls != 2 {
+			t.Errorf("successful retry: assigned=%t calls=%d err=%v", assigned, calls, err)
+		}
+	}
+}

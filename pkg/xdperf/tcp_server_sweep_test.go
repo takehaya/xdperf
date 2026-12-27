@@ -243,3 +243,28 @@ func TestSweepTCPServerFlowsBatchError(t *testing.T) {
 		t.Fatal("failed sweep counted entries")
 	}
 }
+
+func TestSweepTCPServerTunnelEndpoints(t *testing.T) {
+	m := newTCPServerFlowMap(t, 64)
+	defer m.Close()
+	key := coreelf.BpfTcpSrvKey{EncapKind: 3, OuterIpVer: 6, Port: 10000, LocalPort: 5201}
+	for peer, state := range []uint8{tcpSrvLastAck, tcpSrvEstablished} {
+		key.OuterSrc[3] = uint32(peer + 1)
+		if err := m.Put(&key, &coreelf.BpfTcpSrvFlow{State: state}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	x := &Xdperf{bpfobjs: &coreelf.BpfObjects{BpfMaps: coreelf.BpfMaps{TcpSrvFlowMap: m}}}
+	sw := &tcpServerSweep{}
+	if err := x.sweepTCPServerFlows(sw, 0); err != nil {
+		t.Fatal(err)
+	}
+	var flow coreelf.BpfTcpSrvFlow
+	if err := m.Lookup(&key, &flow); err != nil || flow.State != tcpSrvEstablished || sw.closedImplicit.Load() != 1 {
+		t.Fatalf("established peer: %+v, %v, retired %d", flow, err, sw.closedImplicit.Load())
+	}
+	key.OuterSrc[3] = 1
+	if err := m.Lookup(&key, &flow); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("closing peer still present: %v", err)
+	}
+}

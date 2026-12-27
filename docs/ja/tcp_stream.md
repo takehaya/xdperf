@@ -71,7 +71,7 @@ bytes_acked, retransmits (timeout / dupack 別), acks_rcvd, acks_sent, window_st
 
 ### フローごとの記録 (`--tcp-flow-report`)
 
-`--tcp-flow-report flows.csv` を付けると、終了時に 1 フロー 1 行の CSV を書き出します。フローが失敗した実行でも書き出します。
+`--tcp-flow-report flows.csv` を付けると、1 フロー 1 行の CSV を書き出します。ポートを再利用する場合は送信の準備が整ってからファイルを開き、実行中に順次書き込みます。それ以外の場合は終了時に書き出します。フローが失敗した実行でも書き出します。
 
 ```
 flow,src_port,state,tx_pkts,tx_data,tx_rtx,rx_pkts,rx_replies,bytes_acked
@@ -156,7 +156,11 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 - 状態の無いセグメント (未知の相手、掃除済み、LRU で追い出された) には RST を返します。Linux クライアントは固まらずにすぐエラーになります。
 - `--tcp-ack-every N` は PSH の無いセグメントを N 個ためてから ACK します。`tcpflow.go` クライアントはフロー最後とウィンドウが埋まるセグメントに PSH を付けるので停滞しませんが、PSH を付けない送信者が N 個未満で送信を止めると、相手の RTO まで ACK が出ません。N は 2〜4 程度に留めてください。
 - SYN に RFC 7323 Timestamps が付いていれば SYN-ACK と以降の非 RST 応答でエコーし、PAWS 検査を行います（古い TSval は `paws_drops` に数え、未確認の応答や自分の `FIN` があればそれを、無ければ現在の ACK を返します）。SACK は返しません。広告ウィンドウは 65535、相手が Window Scale を提示していれば WS=7 を返します (受けたデータは捨てるので実質無制限)。
-- フロー状態は LRU_HASH に置き、各エントリの `busy` に対する non-blocking な atomic trylock で同一フローへの並列更新を防ぎます。別 CPU が処理中のフローに同時に届いたパケットはスピンせず `busy_drops` として落とし、TCP の再送に委ねます（RSS が 4-tuple で同じキューに振る環境では通常 0 です）。
+- フロー状態は LRU_HASH に置き、各エントリの `busy` に対する non-blocking な atomic trylock で同一フローへの並列更新を防ぎます。
+  別の CPU が同じフローを処理している間に RST が届くと、シーケンス番号を 1 件だけ保留します。
+  ロックを解放する CPU は、処理の確定または巻き戻し後の受信位置と番号が一致した場合だけ接続を削除します。
+  保留できなかった RST やその他の競合パケットは待たずに落とし、`busy_drops` に数えます。
+  データや FIN は再送されますが、単独の ACK や RST は再送されません。
 
 `xdperf-sink` (カーネル TCP) と差し替えて同じ表に並べれば、「経路 (例: Cilium の NodePort) の限界」と「バックエンドの TCP スタックの限界」を切り分けられます。
 

@@ -206,7 +206,7 @@ func newApp(version string) *cli.App {
 		cli.StringFlag{
 			Name:   "tcp-flow-report",
 			EnvVar: "XDPERF_TCP_FLOW_REPORT",
-			Usage:  "TCP stream or mixed variants: write each TCP flow's ledger (frames sent/received, data segments, retransmissions) to this CSV file at the end",
+			Usage:  "TCP stream or mixed variants: write each TCP flow's ledger (frames sent/received, data segments, retransmissions) to this CSV file (stream during port reuse, otherwise write at shutdown)",
 		},
 		cli.DurationFlag{
 			Name:   "tcp-poll-interval",

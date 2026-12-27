@@ -56,9 +56,9 @@ type Config struct {
 	TCPVlanID    int           // outer VLAN id; 0 = no tag to restore
 	TCPVlanPCP   int           // 802.1Q priority
 	TCPVlanProto string        // TPID for a stripped tag; empty defaults to 802.1q
-	// TCPFlowReport is a CSV path; at the end of the run every flow's ledger
-	// (frames sent, data, retransmissions, frames received, replies) is
-	// written there. Empty = no report.
+	// TCPFlowReport names the per-flow CSV. Port reuse streams evicted
+	// records during the run. Other records are written at shutdown.
+	// Empty disables the report.
 	TCPFlowReport string
 	// TCPPollInterval makes a TCP worker sleep this long between two TX runs
 	// instead of polling its flows continuously. 0 = continuous.

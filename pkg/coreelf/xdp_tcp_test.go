@@ -1634,19 +1634,18 @@ func TestTcpServerTrylockDropsBusyFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// DATA, SYN, FIN, and RST must all drop with busy_drops++ without touching state.
+	// Only an RST can be handed to the owner.
 	for _, s := range []seg{
 		toServer(false, 101, iss+1, tcpACK|tcpPSH, 500),
 		toServer(false, 9000, 0, tcpSYN, 0),
 		toServer(false, 101, iss+1, tcpFIN|tcpACK, 0),
-		toServer(false, 101, 0, tcpRST, 0),
 	} {
 		if ret, _ := srvRun(t, objs, s); ret != xdpDrop {
 			t.Fatalf("busy flow flags %#x: ret %d, want XDP_DROP", s.flags, ret)
 		}
 	}
-	if st := srvStats(t, objs); st.BusyDrops != 4 || st.BytesRcvd != 0 || st.ResetEst != 0 {
-		t.Fatalf("busy stats: %+v, want busy_drops=4 bytes=0 reset_est=0", st)
+	if st := srvStats(t, objs); st.BusyDrops != 3 || st.BytesRcvd != 0 || st.ResetEst != 0 {
+		t.Fatalf("busy stats: %+v, want busy_drops=3 bytes=0 reset_est=0", st)
 	}
 	got, ok := srvFlow(t, objs, false)
 	if !ok || got.Busy != 1 || got.State != tsEstablished || got.BytesRcvd != 0 || got.LastNs != 42 {
@@ -2200,9 +2199,10 @@ func TestTcpServerVLANMismatch(t *testing.T) {
 
 func TestTcpServerGREKeys(t *testing.T) {
 	type greCase struct {
-		tags     []byte
-		gre      []byte
-		kind, id uint32
+		tags []byte
+		gre  []byte
+		kind uint8
+		id   uint32
 	}
 	check := func(t *testing.T, objs *BpfObjects, cases []greCase) {
 		t.Helper()
@@ -2227,6 +2227,11 @@ func TestTcpServerGREKeys(t *testing.T) {
 		for i, tc := range cases {
 			k := srvKey(false)
 			k.EncapKind, k.EncapId = tc.kind, tc.id
+			k.OuterSrc, k.OuterDst, k.OuterIpVer = ipWords(ipA4), ipWords(ipB4), 4
+			if len(tc.tags) == 8 {
+				k.OuterVlans = 2
+				k.VlanPair = 100<<12 | uint32(binary.BigEndian.Uint16(tc.tags[6:]))
+			}
 			var f BpfTcpSrvFlow
 			if err := objs.TcpSrvFlowMap.Lookup(&k, &f); err != nil || f.RcvNxt != uint32(101+i) {
 				t.Fatalf("GRE kind %#x id %#x: flow %+v, err %v", tc.kind, tc.id, f, err)
@@ -2246,10 +2251,10 @@ func TestTcpServerGREKeys(t *testing.T) {
 	})
 	t.Run("same key under two VLAN pairs", func(t *testing.T) {
 		objs := vlanResponder(t, BpfTcpSrvCfg{Tunnel: 1})
-		// The upper 24 bits hold VIDs 100/200 and 100/300 respectively.
+		// Check VIDs 100/200 and 100/300 respectively.
 		check(t, objs, []greCase{
-			{[]byte{0x88, 0xa8, 0, 100, 0x81, 0, 0, 200}, key7, 0x0640c808, 7},
-			{[]byte{0x88, 0xa8, 0, 100, 0x81, 0, 1, 44}, key7, 0x06412c08, 7},
+			{[]byte{0x88, 0xa8, 0, 100, 0x81, 0, 0, 200}, key7, 8, 7},
+			{[]byte{0x88, 0xa8, 0, 100, 0x81, 0, 1, 44}, key7, 8, 7},
 		})
 	})
 }
@@ -2458,7 +2463,8 @@ func TestTcpServerTunnels(t *testing.T) {
 		}
 		k100 := srvKey(false)
 		k100.EncapKind, k100.EncapId = 5, 100
-		k200 := srvKey(false)
+		k100.OuterSrc, k100.OuterDst, k100.OuterIpVer = ipWords(outerSrc4), ipWords(outerDst4), 4
+		k200 := k100
 		k200.EncapKind, k200.EncapId = 5, 200
 		var f100, f200 BpfTcpSrvFlow
 		if err := objs.TcpSrvFlowMap.Lookup(&k100, &f100); err != nil || f100.RcvNxt != 101 {
@@ -3111,6 +3117,7 @@ func TestTcpServerRespondBugFixes(t *testing.T) {
 		}
 		k := srvKey(false)
 		k.EncapKind, k.EncapId = 5, 77
+		k.OuterSrc, k.OuterDst, k.OuterIpVer = ipWords(outerSrc4), ipWords(outerDst4), 4
 		var f BpfTcpSrvFlow
 		if err := objs.TcpSrvFlowMap.Lookup(&k, &f); err != nil {
 			t.Fatalf("lookup VXLAN flow: %v", err)
@@ -6287,5 +6294,106 @@ func TestTcpRepeatedUnevenCompletion(t *testing.T) {
 	}
 	if retired != 4 {
 		t.Fatalf("slots still active after all six connections finished: %d", retired)
+	}
+}
+
+func TestTcpServerTunnelEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		proto uint8
+		shim  []byte
+		v6    bool
+	}{
+		{"ipip", 4, nil, false},
+		{"gre", 47, []byte{0, 0, 8, 0}, false},
+		{"ip6tnl", 4, nil, true},
+		{"keyed ip6gre", 47, []byte{0x20, 0, 8, 0, 0, 0, 0, 7}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := sharedTCPServerObjs(t)
+			setupServerTunnel(t, objs, false, 1500)
+			// Only the outer source or destination differs. Each handshake
+			// must succeed while the other connections are established.
+			for _, pair := range [][2]byte{{1, 2}, {3, 2}, {1, 4}} {
+				wrap := func(inner []byte) []byte {
+					payload := append(tc.shim, inner[14:]...)
+					if tc.v6 {
+						src, dst := net.ParseIP("2001:db8::"), net.ParseIP("2001:db8::")
+						src[15], dst[15] = pair[0], pair[1]
+						return wrapEth(macB, macA, 0x86dd, wrapIPv6(src, dst, tc.proto, payload))
+					}
+					src, dst := net.IP{192, 0, 2, pair[0]}, net.IP{192, 0, 2, pair[1]}
+					return wrapEth(macB, macA, 0x0800, wrapIPv4(src, dst, tc.proto, payload))
+				}
+				syn := buildSeg(t, toServer(false, 100, 0, tcpSYN, 0))
+				frame := wrap(syn)
+				ret, out := runProg(t, objs.XdpRxTcpServer, frame)
+				if ret != xdpTx {
+					t.Fatalf("peer %v: SYN returned %d", pair, ret)
+				}
+				reply := decode(t, wrapEth(macA, macB, 0x0800, out[len(frame)-len(syn)+14:]))
+				if tcpFlags(reply.tcp) != tcpSYN|tcpACK || reply.tcp.Ack != 101 {
+					t.Fatalf("peer %v: want SYN-ACK, got %+v", pair, reply.tcp)
+				}
+				ack := buildSeg(t, toServer(false, 101, reply.tcp.Seq+1, tcpACK, 0))
+				if ret, _ := runProg(t, objs.XdpRxTcpServer, wrap(ack)); ret != xdpDrop {
+					t.Fatalf("peer %v: handshake ACK returned %d", pair, ret)
+				}
+			}
+			if st := srvStats(t, objs); st.Accepted != 3 || st.Recycled != 0 {
+				t.Fatalf("want three independent connections: %+v", st)
+			}
+		})
+	}
+}
+
+func TestTcpServerVLANsSeparateSameVNI(t *testing.T) {
+	objs := sharedTCPServerObjs(t)
+	setupServerTunnel(t, objs, false, 1500)
+	for i, vid := range []byte{100, 200} {
+		syn := buildSeg(t, toServer(false, uint32(100+i), 0, tcpSYN, 0))
+		vx := append([]byte{8, 0, 0, 0, 0, 0, 77, 0}, syn...)
+		ip := wrapIPv4(ipA4, ipB4, 17, wrapUDP(50000, 4789, vx))
+		frame := wrapEth(macB, macA, 0x88a8, append([]byte{0, vid, 0x81, 0, 0, 7, 8, 0}, ip...))
+		if ret, _ := runProg(t, objs.XdpRxTcpServer, frame); ret != xdpTx {
+			t.Fatalf("VLAN %d: SYN returned %d", vid, ret)
+		}
+	}
+	if st := srvStats(t, objs); st.Recycled != 0 || st.SynackSent != 2 {
+		t.Fatalf("want two independent half-open connections: %+v", st)
+	}
+}
+
+func TestTcpServerBusyRST(t *testing.T) {
+	objs := sharedTCPServerObjs(t)
+	setupServer(t, objs, false, 1, false)
+	handshake(t, objs, false)
+	k := srvKey(false)
+	for _, tc := range []struct{ next, seq uint32 }{
+		{101, 101}, {0, 0}, {math.MaxUint32, math.MaxUint32},
+		{101, 151}, // The owner is still processing 50 bytes before the RST.
+	} {
+		f, ok := srvFlow(t, objs, false)
+		if !ok {
+			t.Fatal("missing established flow")
+		}
+		f.Busy, f.RcvNxt = 1, tc.next
+		if err := objs.TcpSrvFlowMap.Put(&k, &f); err != nil {
+			t.Fatal(err)
+		}
+		if ret, _ := srvRun(t, objs, toServer(false, tc.seq, 0, tcpRST, 0)); ret != xdpDrop {
+			t.Fatalf("contended RST: ret %d", ret)
+		}
+		// A second, stale reset must not displace the pending one.
+		if ret, _ := srvRun(t, objs, toServer(false, tc.next-1, 0, tcpRST, 0)); ret != xdpDrop {
+			t.Fatalf("second RST: ret %d", ret)
+		}
+		got, ok := srvFlow(t, objs, false)
+		if !ok || got.Busy != uint64(tc.seq)<<32|2 || got.RcvNxt != tc.next || got.State != tsEstablished {
+			t.Fatalf("no reset handed to owner for seq %d: %+v", tc.seq, got)
+		}
+	}
+	if st := srvStats(t, objs); st.RstRcvd != 4 || st.ResetEst != 0 || st.BusyDrops != 4 {
+		t.Fatalf("count receipt now and retirement only on delete: %+v", st)
 	}
 }
