@@ -1,5 +1,68 @@
 # Changelog
 
+## [0.25.0](https://github.com/takehaya/xdperf/compare/v0.24.1...v0.25.0) (2026-12-27)
+
+
+### 🎉 Features
+
+* **check:** add "xdperf check" with timing and arrival ([#175](https://github.com/takehaya/xdperf/issues/175)) ([eb489e4](https://github.com/takehaya/xdperf/commit/eb489e46931f6d8e843a13e7c435a3b531816f5d))
+* schedule departure times with --pps and plugin schedules ([#171](https://github.com/takehaya/xdperf/issues/171)) ([74b7f79](https://github.com/takehaya/xdperf/commit/74b7f79cf2387af847ac1222ba11e6d7e2c1c828))
+* **tcp-server:** answer requests with fixed single-segment responses ([#209](https://github.com/takehaya/xdperf/issues/209)) ([b6fcaa1](https://github.com/takehaya/xdperf/commit/b6fcaa1a37fba2941ad018ee242b92b7ec93a574))
+* **tcp-server:** serialize per-flow state with atomic trylock ([#178](https://github.com/takehaya/xdperf/issues/178)) ([9551d37](https://github.com/takehaya/xdperf/commit/9551d374a46326ab408cef5094e38d33972c1783))
+* **tcp-server:** support multi-port listen and RFC 7323 timestamps ([#179](https://github.com/takehaya/xdperf/issues/179)) ([022518f](https://github.com/takehaya/xdperf/commit/022518fe145c21622ea897d6c7217b129678e94f))
+* **tcp-server:** support symmetric tunnels and defer BPF load ([#180](https://github.com/takehaya/xdperf/issues/180)) ([c20c119](https://github.com/takehaya/xdperf/commit/c20c1193b138ac4bea2727ef561118e38d3a3f89))
+* **tcp-server:** validate responder options and export responder counters ([#211](https://github.com/takehaya/xdperf/issues/211)) ([1ecd869](https://github.com/takehaya/xdperf/commit/1ecd8692e3aa9263381b5f4bb4e9b4c1aee3dfbc))
+* **tcp-server:** warn when --tcp-respond may run out of tailroom ([#213](https://github.com/takehaya/xdperf/issues/213)) ([56d61ac](https://github.com/takehaya/xdperf/commit/56d61acb4cbc4bc9156b7a0ae8f9d367ff72c6f1))
+* **tcp:** allow --infinite for TCP and mixed variants ([#172](https://github.com/takehaya/xdperf/issues/172)) ([28e0052](https://github.com/takehaya/xdperf/commit/28e0052a62f26647ae73cd754a222f0fcc94fe4b))
+* **tcp:** let workers sleep between TX runs ([#200](https://github.com/takehaya/xdperf/issues/200)) ([968c087](https://github.com/takehaya/xdperf/commit/968c087f5b2952ec26f062ac54fafaa6e5f030c2))
+* **tcp:** stream --tcp-flow-report via BPF ringbuf on port reuse ([#177](https://github.com/takehaya/xdperf/issues/177)) ([ce43a9c](https://github.com/takehaya/xdperf/commit/ce43a9ce56f59e663075d1c364edf27c02d87433))
+* **tcp:** support multi-variant connections, packet mixing, and --count ([#174](https://github.com/takehaya/xdperf/issues/174)) ([5e2b5e1](https://github.com/takehaya/xdperf/commit/5e2b5e1c5c596242859e615e39f7463d9fec8a52))
+* **tcp:** unlock 2D source-IP x port reuse for high-CPS scaling ([#176](https://github.com/takehaya/xdperf/issues/176)) ([8c583dc](https://github.com/takehaya/xdperf/commit/8c583dc9a1a0f27ee3e76c119d0ff32fc81c51c5))
+
+
+### 🐛 Bug Fixes
+
+* release scheduled workers stuck behind an XDP dispatcher update ([#183](https://github.com/takehaya/xdperf/issues/183)) ([1ba4ee3](https://github.com/takehaya/xdperf/commit/1ba4ee34ba1069f566b9647cf3cd3e7a2145a2de))
+* **scripts:** compare function and map BTF in compare_bpf_objects ([#195](https://github.com/takehaya/xdperf/issues/195)) ([1c56fc5](https://github.com/takehaya/xdperf/commit/1c56fc5ac6b5be43fd721dc66b465221e5bbe164))
+* **srv6:** drop the JSON quotes from the default segment list ([#187](https://github.com/takehaya/xdperf/issues/187)) ([918670f](https://github.com/takehaya/xdperf/commit/918670f8c60ebd1e09e0d6c28659da617d8006df))
+* **tcp-server:** answer stripped QinQ and keyed GRE, count unsupported tunnels ([#218](https://github.com/takehaya/xdperf/issues/218)) ([bb2a76f](https://github.com/takehaya/xdperf/commit/bb2a76f6e435285c71093396d3213579cd827bdc))
+* **tcp-server:** keep debug-retry loads, preserve flow reports, key full tunnel endpoints, hand contended resets to the owner ([#220](https://github.com/takehaya/xdperf/issues/220)) ([ba12216](https://github.com/takehaya/xdperf/commit/ba122162203b35cffa060f1e875ac43bd93dec78))
+* **tcp-server:** refuse --tcp-listen ranges that would cut host TCP connections ([#215](https://github.com/takehaya/xdperf/issues/215)) ([fd79b18](https://github.com/takehaya/xdperf/commit/fd79b18e041e2ba11d280ccba37f900b5acdd82a))
+* **tcp-server:** split MTU, timestamp and window counters; align TCP docs with the code ([#221](https://github.com/takehaya/xdperf/issues/221)) ([045a23e](https://github.com/takehaya/xdperf/commit/045a23ed761d23648c2b4e4aa5a9267c131ab0ae))
+* **tcp:** keep one-worker runs at their target rate ([#199](https://github.com/takehaya/xdperf/issues/199)) ([7df6a3c](https://github.com/takehaya/xdperf/commit/7df6a3c62e630c1b31f67de9fa32af1b204e82c3))
+* **tcp:** return idle count reservations during port quarantine ([#217](https://github.com/takehaya/xdperf/issues/217)) ([82d429e](https://github.com/takehaya/xdperf/commit/82d429eb722786553ad62eb51003be4e20354f07))
+* **tcp:** size maps from the plan, check run bounds before loading, hand off freed grid ports ([#219](https://github.com/takehaya/xdperf/issues/219)) ([4a8c3c2](https://github.com/takehaya/xdperf/commit/4a8c3c2950c88baf3dcd43fb9076a9152dd350da))
+* **xdperf:** stop unpaced packet runs on a signal and keep --count exact ([#184](https://github.com/takehaya/xdperf/issues/184)) ([8199f36](https://github.com/takehaya/xdperf/commit/8199f36938e18f89d07a25bb0e582d0b70794253))
+
+
+### 📝 Documentation
+
+* add an mdBook documentation site published to GitHub Pages ([#181](https://github.com/takehaya/xdperf/issues/181)) ([aff1600](https://github.com/takehaya/xdperf/commit/aff1600a6065a05b27091fb1ae860cc0eafd0690))
+* English and Japanese versions of every site page ([#224](https://github.com/takehaya/xdperf/issues/224)) ([6fa04bc](https://github.com/takehaya/xdperf/commit/6fa04bc5b4b6291cce8a80962e75e81a54b7210a))
+* write the product name as XDPerf ([#223](https://github.com/takehaya/xdperf/issues/223)) ([b6d1fbb](https://github.com/takehaya/xdperf/commit/b6d1fbbb0bc193aa4c25d7073ea4e55148c6646d))
+
+
+### ♻️ Code Refactoring
+
+* **bpf:** split the send path functions of xdp_prog.c into helpers ([#191](https://github.com/takehaya/xdperf/issues/191)) ([87a01d7](https://github.com/takehaya/xdperf/commit/87a01d77a6bc8f3459a785d12d9afaf6c2247bd2))
+* **bpf:** split the TCP client state machine of xdp_tcp.h into helpers ([#194](https://github.com/takehaya/xdperf/issues/194)) ([819a46f](https://github.com/takehaya/xdperf/commit/819a46fd38a49d59d22af5a12fd62ce195d15f89))
+* **bpf:** split the TCP responder program and its reply builders ([#205](https://github.com/takehaya/xdperf/issues/205)) ([1b5a4f1](https://github.com/takehaya/xdperf/commit/1b5a4f150d47982ef36ccefb1da19934258d5df9))
+* **bpf:** split the TCP responder's tunnel and option parsers ([#204](https://github.com/takehaya/xdperf/issues/204)) ([399ddd1](https://github.com/takehaya/xdperf/commit/399ddd1c2122bcda2bb7b4448e908953170cd25c))
+* **bpf:** split the TCP template, encapsulation and mixed RX functions into helpers ([#197](https://github.com/takehaya/xdperf/issues/197)) ([b7483c2](https://github.com/takehaya/xdperf/commit/b7483c278c8cc0018789656d6880e4cc5b1da208))
+* **bpf:** split the TCP TX decision template into per-state helpers ([#198](https://github.com/takehaya/xdperf/issues/198)) ([64c895b](https://github.com/takehaya/xdperf/commit/64c895b407ed93eb78965063cbffca77542435fa))
+* **bpf:** walk the TCP decap layers with shared per-header helpers ([#192](https://github.com/takehaya/xdperf/issues/192)) ([440b190](https://github.com/takehaya/xdperf/commit/440b19013dc3f1df3830e701b325679175d78677))
+* bring packetdefs-gen and the mixed RX check script under cccc limits ([#185](https://github.com/takehaya/xdperf/issues/185)) ([93cebca](https://github.com/takehaya/xdperf/commit/93cebca61f5b52901a43b3931f2aaf5b7030f30a))
+* **coreelf:** split the mixed RX program rewrites into phases ([#190](https://github.com/takehaya/xdperf/issues/190)) ([21475e4](https://github.com/takehaya/xdperf/commit/21475e49ec9afdd9df015e8c1d9c67ed5791ec6f))
+* **plugins:** split plugin_process of gtpv1u, srv6 and vxlan into phases ([#188](https://github.com/takehaya/xdperf/issues/188)) ([2f5892c](https://github.com/takehaya/xdperf/commit/2f5892cd71fba9a29110f1d48fffcaed149d9cab))
+* split CheckArrival, the sink's main and the pace watchdog loop ([#193](https://github.com/takehaya/xdperf/issues/193)) ([ede8cea](https://github.com/takehaya/xdperf/commit/ede8cea42fe4b8e5bf35251b494c84809f5acbca))
+* **tcp:** factorize per-flow source IPs out of tcp_template_map ([#173](https://github.com/takehaya/xdperf/issues/173)) ([2f6c64d](https://github.com/takehaya/xdperf/commit/2f6c64dbec65aef4b675aafd39f51d0a8f729163))
+* **tcp:** split parseTCPEncapsulation into per-header parsers ([#186](https://github.com/takehaya/xdperf/issues/186)) ([03ead34](https://github.com/takehaya/xdperf/commit/03ead34da819199af0578d99eeaa551dec3d61cc))
+* **xdperf:** split diff entry generation and diff_map writes into steps ([#189](https://github.com/takehaya/xdperf/issues/189)) ([024b19f](https://github.com/takehaya/xdperf/commit/024b19f6a04fadc8535be1e139e181109e07ed78))
+* **xdperf:** split prepareMixed and parseTCPExchange by phase ([#196](https://github.com/takehaya/xdperf/issues/196)) ([5563804](https://github.com/takehaya/xdperf/commit/5563804f146c4445c42580cafbb687a2cfdb9306))
+* **xdperf:** split readCollection, NewXdperf and runTXPacket into phases ([#203](https://github.com/takehaya/xdperf/issues/203)) ([22b78d9](https://github.com/takehaya/xdperf/commit/22b78d902cd6a07f02b71a1ce43f73d5694e456f))
+* **xdperf:** split runTCP and the TCP map setup into phases ([#201](https://github.com/takehaya/xdperf/issues/201)) ([51bcbe0](https://github.com/takehaya/xdperf/commit/51bcbe044ac5f0b91ea688c3bd0f73d238257be3))
+* **xdperf:** split Validate, resolveTCPListen and sweepTCPServerFlows ([#206](https://github.com/takehaya/xdperf/issues/206)) ([49fd8fd](https://github.com/takehaya/xdperf/commit/49fd8fd360de0773c5493560aef3c5ac1422882f))
+
 ## [0.24.1](https://github.com/takehaya/xdperf/compare/v0.24.0...v0.24.1) (2026-11-20)
 
 
