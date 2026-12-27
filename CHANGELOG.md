@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.25.1](https://github.com/takehaya/xdperf/compare/v0.25.0...v0.25.1) (2026-12-27)
+
+
+### 🐛 Bug Fixes
+
+* **coreelf:** retry mixed and paced loads with the verifier log in debug mode ([#228](https://github.com/takehaya/xdperf/issues/228)) ([34cecd5](https://github.com/takehaya/xdperf/commit/34cecd55fcded03fdba5d1812eb1396a1a5f2750))
+
+
+### 📝 Documentation
+
+* **cli:** match the CLI reference to the code ([#225](https://github.com/takehaya/xdperf/issues/225)) ([4c04310](https://github.com/takehaya/xdperf/commit/4c043109d38ef933de18699f921a980a58d8ba0e))
+* departure-time pages in both languages, English links from English files ([#227](https://github.com/takehaya/xdperf/issues/227)) ([70085fe](https://github.com/takehaya/xdperf/commit/70085feb3fefeffcae07f582e14781f331c7468b))
+* drop an empty tips section, flag an unverifiable startup value ([#229](https://github.com/takehaya/xdperf/issues/229)) ([c4255c7](https://github.com/takehaya/xdperf/commit/c4255c7d791caf1d1c82ff77da82847ebc7ece45))
+
 ## [0.25.0](https://github.com/takehaya/xdperf/compare/v0.24.1...v0.25.0) (2026-12-27)
 
 
