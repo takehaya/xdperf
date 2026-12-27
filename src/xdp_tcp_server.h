@@ -12,7 +12,7 @@
 // and ID, outer endpoints and VLANs. Stale entries are evicted by
 // the LRU or recycled by a new SYN from the same peer. Concurrent packets for
 // the same flow across multiple RX queues are serialized by a non-blocking
-// per-flow atomic trylock (busy). A matching RST is handed to the owner
+// per-flow atomic trylock (busy). A contended RST is handed to the owner
 // because it will not be retransmitted. Other collisions count as busy_drops.
 // With --tcp-tunnel enabled, symmetric outer envelopes (QinQ, VXLAN, GENEVE,
 // GTP-U, GRE v0 with optional key, IPIP/SIT, single-label MPLS) are parsed and rewritten
@@ -2553,19 +2553,25 @@ unlock:
     (void)__sync_lock_test_and_set(&f->busy, 0);
 }
 
-// Publish the sequence and claim an idle entry in one atomic operation.
-// Exactly one CPU owns the release, even if the previous owner just left.
+// Only the owner knows where the receive point will be after commit or
+// rollback. Hand it the first contended reset without sampling rcv_nxt.
 static __always_inline int tcp_srv_acquire(struct tcp_srv_flow *f, const struct tcp_srv_seg *seg, struct tcp_srv_stats *st,
                                            const struct tcp_srv_key *key)
 {
-    if ((seg->flags & TCPF_RST) && seg->seq == f->rcv_nxt) {
-        st->rst_rcvd++;
-        if (__sync_lock_test_and_set(&f->busy, tcp_srv_pending_rst(seg->seq)) == 0)
-            tcp_srv_release(f, st, key);
-        return 0;
-    }
     if (tcp_srv_trylock(f))
         return 1;
+    if (seg->flags & TCPF_RST) {
+        __u64 pending = tcp_srv_pending_rst(seg->seq);
+        __u64 prev = __sync_val_compare_and_swap(&f->busy, 1, pending);
+        if (prev <= 1) {
+            st->rst_rcvd++;
+            // If the owner already released, claim the idle entry or
+            // transfer the reset to an intervening owner in one exchange.
+            if (!prev && !__sync_lock_test_and_set(&f->busy, pending))
+                tcp_srv_release(f, st, key);
+            return 0;
+        }
+    }
     st->busy_drops++;
     return 0;
 }

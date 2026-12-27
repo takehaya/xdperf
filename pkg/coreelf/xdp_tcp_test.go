@@ -1634,19 +1634,18 @@ func TestTcpServerTrylockDropsBusyFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// DATA, SYN, FIN, and an off-sequence RST leave the owner undisturbed.
+	// Only an RST can be handed to the owner.
 	for _, s := range []seg{
 		toServer(false, 101, iss+1, tcpACK|tcpPSH, 500),
 		toServer(false, 9000, 0, tcpSYN, 0),
 		toServer(false, 101, iss+1, tcpFIN|tcpACK, 0),
-		toServer(false, 102, 0, tcpRST, 0),
 	} {
 		if ret, _ := srvRun(t, objs, s); ret != xdpDrop {
 			t.Fatalf("busy flow flags %#x: ret %d, want XDP_DROP", s.flags, ret)
 		}
 	}
-	if st := srvStats(t, objs); st.BusyDrops != 4 || st.BytesRcvd != 0 || st.ResetEst != 0 {
-		t.Fatalf("busy stats: %+v, want busy_drops=4 bytes=0 reset_est=0", st)
+	if st := srvStats(t, objs); st.BusyDrops != 3 || st.BytesRcvd != 0 || st.ResetEst != 0 {
+		t.Fatalf("busy stats: %+v, want busy_drops=3 bytes=0 reset_est=0", st)
 	}
 	got, ok := srvFlow(t, objs, false)
 	if !ok || got.Busy != 1 || got.State != tsEstablished || got.BytesRcvd != 0 || got.LastNs != 42 {
@@ -6370,26 +6369,31 @@ func TestTcpServerBusyRST(t *testing.T) {
 	setupServer(t, objs, false, 1, false)
 	handshake(t, objs, false)
 	k := srvKey(false)
-	for _, seq := range []uint32{101, 0, math.MaxUint32} {
+	for _, tc := range []struct{ next, seq uint32 }{
+		{101, 101}, {0, 0}, {math.MaxUint32, math.MaxUint32},
+		{101, 151}, // The owner is still processing 50 bytes before the RST.
+	} {
 		f, ok := srvFlow(t, objs, false)
 		if !ok {
 			t.Fatal("missing established flow")
 		}
-		f.Busy, f.RcvNxt = 1, seq
+		f.Busy, f.RcvNxt = 1, tc.next
 		if err := objs.TcpSrvFlowMap.Put(&k, &f); err != nil {
 			t.Fatal(err)
 		}
-		if ret, _ := srvRun(t, objs, toServer(false, seq, 0, tcpRST, 0)); ret != xdpDrop {
+		if ret, _ := srvRun(t, objs, toServer(false, tc.seq, 0, tcpRST, 0)); ret != xdpDrop {
 			t.Fatalf("contended RST: ret %d", ret)
 		}
+		// A second, stale reset must not displace the pending one.
+		if ret, _ := srvRun(t, objs, toServer(false, tc.next-1, 0, tcpRST, 0)); ret != xdpDrop {
+			t.Fatalf("second RST: ret %d", ret)
+		}
 		got, ok := srvFlow(t, objs, false)
-		// The owner must receive the complete sequence number, including
-		// zero, and retain exclusive access until it commits or rolls back.
-		if !ok || uint64(got.Busy) != uint64(seq)<<32|2 || got.RcvNxt != seq || got.State != tsEstablished {
-			t.Fatalf("no reset handed to owner for seq %d: %+v", seq, got)
+		if !ok || got.Busy != uint64(tc.seq)<<32|2 || got.RcvNxt != tc.next || got.State != tsEstablished {
+			t.Fatalf("no reset handed to owner for seq %d: %+v", tc.seq, got)
 		}
 	}
-	if st := srvStats(t, objs); st.RstRcvd != 3 || st.ResetEst != 0 || st.BusyDrops != 0 {
+	if st := srvStats(t, objs); st.RstRcvd != 4 || st.ResetEst != 0 || st.BusyDrops != 4 {
 		t.Fatalf("count receipt now and retirement only on delete: %+v", st)
 	}
 }
