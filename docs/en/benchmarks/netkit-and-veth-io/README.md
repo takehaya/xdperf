@@ -26,7 +26,7 @@ This document records the following four topics for container and Kubernetes dat
 1. **All Eight Linux Packet Transmit Mechanisms Compared on One Core of `veth` / `netkit` (`n=5` runs on `veth`, [veth_io_summary.csv](../../../ja/benchmarks/netkit-and-veth-io/veth_io_summary.csv)) (Section 1)**:
    - A comparison under identical conditions of XDPerf (`BPF_F_TEST_XDP_LIVE_FRAMES` + in-kernel XDP Diff) with `AF_XDP` (`XDP_COPY`), `io_uring` (`IORING_OP_SEND`), `AF_PACKET` (`sendmmsg` / `send()` / `PACKET_MMAP`), the kernel's standard `pktgen` (`pktgen.ko`), and a standard UDP socket (`sendmmsg`), and the "`sk_buff` allocation wall (1.66 Mpps)" that appears when sending directly on `netkit`.
 2. **`veth` vs. `netkit` (`netkit-l2` / `netkit-l3` / `netkit-bpf`) & 5-Tuple `LRU_HASH` Counter Measurements on a Single Host (`n=5`), 100GbE (ConnectX-5), and 400GbE (ConnectX-7) ([netkit_summary.csv](../../../ja/benchmarks/netkit-and-veth-io/netkit_summary.csv)) (Section 2)**:
-   - `iperf3` (GSO/GRO ON vs. OFF) contrasted with XDPerf, flow-count scaling under the standard `ip_id: "flow"` and sender-side GRO control (`ip_id: "shared"`), short-lived TCP (CPS) where `/proc/net/softnet_stat` matches the theoretical values (`13.00 → 10.00` per connection), a high-PPS UDP flood mixed with TCP, and the overhead of a 5-tuple `LRU_HASH` (65,536 entries) checked against the `--tcp-flow-report` send record.
+   - `iperf3` (GSO/GRO ON vs. OFF) contrasted with XDPerf, flow-count scaling under the standard `ip_id: "flow"` and sender-side GRO control (`ip_id: "shared"`), short-lived TCP (CPS) where `/proc/net/softnet_stat` matches the theoretical values (`13.00 → 10.00` per connection), a high-PPS UDP flood mixed with TCP, and the overhead of a 5-tuple `LRU_HASH` (65,536 entries), with its counts checked against the `--tcp-flow-report` send record.
 3. **Recommended Test Topologies and Required Settings for a Single Host, 100G/400G Hardware, and Kubernetes + Cilium (`datapathMode=veth` / `netkit`) (Sections 3.1 to 3.3)**:
    - Why the asymmetric topology, which places the sender on a device that supports `.ndo_xdp_xmit`, is needed, and a quick reference table of the settings that commonly trip people up in a Cilium environment (GRO on `lxc*`, `--xdp-mode generic`, `socketLB.hostNamespaceOnly`, `hostNetwork` / `CiliumNodeConfig`).
 4. **Multi-Queue `veth` Scaling and Kubernetes Pod Considerations (Section 3.4)**:
@@ -209,7 +209,7 @@ The setup used in [docs/ja/scripts/bench_netkit_realnic.sh](../../../ja/scripts/
 |                            |            |                                                    |
 |  xdperf (Native XDP)       | 100G/400G  | Physical NIC (mlx5 etc.)  Receiver Pod netns (b-rx)|
 |  - ip_id: "flow" (GRO ON)  |============| - TCX ingress          edut  erx:                  |
-|  - ip_id: "shared"(No GRO) |  Physical  |  (bpf_redirect_peer   ====== - xdperf-sink         |
+|  - ip_id: "shared"(low GRO)|  Physical  |  (bpf_redirect_peer   ====== - xdperf-sink         |
 |  - --tcp-flow-report       |    link    |   + fwd 5-tuple count)  ▲    (or --tcp-server)     |
 +----------------------------+            |                         │                          |
                                           |                BPF_NETKIT_PEER                     |
@@ -302,7 +302,7 @@ Measured values on a single-host `veth` pair as the `veth` queue count (`numtxqu
 
 #### (2) Verifying Dynamic Multi-Queue Expansion with `ethtool -L` of the Default 1-Queue `veth` Created by a Kubernetes CNI, After the Pod Starts
 
-CNIs such as Cilium and Calico initialize the number of active queues (`real_num_tx_queues` / `real_num_rx_queues`) of a Pod's `veth` pair (Pod-side `eth0` ↔ host-side `lxcXXX`) to **`1`** when they create the Pod. However, the Linux kernel's `veth_newlink()` (`drivers/net/veth.c`) allocates queue structures for the host's maximum number of logical CPUs (`num_possible_cpus()`) at creation time, so **a running Pod can be made multi-queue on the fly only by running `ethtool -L` on both ends, without recreating the Pod or modifying the CNI**.
+CNIs such as Cilium and Calico initialize the number of active queues (`real_num_tx_queues` / `real_num_rx_queues`) of a Pod's `veth` pair (Pod-side `eth0` ↔ host-side `lxcXXX`) to **`1`** when they create the Pod. However, the Linux kernel's `veth_newlink()` (`drivers/net/veth.c`) allocates queue structures for the host's maximum number of logical CPUs (`num_possible_cpus()`) at creation time, so **a running Pod can be made multi-queue on the fly simply by running `ethtool -L` on both ends, without recreating the Pod or modifying the CNI**.
 
 ```bash
 # 1. Expand the Pod-side eth0 to 16 queues on the fly

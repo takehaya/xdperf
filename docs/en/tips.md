@@ -380,7 +380,7 @@ sudo perf report --sort=symbol --no-children | head -30
 Want even more performance? So I try to skip the redundant copies of the base packet.
 
 ## NUMA-aware CPU selection (--cpu-mode)
-On a multi-socket machine (two or more sockets), when the NUMA node the NIC is attached to differs from the node of the CPUs that run the worker threads, things get noticeably slower.
+On a multi-socket machine (two or more sockets), when the NUMA node the NIC is attached to differs from the node of the CPUs that run the worker threads, things get somewhat slower, which is easy to miss.
 This is because accesses to packet buffers and BPF maps become cross-node memory accesses.
 Placing the workers on CPUs of the NIC-local node therefore helps. `--cpu-mode` controls this (default `auto`).
 
@@ -468,7 +468,7 @@ Measured (kernel 7.2, Xeon 8362, netns pair, XDPerf 64B/1500B one-way, recv/s on
 | 1 queue (default), peak at par=2 | 7.4 Mpps | 4.6 Mpps (55Gbps) |
 | 8 queues, par=16 | 61.3 Mpps (8.2x) | 36.7 Mpps (≈440Gbps equivalent) |
 
-par sweep (8 queues, 64B): par2=14.9 / par4=29.8 / par8=59.5 / par16=60.9 → nearly saturated at 8 queues.
+par sweep (8 queues, 64B): par2=14.9 / par4=29.8 / par8=59.5 / par16=60.9 → nearly saturated once par reaches the queue count (8).
 Throughput scales almost linearly with the number of queues.
 
 - The queue limit is 4096. This is not specific to veth but the generic rtnetlink limit, the

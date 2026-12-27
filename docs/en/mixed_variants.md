@@ -188,7 +188,7 @@ If all TCP flows finish first, the run ends below N.
 When the cap is reached, XDPerf normally does not drain; it waits 2×RTO and exits.
 A signal during the wait starts a drain, which closes the open connections with FIN. A second signal during the drain sends RST.
 If unfinished flows remain at exit, XDPerf logs `count reached before N flows completed` at Warn level.
-If the unfinished-flow warning is the only problem, the exit code is 0. The exit code is nonzero if a flow fails, if a response is short or a connection is closed before the last round, or if records are lost (`tcp.ringbuf_drops`) while `--tcp-flow-report` writes during the run.
+If the unfinished-flow warning is the only problem, the exit code is 0. The exit code is nonzero if a flow fails, if a response is short or a connection is closed before the last exchange, or if records are lost (`tcp.ringbuf_drops`) while `--tcp-flow-report` writes during the run.
 When the run ends on a time limit or a signal, XDPerf stops sending packets and drains TCP, as before.
 The closing frames sent during this drain / abort do not count toward the `--count` limit.
 The largest `--count` in mixed mode is 9223372036854775807.

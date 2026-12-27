@@ -5,7 +5,7 @@
 ## Scope and stages
 
 Let a plugin pass an Ethernet frame it generates to a `kind: "tcp_flow"` entry of `PacketVariantSet`.
-The allocation, end conditions, port assignment and flow ledger of [mixed variants](design_mixed_variants.md) stay as they are, and the state machine of the [TCP engine](design_xdp_tcp.md) is shared.
+The allocation, end conditions, port assignment and send records of [mixed variants](design_mixed_variants.md) stay as they are, and the state machine of the [TCP engine](design_xdp_tcp.md) is shared.
 Stages 1 to 4 are implemented in #120, #125 and #126.
 The per-stage plans and measurement records below are kept as the design and results at the time.
 For the current way to specify these and their limits, see the [mixed transmission guide](mixed_variants.md) and the stage 4 implementation spec later in this page.
@@ -351,7 +351,7 @@ This aggregation rule was fixed for all packet runs partway through block 2, aft
 Values from the final counters divided by the time until all workers finished are given as well.
 The raw data of this #121/#123 comparison is not in the repository.
 
-The paired differences in the tables are the mean of `#123 − #121` within the same block, and the percentages are the mean of `100 × (#123 / #121 − 1)` over the pairs.
+The paired differences in the tables are the mean over blocks of `#123 − #121` taken within each block, and the percentages are the mean of `100 × (#123 / #121 − 1)` over the pairs.
 The 95% confidence interval is `mean ± 2.57058 × s / √6` (two-sided t distribution, 5 degrees of freedom), where `s` is the sample standard deviation of the paired differences.
 For conditions that exist only in #123, the table gives the confidence interval of the mean; no difference from #121 is defined.
 Each interval is per condition, with no correction for multiple comparisons.

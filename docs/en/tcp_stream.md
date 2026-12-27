@@ -47,7 +47,7 @@ If all TCP flows finish first, the run ends below the count.
 When the cap is reached, XDPerf waits 2×RTO and prints a warning if unfinished flows remain.
 A signal during this wait starts a drain that closes the connections with FIN, and a second signal during the drain sends RST on the open connections.
 If the unfinished-flow warning is the only problem, the exit code is 0.
-The exit code is nonzero if a flow fails, if a connection is closed in the middle of a response or before the last round, or if records are lost (`tcp.ringbuf_drops`) while `--tcp-flow-report` writes its output during the run.
+The exit code is nonzero if a flow fails, if a connection is closed in the middle of a response or before the last exchange, or if records are lost (`tcp.ringbuf_drops`) while `--tcp-flow-report` writes its output during the run.
 With `--duration` and signals, the drain closes the connections, and the frames of this shutdown do not count toward the count.
 `--infinite` ignores `--pps` and sends at full speed (when `cps` is set, `--pps` cannot be used with it). It runs until SIGINT/SIGTERM arrives or all TCP flows finish, then drains the connections. With a TCP-only set, `--count` cannot be given.
 `--pps` caps the TX iterations, idle ones included, and a TCP-only duration run does not need it.
@@ -211,7 +211,7 @@ If the outer tag is `802.1q`, devices other than veth need `rx-vlan-hw-parse` (`
 In the startup log, `vlan_proto` is the protocol of the tag to restore, and `infer_qinq` and `infer_qinq_reason` show whether this inference is on and why. If XDPerf cannot read the device features, it turns the inference off.
 When the inference is off, when both tags are visible, or when only the S-tag is visible, frames whose outer VID differs from the setting go to the kernel and are counted in `vlan_mismatch`.
 
-With the inference on, a single C-tag from another VLAN cannot be told apart from QinQ whose outer tag was stripped. The two also cannot be told apart when the outer and inner VIDs are the same, so keep both tags in the frame.
+With the inference on, a single C-tag from another VLAN cannot be told apart from QinQ whose outer tag was stripped. Nor can the responder tell the tags apart when the outer and inner VIDs are the same, so in that case keep both tags in the frame.
 
 With `--tcp-tunnel`, the responder matches the inner TCP destination inside VXLAN (UDP 4789), GENEVE (UDP 6081, options up to 64 bytes), GTP-U (UDP 2152), GRE v0, IPIP, SIT and single-label MPLS.
 It parses only one level of tunnel. VXLAN inside GRE and similar nestings go to the kernel.
@@ -228,7 +228,7 @@ On the sending side, in plugins such as `tcpflow.go`, the VLAN tag is added auto
 - Mixed RX matches on the inner TCP addresses and ports. The outer VLAN ID is not part of the match.
 - With a veth peer, skbs built from live frames carry no flow hash, so all flows land in the same GRO bucket. One bucket holds at most 8 flows (`MAX_GRO_SKBS`), so with 9 or more flows nothing is coalesced, even with `ip_id: "flow"`. On kind, 8 flows gave 8 segments/skb and 9 flows gave 1. Real NICs, where RSS sets the hash, do not have this limit.
 - TCP flows do not support separation with `--rx-device`.
-  For what QinQ and the tunnels support, see the [mixed transmission guide](mixed_variants.md).
+  For which QinQ and tunnel formats are supported, see the [mixed transmission guide](mixed_variants.md).
   Responses of `--tcp-server --tcp-respond` are limited to one segment (`1 <= R <= min(effective_mss - 12, 2048)`). For larger multi-segment responses, use `xdperf-sink -respond`.
 - `--tcp-server --tcp-respond Q:R` builds the response in place by resizing, with `bpf_xdp_adjust_tail`, the frame of the received segment that completed the request. So when `R` exceeds that segment's payload length, the receive buffer needs tailroom of `R` minus the payload length of the completing segment, not `R - Q`. The RX buffers of native XDP on real NICs (2 KiB up to a page) and the live frames of `tcpflow.go` have plenty of room. With generic XDP, the tailroom depends on the driver. On veth, cloned skbs sent by kernel TCP clients such as `curl` and `socat` are copied into a buffer sized to the packet, which leaves less than 64 bytes of tailroom. When the tailroom is short, building the frame fails (`build_errors`) and no response is sent; a response gets through only when a retransmission happens to land in a larger fragment. Requests split into several segments can therefore fail even with `R <= Q`, for example `2k:1k` on veth when the last segment is 600 B. With kernel clients on veth, or with generic XDP, keep `R` at or below the payload length of the request's last segment (`R <= Q` for a one-segment request; see `linux4respsrv` in [examples/tcpstream](../../examples/tcpstream/README.md)), use native XDP on a real NIC, or use `xdperf-sink -respond`.
   On veth or generic XDP, including when `--xdp-mode auto` falls back to generic, XDPerf warns once at startup if `R` is larger than 64 bytes.

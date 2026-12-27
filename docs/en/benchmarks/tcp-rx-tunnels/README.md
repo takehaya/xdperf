@@ -46,7 +46,7 @@ The run logs from that time were not kept.
 The new tcp-tunnels example runs gre, gre-key, gretap, ip6gre, ipip/SIT, ip6tnl, srv6, srv6-two, srv6-bare, mpls and gtpu for each of inner IPv4 and IPv6.
 In all 22 cases, with real Linux devices as the peer, 4 flows completed, and the 77,830 bytes received and ACKed were checked.
 In this environment no case was skipped or replaced by a BPF_PROG_RUN-only check.
-GTP-U extension headers, up to 8 labels, SRH with nesting of different types, invalid lengths, truncation at every byte boundary and similar cases were checked further with BPF_PROG_RUN.
+GTP-U extension headers, up to 8 labels, SRH, nesting of different tunnel types, invalid lengths, truncation at every byte boundary and similar cases were checked further with BPF_PROG_RUN.
 
 Once, in CI on Linux 6.1/6.6, the parser's total stack reached 544 bytes and the load failed.
 `9277b88` fixed this by releasing the legacy walker's frame before calling the extended walker.

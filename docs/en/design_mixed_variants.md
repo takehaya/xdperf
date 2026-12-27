@@ -53,7 +53,7 @@ Frames that close connections during drain / abort on timeout or on a signal do 
 
 When the cap is reached, the run enters a 2×RTO linger. A signal during the linger switches to drain with FIN, and another signal during drain sends RSTs.
 If the only problem is unfinished flows, a warning is printed and the run exits successfully.
-Flow failures, short responses, disconnects before the final round trip, and lost records during streaming output of `--tcp-flow-report` (`tcp.ringbuf_drops`) cause a nonzero exit.
+Flow failures, short responses, disconnects before the last exchange, and lost records during streaming output of `--tcp-flow-report` (`tcp.ringbuf_drops`) cause a nonzero exit.
 ACK/RST from the RX side, idle iterations and build failures do not count toward the budget.
 `--rx-device` and `--swap-resp` are rejected.
 With --recv, replies to the packet side are also included in the statistics.
@@ -181,4 +181,4 @@ To keep the run time down, the E2E test sets the last flow to 262,144 bytes, and
 Even with send opportunities split 3 for packets and 1 for TCP, the actual TCP frame ratio can be below 25%, because TCP waits for ACKs or picks completed flows.
 `--count` in this example is the send cap, and the length of the packet Diff pool is also derived from it.
 A finite TCP-only set can omit count and duration, and for TCP only, duration does not need pps.
-For a set that includes packets, use --duration by omitting --count and giving --pps.
+To use --duration with a set that includes packets, omit --count and give --pps.

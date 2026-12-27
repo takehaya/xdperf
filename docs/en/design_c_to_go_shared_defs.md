@@ -498,7 +498,7 @@ Checks of the actual TX path and of loading in Cilium are kept separate, as late
 | Information in BTF types | Attributes and typedef origins may be lost. Alignment and the like are bridged into values on the C side. If more information is needed, the AST approach is reconsidered |
 | Compatibility of enums and macros | Macros stay for now. They are not replaced with enums without checking external `#if` use. Support for 64-bit constants gets its own spec |
 | Drift in function meaning | Functions are not translated automatically. The Go VNI helpers are checked against C with the same set of inputs, and CI is triggered by changes to the C functions too |
-| External distribution of the source of truth | The header path stays, and the external side records the revision and content hash it uses. CI in this repository alone cannot detect old external copies |
+| External distribution of the source of truth | The header path stays, and the revision and content hash used on the external side are recorded. CI in this repository alone cannot detect old external copies |
 | Scope of the external Cilium check | Compile, load and traffic confirmed with the measurement variant `DPP_MODE=6` on Cilium v1.20.3. The environment, the reproduction steps and how much of the external variant is kept are recorded in section 11.2 |
 | Pinning the toolchain | Starting from LLVM 22, test the combination with the fork's BTF reader. Updates are checked with the regeneration diff and fixtures in the same change |
 | Differences between Go and TinyGo | The output brings in no `unsafe`, `structs.HostLayout` or eBPF loader, and is run on the target TinyGo version |
@@ -548,7 +548,7 @@ A problem where a same-width float and `_Bool` on wasm32 passed the size and sig
 Both reviewers who raised the original findings reran and confirmed the fix.
 
 Running lint over everything also found existing bugs.
-The JSON check `jq -e empty` returns exit code 1 even for valid JSON, so it was changed to `jq empty`.
+The JSON check `jq -e empty` returns exit code 4 even for valid JSON, so it was changed to `jq empty`.
 YAML indentation and existing trailing whitespace were cleaned up as well, in a separate commit, 7ec17e1.
 
 The raw logs of stages 1 to 5, the pre-migration Wasm and the container logs were not kept.

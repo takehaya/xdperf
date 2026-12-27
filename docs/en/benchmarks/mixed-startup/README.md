@@ -1,7 +1,7 @@
 # Mixed-mode startup time aggregates
 
 These are the aggregates used for the paired comparisons in [the design and results](../../design_mixed_startup.md).
-`initial/` compares `8844011` and `second/` compares `ae262c4` with main `7b16bbc`.
+`initial/` compares `8844011`, and `second/` compares `ae262c4`, each with main `7b16bbc`.
 `final/` compares `ec28839` with the same main; that version limits the base load to the original variables and reads each loop bound only once.
 All three rounds of 96 trials each were aggregated, including the first round, which found a performance regression with no encapsulation and 1 worker.
 The repository keeps each round's `summary.csv` and the check script `verify.py`.

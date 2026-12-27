@@ -219,7 +219,7 @@ TCP のみの集合とパケットと TCP の混合集合は、同じ混合エ�
 | オプション | 既定値 | 意味 |
 |--------|---------|---------|
 | `--tcp-flow-report` | 無効 | 各 TCP フローの最終記録を書き出す CSV パスを指定します。ポート再利用時は準備完了後に逐次書き出しを始め、それ以外の実行では終了時に書き出します |
-| `--tcp-poll-interval` | `0` | 送信側専用です。フローを連続してポーリングする代わりに、TX 実行の間を worker あたり 250us から 10ms の範囲で待機します。最大値未満の接続レートで CPU 使用率を抑えられますが、接続の各段階がこの時間だけ待たされる可能性があり、`flows` を増やす必要があります（短い接続ではおおむね `cps` × 30 ms です）。すべての TCP バリアントに `cps` が必要で、パケットバリアントは含められず、`CAP_SYS_ADMIN` が必要です |
+| `--tcp-poll-interval` | `0` | 送信側専用です。フローを連続してポーリングする代わりに、TX 実行の間を worker 数 × 250us 以上 10ms 以下の指定した時間だけ待機します。最大値未満の接続レートで CPU 使用率を抑えられますが、接続の各段階がこの時間だけ待たされる可能性があり、`flows` を増やす必要があります（短い接続ではおおむね `cps` × 30 ms です）。すべての TCP バリアントに `cps` が必要で、パケットバリアントは含められず、`CAP_SYS_ADMIN` が必要です |
 | `--tcp-server` | `false` | XDP レスポンダを有効にします。受信専用モードを暗黙に指定します |
 | `--tcp-listen` | `:5201` | レスポンダの待ち受けアドレスを `[ip]:<port\|lo-hi>[,<port\|lo-hi>...]` で指定します。IP を省略すると任意の IPv4、`[::]:...` は任意の IPv6 になります。対象アドレス（省略時または `[::]` の場合は `--device` とその上に積層された bridge、bond、team マスター、VLAN、macvlan、ipvlan の各リンク）上で通信中のホスト TCP 接続（`ESTABLISHED`、`SYN_SENT`、`SYN_RECV`、`CLOSE_WAIT`、およびプロセスが所有中の終了処理中ソケット）が待ち受けポートを使っている場合は起動が失敗します。リストの範囲指定で通信中のポートを除外してください。所有プロセスのない終了処理中ソケット、`LISTEN` ソケット、`net.ipv4.ip_local_port_range` との重複については起動時の警告を確認してください。この積層リンクの走査では Open vSwitch ブリッジ配下のアドレス（`ovs-system` に接続されたデバイス）は見えず、`--tcp-tunnel` モードでは VXLAN、GENEVE、および下位デバイス未指定の GRE/IPIP トンネルの内側アドレスは検査しません |
 | `--tcp-max-conns` | `262144` | レスポンダの LRU フローテーブルの大きさを指定します |
@@ -227,7 +227,7 @@ TCP のみの集合とパケットと TCP の混合集合は、同じ混合エ�
 | `--tcp-ack-every` | `1` | 順序どおりのデータセグメント N 個ごと（1..255）に ACK を返します。PSH、FIN、順序外のセグメントには即座に ACK を返します |
 | `--tcp-mss` | MTU に合わせた値（IPv4 は 1448、IPv6 は 1428） | レスポンダ専用です。広告する MSS を指定します（最小 64） |
 | `--tcp-rto` | `200ms` | レスポンダ専用です。古いフローの保持期限を計算する基準時間を指定します |
-| `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | 復元するタグの外側 VID と PCP を指定します。VID に 0 以外を指定すると、タグなしフレームへの応答にもタグを付けます（veth や RX オフロード向け）。VID が 0 のときは、`--tcp-tunnel` を指定しない限りタグ付きフレームをカーネルへ渡します |
+| `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | 外側 VID と、復元するタグの PCP を指定します。VID に 0 以外を指定すると、タグなしフレームへの応答にもタグを付けます（veth や RX オフロード向け）。VID が 0 のときは、`--tcp-tunnel` を指定しない限りタグ付きフレームをカーネルへ渡します |
 | `--tcp-vlan-proto` | `802.1q` | 剥がれた外側タグを復元する際の TPID を `802.1q`（0x8100）または `802.1ad`（0x88a8）で指定します。`XDPERF_TCP_VLAN_PROTO` を含め大文字と小文字を区別しません。フレーム内に残っているタグは元の TPID と優先度をそのまま保ちます |
 | `--tcp-tunnel` | `false` | QinQ、VXLAN、GENEVE、GTP-U、任意の対称キー付き GRE v0、IPIP/SIT、または単一ラベル MPLS の内側にある TCP 宛先に応答します。未対応のカプセル化形式はカーネルへ渡します |
 | `--tcp-respond` | 無効 | レスポンダ専用です。単一セグメント応答モード `Q:R` を有効にします（リクエスト `Q` バイトごとに `R` バイトを返します。RFC 7323 Timestamps 用の 12 バイトを確保するため `1 <= R <= min(effective_mss - 12, 2048)` で、大文字小文字を区別しない `k`/`m`/`g` 接尾辞が使えます。リクエストは 1 つずつ処理し、`responses`、`response_bytes`、`resp_too_large`、`resp_retransmits`、`resp_wnd_suppressed` を報告します。これより大きい応答には `xdperf-sink -respond` を使ってください。カーネル TCP の相手と通信する veth 上や generic モードでは、`R` を最後のリクエストセグメントのペイロード長以下に保ってください。1 セグメントのリクエストなら `R <= Q` です。下記および [design_xdp_tcp.md](design_xdp_tcp.md) の 12 節を参照してください） |
@@ -577,9 +577,9 @@ TCP の回線上の合計バイト数は計測しません。
 TCP フロークライアントでは、`tcp` に最終 TCP カウンタ（`flows`、`done`、`failed`、`retransmits`、`window_stalls`、ペイロードバイト数の `data_bytes_sent` など）が含まれます。
 リクエスト/レスポンスの往復フローでは、`rounds_done`、`response_bytes`（応答で受信したバイト数）、`response_timeouts`、`short_responses`、`peer_closed_early` が追加されます。
 応答タイムアウトはそのフローを失敗させ、短い応答や早期切断は実行全体を失敗させます。いずれの場合も、ファイルを書き出してから非 0 で終了します。
-`tcp.started` は初回 SYN を構築した接続数を数え、`tcp.flows` は同時実行スロット数を表します。
+`tcp.started` は初回 SYN を構築した接続数を数え、`tcp.flows` は同時実行枠数を表します。
 `tcp.target_cps` は要求された接続レート、`tcp.poll_interval_us` は `--tcp-poll-interval` の値を記録し、`tcp.port_reuses` は再利用ポートでの開始成功回数を数えます。
-`tcp.start_dropped_*` カウンタは、遅延した worker、使用中の所有スロット、隔離待機、上限付き走査制限、および既存接続向けに確保された処理枠を区別します。
+`tcp.start_dropped_*` カウンタは、遅延した worker、使用中の所有枠、隔離待機、上限付き走査制限、および既存接続向けに確保された処理枠を区別します。
 `tcp.port_exhausted` は常に false のままです。反復実行はポート枯渇で停止する代わりに送信元ポートの隔離解除を待ちます。
 `--tcp-flow-report` は、追い出された記録を 16 MiB の BPF ringbuf 経由で逐次書き出すことでポート再利用および 2 次元の複数送信元 IP グリッドに対応します（ringbuf のあふれは `tcp.ringbuf_drops` に報告され、CSV とサマリ JSON を書き出したあとに実行が失敗終了します）。
 `tcp.reason`、`tcp.load_seconds`、`tcp.drain_linger_seconds`、`tcp.started_cps`、`tcp.established_cps`、`tcp.done_cps` は最終の接続レートログと一致します。
@@ -667,7 +667,7 @@ sudo xdperf run --device eth0 --count 10k --infinite --batch-size 256 --parallel
 #### `--otlp-endpoint` / `--otlp-interval` / `--otlp-insecure` / `--otlp-attributes`
 
 実行時の統計を OTLP/gRPC 経由で OpenTelemetry Collector に送信します。
-`--otlp-endpoint` を指定したときだけ有効になります。指定しない場合、OTel SDK のコードは一切動かず、以前の版と同じ動作になります。送信は送信モードと受信モードの両方で動作し、終了時に最終の累積値がフラッシュされます。
+`--otlp-endpoint` を指定したときだけ有効になります。指定しない場合、OTel SDK のコードは一切動かず、以前の版と同じ動作になります。メトリクスの送信は、送信モードと受信モードのどちらでも動作し、終了時に最終の累積値がフラッシュされます。
 
 送信されるメトリクスは次のとおりです（すべて単調増加する累積合計です。レートは PromQL の `rate()` などを使ってバックエンド側で計算します）。
 
@@ -762,6 +762,6 @@ DSL フィルタの構文とキャプチャモードの全容については、[
 | `--cpu-mode <cpu list>` は `--parallelism` を上書きします | スレッド数は列挙した CPU 数になります |
 | `--cpu-mode <cpu list>` には各 CPU を 1 回だけ指定します | 同じ CPU を重複指定できません。範囲の重なり（`0-2,1`）も不可です |
 | プラグイン名の形式を守る必要があります | `--plugin-language` を指定しない限り `<name>.<language>` 形式でなければなりません |
-| プラグインのスケジュールは `--pps` と `--duration` と併用できません | レートはスケジュールで決まります。実行の上限は `--count` または `--infinite` で指定してください |
+| プラグインのスケジュールは `--pps` と `--duration` と併用できません | レートはスケジュールで決まります。実行の上限を `--count` で指定するか、`--infinite` を使ってください |
 | `--infinite` と `--count` の関係に注意が必要です | パケットを含む集合ではパケットプールの大きさとして `--count` が必要です。TCP のみの集合では `--count` が拒否されます |
 | `--infinite` では `--duration` を使えません | 無限モードでは実行時間を指定できません |
