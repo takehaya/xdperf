@@ -148,6 +148,15 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed get device %s: %w", cfg.Device, err)
 	}
+	// Probe before the plugin runs: on a device that cannot send live
+	// frames the plugin's own lookups would otherwise fail first and hide
+	// the guidance. Run bounds are still checked before the BPF objects load;
+	// on kernels without netdev features the probe loads a test program first.
+	if cfg.Sender {
+		if err := checkLiveFrameTXSupport(dev); err != nil {
+			return nil, err
+		}
+	}
 	xd.Device, xd.RxDevice = dev, dev
 	// An explicit CPU list overrides parallelism for both map sizing and polling.
 	xd.cpus, err = numa.SelectCPUs(cfg.CPUMode, cfg.Parallelism, cfg.Device)
@@ -165,10 +174,6 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 			return nil, err
 		}
 		if err := xd.prepareClient(xd.pluginResponse); err != nil {
-			return nil, err
-		}
-		// On kernels without netdev features the probe loads a BPF program.
-		if err := checkLiveFrameTXSupport(dev); err != nil {
 			return nil, err
 		}
 	}

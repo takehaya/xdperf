@@ -249,8 +249,8 @@ func TestNewXdperfErrorsBeforeLoad(t *testing.T) {
 			want: "failed get device xdpnx0: route ip+net: no such network interface",
 		},
 		{
-			name: "loopback sender", plugin: "vxlan.c",
-			cfg:  Config{Sender: true, Device: "lo", Count: 10, Parallelism: 1, PluginPath: builtPlugins, PluginName: "vxlan.c", PluginLanguage: "c", PluginConfig: vxlanPluginConfig()},
+			// The live-frame check runs before the plugin manager starts.
+			name: "loopback sender", cfg: Config{Sender: true, Device: "lo", PluginPath: emptyDir, PluginName: "simpleudp.go"},
 			want: "device lo does not support native XDP / ndo_xdp_xmit required for live-frame TX",
 		},
 		{
@@ -410,12 +410,13 @@ func TestNewXdperfErrorAfterLoad(t *testing.T) {
 	}
 }
 
-// Loopback cannot send live frames. Invalid bounds must fail even before
-// that probe, which may itself require BPF privileges.
-func TestNewXdperfInfiniteBeforeProbe(t *testing.T) {
+// Invalid bounds that depend on the plugin's plan must fail before any
+// BPF object is loaded.
+func TestNewXdperfInfiniteBeforeLoad(t *testing.T) {
 	needPlugin(t, "vxlan.c")
+	dev, _ := vethPair(t, fmt.Sprintf("xdpn%d", os.Getpid()))
 	cfg := Config{
-		Sender: true, Device: "lo", Infinite: true, Parallelism: 1,
+		Sender: true, Device: dev.Name, Infinite: true, Parallelism: 1,
 		PluginPath: builtPlugins, PluginName: "vxlan.c", PluginLanguage: "c",
 		PluginConfig: vxlanPluginConfig(), WasmCacheDir: t.TempDir(),
 	}
