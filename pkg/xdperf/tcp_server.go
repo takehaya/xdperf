@@ -17,6 +17,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/takehaya/xdperf/pkg/coreelf"
+	"github.com/takehaya/xdperf/pkg/probe"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -323,6 +324,50 @@ func (x *Xdperf) warnTCPTunnelRespondMTU(l *tcpListen) {
 			zap.Strings("tunnel_kinds", kinds),
 			zap.Any("max_resp_bytes_by_kind", maxByKind),
 		)
+	}
+}
+
+// A veth copy of a kernel TCP segment typically leaves less than 64 B.
+// This is only a warning threshold: generic XDP tailroom varies by driver,
+// and Q cannot predict how much payload the last request segment carries.
+const tcpRespondTailroomMargin = 64
+
+func tcpRespondTailroomWarning(respBytes uint16, mode XDPMode, dev netlink.Link) string {
+	if respBytes <= tcpRespondTailroomMargin {
+		return ""
+	}
+	// An attach without a mode flag can select generic even without a retry.
+	if mode == XDPModeAuto && dev != nil {
+		if xdp := dev.Attrs().Xdp; xdp != nil && probe.XDPAttachMode(xdp.AttachMode) == probe.XDPAttachModeSKB {
+			mode = XDPModeGeneric
+		}
+	}
+	veth := isVeth(dev)
+	var path string
+	switch {
+	case veth && mode == XDPModeGeneric:
+		path = "veth in generic XDP mode"
+	case veth:
+		path = "veth"
+	case mode == XDPModeGeneric:
+		path = "generic XDP"
+	default:
+		return ""
+	}
+	return fmt.Sprintf("--tcp-respond on %s may run out of tailroom (build_errors, no response) "+
+		"if the segment that completes the request carries less than %d B of payload (the response size R). "+
+		"Failure is likely when the payload is much smaller than R, as on resends triggered by pure ACKs. "+
+		"Keep R no larger than the last request segment's payload or use native XDP on a physical NIC. "+
+		"See docs/cli.md#tcp-and-mixed-modes", path, respBytes)
+}
+
+func (x *Xdperf) warnTCPRespondTailroom(respBytes uint16, mode XDPMode) {
+	if respBytes <= tcpRespondTailroomMargin {
+		return
+	}
+	dev, _ := netlink.LinkByIndex(x.Device.Index)
+	if msg := tcpRespondTailroomWarning(respBytes, mode, dev); msg != "" {
+		x.Logger.Warn(msg, zap.String("device", x.Device.Name), zap.Uint16("resp_bytes", respBytes))
 	}
 }
 
@@ -795,7 +840,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Duration("sweep_after", x.tcpServerSweepAfter()),
 	)
 
-	link, err := x.attachXDP(x.bpfobjs.XdpRxTcpServer, x.Device)
+	link, mode, err := x.attachXDPWithMode(x.bpfobjs.XdpRxTcpServer, x.Device)
 	if err != nil {
 		return err
 	}
@@ -814,6 +859,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		}
 	}()
 
+	x.warnTCPRespondTailroom(l.respBytes, mode)
 	x.beginSummary()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
