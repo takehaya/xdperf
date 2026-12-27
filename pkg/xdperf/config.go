@@ -139,12 +139,36 @@ func (c *Config) Validate() error {
 	if c.TCPServer {
 		return c.validateTCPServer()
 	}
+	if err := c.rejectTCPResponderOptions(); err != nil {
+		return err
+	}
 
 	// Server mode (recv only) doesn't require sender-specific validations
 	if !c.Sender && c.Receiver {
 		return nil
 	}
 	return c.validateSender()
+}
+
+func (c *Config) rejectTCPResponderOptions() error {
+	for _, opt := range []struct {
+		flag string
+		set  bool
+	}{
+		{"tcp-mss", c.TCPMSS != 0},
+		{"tcp-rto", c.TCPRTO != 0},
+		{"tcp-vlan-id", c.TCPVlanID != 0},
+		{"tcp-vlan-pcp", c.TCPVlanPCP != 0},
+		{"tcp-tunnel", c.TCPTunnel},
+		{"tcp-respond", c.TCPRespond != ""},
+		{"tcp-close-after", c.TCPCloseAfter != 0},
+		{"tcp-respond-file", c.TCPRespondFile != ""},
+	} {
+		if opt.set {
+			return fmt.Errorf("--%s requires --tcp-server", opt.flag)
+		}
+	}
+	return nil
 }
 
 // validateOTLP checks the --otlp-* flags. OTLP flags other than
