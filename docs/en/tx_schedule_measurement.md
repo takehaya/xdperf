@@ -187,7 +187,7 @@ Stalls of the same size also happen in builds from before the renewal about once
 The cause of the stalls has not been isolated; the VM's vCPUs may have been stopped.
 
 At 1,000,000 pps, the median error is 0.6 µs against a 1 µs gap. The average rate and the packets per 10 ms match the setting, but the gaps between individual arrivals vary, with a `gap_cv` of 0.98.
-With one worker and 1,000,000 pps specified, the actual rate stayed at 0.74 Mpps; see the next section.
+With one worker and 1,000,000 pps specified, the actual rate stayed at 0.74 Mpps. [The `--pps` ceiling](#the---pps-ceiling) explains why.
 
 ### Bursts and Poisson arrivals
 
