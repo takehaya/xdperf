@@ -45,8 +45,9 @@ func TestTCPResponderOnlyFlags(t *testing.T) {
 	for flag, values := range map[string][]string{
 		"tcp-mss": {"0", "1000"}, "tcp-rto": {"0s", "200ms"},
 		"tcp-vlan-id": {"0", "110"}, "tcp-vlan-pcp": {"0", "3"},
-		"tcp-tunnel":  {"false", "true"},
-		"tcp-respond": {"", "64:256"}, "tcp-close-after": {"0", "1"},
+		"tcp-vlan-proto": {"802.1q", "802.1ad"},
+		"tcp-tunnel":     {"false", "true"},
+		"tcp-respond":    {"", "64:256"}, "tcp-close-after": {"0", "1"},
 		"tcp-respond-file": {"", "resp.bin"},
 	} {
 		for _, value := range values {
@@ -70,6 +71,31 @@ func TestTCPResponderOnlyFlags(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+func TestTCPVlanProto(t *testing.T) {
+	clearConfigEnv(t)
+	args := []string{"--device", "lo", "--tcp-server", "--tcp-vlan-id", "100"}
+	check := func(want string, extra ...string) {
+		t.Helper()
+		cfg, err := parseRunArgs(append(args, extra...)...)
+		if err != nil || cfg.TCPVlanProto != want {
+			t.Fatalf("TCPVlanProto = %q, want %q, err = %v", cfg.TCPVlanProto, want, err)
+		}
+	}
+	check("802.1q")
+	t.Setenv("XDPERF_TCP_VLAN_PROTO", "802.1ad")
+	check("802.1ad")
+	check("802.1q", "--tcp-vlan-proto=802.1q")
+	t.Setenv("XDPERF_TCP_VLAN_PROTO", "802.1Ad")
+	check("802.1ad")
+	check("802.1q", "--tcp-vlan-proto=802.1Q")
+	check("802.1ad", "--tcp-vlan-proto=802.1AD")
+	for _, bad := range []string{"", "8100"} {
+		if _, err := parseRunArgs(append(args, "--tcp-vlan-proto="+bad)...); err == nil || !strings.Contains(err.Error(), "--tcp-vlan-proto") {
+			t.Errorf("bad VLAN protocol %q: %v", bad, err)
 		}
 	}
 }

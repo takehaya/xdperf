@@ -292,7 +292,9 @@ type BpfTcpSrvCfg struct {
 	AckEvery    uint8
 	AnyAddr     uint8
 	Tunnel      uint8
-	Pad         [3]uint8
+	VlanAd      uint8
+	InferQinq   uint8
+	Pad         uint8
 	ListenIp    [4]uint32
 	ListenPorts [2048]uint32
 }
@@ -348,7 +350,7 @@ type BpfTcpSrvReply struct {
 	OptWs       uint8
 	OptHasTs    uint8
 	OptHasMss   uint8
-	OptPad      uint8
+	VlanAd      uint8
 	OptMss      uint16
 	OptPad2     uint16
 	_           [2]byte
@@ -406,35 +408,37 @@ type BpfTcpSrvResp struct {
 }
 
 type BpfTcpSrvStats struct {
-	_               structs.HostLayout
-	SynRcvd         uint64
-	SynackSent      uint64
-	Accepted        uint64
-	DataSegs        uint64
-	BytesRcvd       uint64
-	AcksSent        uint64
-	DupAcksSent     uint64
-	OutOfOrder      uint64
-	FinRcvd         uint64
-	FinSent         uint64
-	Closed          uint64
-	RstRcvd         uint64
-	Recycled        uint64
-	TableFull       uint64
-	Stray           uint64
-	Unexpected      uint64
-	BuildErrors     uint64
-	RstSent         uint64
-	ResetEst        uint64
-	RecycledEst     uint64
-	BadLen          uint64
-	ChallengeAcks   uint64
-	BusyDrops       uint64
-	PawsDrops       uint64
-	ResponsesSent   uint64
-	BytesSent       uint64
-	RespTooLarge    uint64
-	RespRetransmits uint64
+	_                 structs.HostLayout
+	SynRcvd           uint64
+	SynackSent        uint64
+	Accepted          uint64
+	DataSegs          uint64
+	BytesRcvd         uint64
+	AcksSent          uint64
+	DupAcksSent       uint64
+	OutOfOrder        uint64
+	FinRcvd           uint64
+	FinSent           uint64
+	Closed            uint64
+	RstRcvd           uint64
+	Recycled          uint64
+	TableFull         uint64
+	Stray             uint64
+	Unexpected        uint64
+	BuildErrors       uint64
+	RstSent           uint64
+	ResetEst          uint64
+	RecycledEst       uint64
+	BadLen            uint64
+	ChallengeAcks     uint64
+	BusyDrops         uint64
+	PawsDrops         uint64
+	ResponsesSent     uint64
+	BytesSent         uint64
+	RespTooLarge      uint64
+	RespRetransmits   uint64
+	VlanMismatch      uint64
+	TunnelUnsupported uint64
 }
 
 type BpfTcpStats struct {

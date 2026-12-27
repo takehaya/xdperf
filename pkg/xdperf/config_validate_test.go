@@ -159,6 +159,7 @@ func TestConfigValidateResponderOnly(t *testing.T) {
 		{"tcp-rto", Config{TCPRTO: 200 * time.Millisecond}},
 		{"tcp-vlan-id", Config{TCPVlanID: 110}},
 		{"tcp-vlan-pcp", Config{TCPVlanPCP: 3}},
+		{"tcp-vlan-proto", Config{TCPVlanProto: "802.1q"}},
 		{"tcp-tunnel", Config{TCPTunnel: true}},
 		{"tcp-respond", Config{TCPRespond: "64:256"}},
 		{"tcp-close-after", Config{TCPCloseAfter: 1}},

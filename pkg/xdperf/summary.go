@@ -167,32 +167,34 @@ type tcpSummary struct {
 }
 
 type tcpServerSummary struct {
-	SynRcvd             uint64 `json:"syn_rcvd"`
-	SynackSent          uint64 `json:"synack_sent"`
-	Accepted            uint64 `json:"accepted"`
-	Closed              uint64 `json:"closed"`
-	ClosedImplicit      uint64 `json:"closed_implicit"`
-	SynTimeouts         uint64 `json:"syn_timeouts"`
-	Active              uint64 `json:"active"`
-	Bytes               uint64 `json:"bytes"`
-	DataSegments        uint64 `json:"data_segments"`
-	AcksSent            uint64 `json:"acks_sent"`
-	DupAcksSent         uint64 `json:"dup_acks_sent"`
-	OutOfOrder          uint64 `json:"out_of_order"`
-	FinRcvd             uint64 `json:"fin_rcvd"`
-	FinSent             uint64 `json:"fin_sent"`
-	RstRcvd             uint64 `json:"rst_rcvd"`
-	Recycled            uint64 `json:"recycled"`
-	RecycledEstablished uint64 `json:"recycled_established"`
-	TableFull           uint64 `json:"table_full"`
-	Stray               uint64 `json:"stray"`
-	RstSent             uint64 `json:"rst_sent"`
-	ResetEstablished    uint64 `json:"reset_established"`
-	Unexpected          uint64 `json:"unexpected"`
-	BadLength           uint64 `json:"bad_length"`
-	ChallengeAcks       uint64 `json:"challenge_acks"`
+	SynRcvd             uint64  `json:"syn_rcvd"`
+	SynackSent          uint64  `json:"synack_sent"`
+	Accepted            uint64  `json:"accepted"`
+	Closed              uint64  `json:"closed"`
+	ClosedImplicit      uint64  `json:"closed_implicit"`
+	SynTimeouts         uint64  `json:"syn_timeouts"`
+	Active              uint64  `json:"active"`
+	Bytes               uint64  `json:"bytes"`
+	DataSegments        uint64  `json:"data_segments"`
+	AcksSent            uint64  `json:"acks_sent"`
+	DupAcksSent         uint64  `json:"dup_acks_sent"`
+	OutOfOrder          uint64  `json:"out_of_order"`
+	FinRcvd             uint64  `json:"fin_rcvd"`
+	FinSent             uint64  `json:"fin_sent"`
+	RstRcvd             uint64  `json:"rst_rcvd"`
+	Recycled            uint64  `json:"recycled"`
+	RecycledEstablished uint64  `json:"recycled_established"`
+	TableFull           uint64  `json:"table_full"`
+	Stray               uint64  `json:"stray"`
+	RstSent             uint64  `json:"rst_sent"`
+	ResetEstablished    uint64  `json:"reset_established"`
+	Unexpected          uint64  `json:"unexpected"`
+	BadLength           uint64  `json:"bad_length"`
+	ChallengeAcks       uint64  `json:"challenge_acks"`
 	BusyDrops           uint64  `json:"busy_drops"`
 	PawsDrops           uint64  `json:"paws_drops"`
+	VlanMismatch        uint64  `json:"vlan_mismatch"`
+	TunnelUnsupported   uint64  `json:"tunnel_unsupported"`
 	Responses           *uint64 `json:"responses,omitempty"`
 	ResponseBytes       *uint64 `json:"response_bytes,omitempty"`
 	RespTooLarge        *uint64 `json:"resp_too_large,omitempty"`

@@ -279,9 +279,9 @@ var tcpTunnelKindMaxOverhead = [...]struct {
 }{
 	{"QinQ", 4},     // 2nd outer 802.1Q tag
 	{"MPLS", 8},     // outer QinQ(4) + single MPLS label(4)
-	{"IPIP", 44},    // outer QinQ(4) + outer IPv6(40)
+	{"IPIP", 52},    // outer QinQ(4) + outer IPv6(40) + encap limit(8)
 	{"GTP-U", 60},   // outer QinQ(4) + outer IPv6(40) + UDP(8) + GTP-U(8)
-	{"GRE", 66},     // outer QinQ(4) + outer IPv6(40) + GRE(4) + inner Eth+802.1Q(18)
+	{"GRE", 78},     // outer QinQ(4) + IPv6(40) + encap limit(8) + keyed GRE(8) + inner Eth+802.1Q(18)
 	{"VXLAN", 78},   // outer QinQ(4) + outer IPv6(40) + UDP(8) + VXLAN(8) + inner Eth+802.1Q(18)
 	{"GENEVE", 142}, // outer QinQ(4) + outer IPv6(40) + UDP(8) + GENEVE(8+64) + inner Eth+802.1Q(18)
 }
@@ -470,7 +470,7 @@ func (x *Xdperf) warnMissingTCPListenAddr(ip net.IP, family int) {
 		zap.String("ip", ip.String()), zap.String("device", x.Device.Name))
 }
 
-func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {
+func (x *Xdperf) initTCPServerMaps(l *tcpListen, inferQinQ bool) error {
 	mtu := x.Device.MTU
 	if mtu > 65535 {
 		mtu = 65535
@@ -492,6 +492,12 @@ func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {
 	}
 	if l.any {
 		cfg.AnyAddr = 1
+	}
+	if inferQinQ {
+		cfg.InferQinq = 1
+	}
+	if x.cfg.tcpVlanProto() == "802.1ad" {
+		cfg.VlanAd = 1
 	}
 	if x.cfg.TCPTunnel {
 		cfg.Tunnel = 1
@@ -723,6 +729,9 @@ func formatTCPServerStats(cur, prev coreelf.BpfTcpSrvStats, closedImplicit uint6
 		tcpServerActive(cur, closedImplicit), cur.Accepted, cur.Closed+closedImplicit, gbps,
 		safeDelta(cur.DataSegs, prev.DataSegs), safeDelta(cur.AcksSent, prev.AcksSent),
 		safeDelta(cur.OutOfOrder, prev.OutOfOrder), safeDelta(cur.RstRcvd, prev.RstRcvd))
+	if cur.VlanMismatch != 0 || cur.TunnelUnsupported != 0 {
+		line += p.Sprintf(" | vlan_mismatch %d, tunnel_unsupported %d", cur.VlanMismatch, cur.TunnelUnsupported)
+	}
 	if respond {
 		line += p.Sprintf(" | responses %d, response_bytes %d, resp_retransmits %d, resp_too_large %d",
 			cur.ResponsesSent, cur.BytesSent, cur.RespRetransmits, cur.RespTooLarge)
@@ -780,6 +789,8 @@ func newTCPServerSummary(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep, respond b
 		ChallengeAcks:       s.ChallengeAcks,
 		BusyDrops:           s.BusyDrops,
 		PawsDrops:           s.PawsDrops,
+		VlanMismatch:        s.VlanMismatch,
+		TunnelUnsupported:   s.TunnelUnsupported,
 		BuildErrors:         s.BuildErrors,
 	}
 	if respond {
@@ -804,7 +815,8 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	if err := x.guardTCPListenHost(l); err != nil {
 		return err
 	}
-	if err := x.initTCPServerMaps(l); err != nil {
+	inferQinQ, qinQReason := x.tcpQinQInference()
+	if err := x.initTCPServerMaps(l, inferQinQ); err != nil {
 		return fmt.Errorf("failed to init TCP server maps: %w", err)
 	}
 	sw := &tcpServerSweep{}
@@ -820,6 +832,9 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Bool("any_addr", l.any),
 		zap.Uint16("mss", l.mss),
 		zap.Int("vlan_id", x.cfg.TCPVlanID),
+		zap.String("vlan_proto", x.cfg.tcpVlanProto()),
+		zap.Bool("infer_qinq", inferQinQ),
+		zap.String("infer_qinq_reason", qinQReason),
 		zap.Bool("tunnel", x.cfg.TCPTunnel),
 		zap.Uint32("respond_req_bytes", l.reqBytes),
 		zap.Uint16("respond_resp_bytes", l.respBytes),
@@ -931,6 +946,8 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Uint64("challenge_acks", s.ChallengeAcks),
 		zap.Uint64("busy_drops", s.BusyDrops),
 		zap.Uint64("paws_drops", s.PawsDrops),
+		zap.Uint64("vlan_mismatch", s.VlanMismatch),
+		zap.Uint64("tunnel_unsupported", s.TunnelUnsupported),
 		zap.Uint64("responses", s.ResponsesSent),
 		zap.Uint64("response_bytes", s.BytesSent),
 		zap.Uint64("resp_too_large", s.RespTooLarge),

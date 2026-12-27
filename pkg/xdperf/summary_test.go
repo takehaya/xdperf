@@ -270,12 +270,14 @@ func TestTCPServerSummaryRespondFields(t *testing.T) {
 	t.Run("new_tcp_server_summary_helper", func(t *testing.T) {
 		sw := &tcpServerSweep{}
 		s := coreelf.BpfTcpSrvStats{
-			Accepted:        5,
-			Closed:          5,
-			ResponsesSent:   3,
-			BytesSent:       240,
-			RespTooLarge:    1,
-			RespRetransmits: 2,
+			Accepted:          5,
+			Closed:            5,
+			ResponsesSent:     3,
+			BytesSent:         240,
+			RespTooLarge:      1,
+			RespRetransmits:   2,
+			VlanMismatch:      7,
+			TunnelUnsupported: 9,
 		}
 		offData, err := json.Marshal(newTCPServerSummary(s, sw, false))
 		if err != nil {
@@ -284,6 +286,9 @@ func TestTCPServerSummaryRespondFields(t *testing.T) {
 		var offMap map[string]any
 		if err := json.Unmarshal(offData, &offMap); err != nil {
 			t.Fatal(err)
+		}
+		if offMap["vlan_mismatch"] != float64(7) || offMap["tunnel_unsupported"] != float64(9) {
+			t.Errorf("missing pass counters in %s", offData)
 		}
 		for _, k := range respondKeys {
 			if _, ok := offMap[k]; ok {

@@ -51,10 +51,11 @@ type Config struct {
 	OTLPAttributes string        // extra OTLP resource attributes ("key=value,key=value")
 
 	// TCP responder settings (--tcp-server).
-	TCPMSS     int           // payload bytes per segment; 0 = MTU-sized default
-	TCPRTO     time.Duration // retransmission timeout
-	TCPVlanID  int           // 802.1Q VLAN id; 0 = untagged
-	TCPVlanPCP int           // 802.1Q priority
+	TCPMSS       int           // payload bytes per segment; 0 = MTU-sized default
+	TCPRTO       time.Duration // retransmission timeout
+	TCPVlanID    int           // outer VLAN id; 0 = no tag to restore
+	TCPVlanPCP   int           // 802.1Q priority
+	TCPVlanProto string        // TPID for a stripped tag; empty defaults to 802.1q
 	// TCPFlowReport is a CSV path; at the end of the run every flow's ledger
 	// (frames sent, data, retransmissions, frames received, replies) is
 	// written there. Empty = no report.
@@ -98,6 +99,7 @@ func (c *Config) Normalize() {
 	if c.TCPServer {
 		c.Receiver = true
 		c.Sender = false
+		c.TCPVlanProto = c.tcpVlanProto()
 	}
 	if c.PluginLanguage != "" || c.TCPServer {
 		return
@@ -165,6 +167,7 @@ func (c *Config) CheckTCPResponderOnlyFlags(isSet func(string) bool) error {
 		{"tcp-rto", c.TCPRTO != 0},
 		{"tcp-vlan-id", c.TCPVlanID != 0},
 		{"tcp-vlan-pcp", c.TCPVlanPCP != 0},
+		{"tcp-vlan-proto", c.TCPVlanProto != ""},
 		{"tcp-tunnel", c.TCPTunnel},
 		{"tcp-respond", c.TCPRespond != ""},
 		{"tcp-close-after", c.TCPCloseAfter != 0},
@@ -299,6 +302,11 @@ func (c *Config) validateTCPServer() error {
 	if c.TCPVlanPCP < 0 || c.TCPVlanPCP > 7 {
 		return fmt.Errorf("--tcp-vlan-pcp must be in 0..7")
 	}
+	switch c.tcpVlanProto() {
+	case "802.1q", "802.1ad":
+	default:
+		return fmt.Errorf("--tcp-vlan-proto must be 802.1q or 802.1ad")
+	}
 	if _, _, err := ParseTCPRespond(c.TCPRespond, c.TCPCloseAfter, c.TCPRespondFile); err != nil {
 		return err
 	}
@@ -306,4 +314,11 @@ func (c *Config) validateTCPServer() error {
 		return fmt.Errorf("duration must be non-negative")
 	}
 	return nil
+}
+
+func (c *Config) tcpVlanProto() string {
+	if c.TCPVlanProto == "" {
+		return "802.1q"
+	}
+	return strings.ToLower(c.TCPVlanProto)
 }

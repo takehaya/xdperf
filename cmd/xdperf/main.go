@@ -190,12 +190,18 @@ func newApp(version string) *cli.App {
 		cli.IntFlag{
 			Name:   "tcp-vlan-id",
 			EnvVar: "XDPERF_TCP_VLAN_ID",
-			Usage:  "TCP responder: 802.1Q VLAN ID; tag replies even to untagged frames (veth/rx offload; 0 = untagged)",
+			Usage:  "TCP responder: outer VLAN ID; tag replies even to untagged frames (veth/rx offload; 0 = untagged)",
 		},
 		cli.IntFlag{
 			Name:   "tcp-vlan-pcp",
 			EnvVar: "XDPERF_TCP_VLAN_PCP",
 			Usage:  "TCP responder: PCP for reply tags even to untagged frames (veth/rx offload; requires --tcp-vlan-id; 0..7)",
+		},
+		cli.StringFlag{
+			Name:   "tcp-vlan-proto",
+			EnvVar: "XDPERF_TCP_VLAN_PROTO",
+			Value:  "802.1q",
+			Usage:  "TCP responder: protocol for a stripped outer VLAN tag restored on replies (802.1q or 802.1ad)",
 		},
 		cli.StringFlag{
 			Name:   "tcp-flow-report",
@@ -238,7 +244,7 @@ func newApp(version string) *cli.App {
 		cli.BoolFlag{
 			Name:   "tcp-tunnel",
 			EnvVar: "XDPERF_TCP_TUNNEL",
-			Usage:  "TCP responder: accept and reply inside symmetric outer tunnels (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, single-label MPLS)",
+			Usage:  "TCP responder: accept and reply inside symmetric outer tunnels (QinQ, VXLAN, GENEVE, GTP-U, GRE v0 with optional symmetric key, IPIP/SIT, single-label MPLS)",
 		},
 		cli.StringFlag{
 			Name:   "tcp-respond",
@@ -304,6 +310,10 @@ func parseTCPResponderOptions(ctx *cli.Context, c *xdperf.Config) error {
 	c.TCPRTO = ctx.Duration("tcp-rto")
 	c.TCPVlanID = ctx.Int("tcp-vlan-id")
 	c.TCPVlanPCP = ctx.Int("tcp-vlan-pcp")
+	c.TCPVlanProto = ctx.String("tcp-vlan-proto")
+	if c.TCPVlanProto == "" {
+		return fmt.Errorf("--tcp-vlan-proto must be 802.1q or 802.1ad")
+	}
 	c.TCPTunnel = ctx.Bool("tcp-tunnel")
 	c.TCPRespond = ctx.String("tcp-respond")
 	c.TCPCloseAfter = ctx.Int("tcp-close-after")
