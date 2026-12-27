@@ -153,6 +153,7 @@ WASMプラグインがパケットテンプレートを生成。`plugins/`にリ
 - **複雑度:** Go と C の関数は、認知的複雑度と循環的複雑度をどちらも 30 以下に保つ (cccc、設定は `cccc.toml`、pre-commit フックと CI の lint ジョブで検査)。超えたら上限を上げず、処理の段階や場合ごとに関数を分ける。テストと bpf2go の生成物は対象外。
 - **設定:** CLIフラグと `XDPERF_` 環境変数に対応。環境変数名はフラグの正式名を大文字にし、ハイフンをアンダースコアへ置き換える (例: `--tcp-flow-report` → `XDPERF_TCP_FLOW_REPORT`)。優先順位は CLIフラグ > 環境変数 > 既定値。ロガー専用の `XDPERF_LOGGERCONFIG_*` は `envconfig` で読み込む。詳細は [docs/cli.md](docs/cli.md#environment-variables) を参照。
 - **Goバージョン:** 1.25.5 (go.modで指定)
+- **ドキュメント:** サイトのページは日本語版と英語版を対にして更新する。`docs/ja/<path>.md` と `docs/en/<path>.md`、英語の `docs/cli.md` と日本語の `docs/ja/cli.md` が対になる。見出し、表、コードブロックの並びを揃え、`python3 docs/website/parity.py` で差がないことを確かめる。
 
 <!-- OCR:START -->
 ## Open Code Review Instructions
