@@ -21,8 +21,16 @@ mkdir -p "${HOME}/.local/bin"
 echo "Updating package list..."
 sudo apt-get update -qq
 
-# lefthook
-install_tool "lefthook" "go install github.com/evilmartians/lefthook@latest"
+# install_tool would accept v1, which cannot use the doublestar matcher.
+LEFTHOOK_VERSION="2.1.4"
+if [[ "$(lefthook version 2>/dev/null)" != "$LEFTHOOK_VERSION" ]]; then
+    go install "github.com/evilmartians/lefthook/v2@v${LEFTHOOK_VERSION}"
+    hash -r
+    if [[ "$(lefthook version 2>/dev/null)" != "$LEFTHOOK_VERSION" ]]; then
+        echo "Expected lefthook $LEFTHOOK_VERSION on PATH. Put the Go bin directory first." >&2
+        exit 1
+    fi
+fi
 
 # yamllint
 install_tool "yamllint" "sudo apt-get install -y yamllint"

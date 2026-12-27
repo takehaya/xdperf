@@ -61,7 +61,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/lefthook
-          key: lefthook-${{ runner.os }}-${{ hashFiles('lefthook.yml') }}
+          key: lefthook-${{ runner.os }}-${{ hashFiles('lefthook.yaml') }}
           restore-keys: |
             lefthook-${{ runner.os }}-
 

@@ -1,4 +1,7 @@
 ---
+# Match files at the repository root as well as in subdirectories.
+glob_matcher: doublestar
+
 pre-commit:
   parallel: true
   commands:
@@ -19,8 +22,8 @@ pre-commit:
     trailing-whitespace:
       glob: "**/*"
       exclude:
-        - "*.md"
-        - "*.patch"
+        - "**/*.md"
+        - "**/*.patch"
       run: |
         for file in {staged_files}; do
           # Skip non-text files

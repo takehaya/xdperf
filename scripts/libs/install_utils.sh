@@ -7,8 +7,6 @@ command_exists() {
 }
 
 # Function to install a tool
-# how to use:
-#   install_tool "lefthook" "go install github.com/evilmartians/lefthook@latest"
 install_tool() {
     local tool="$1"
     local install_cmd="$2"
