@@ -214,31 +214,49 @@ func TestParseTCPListenSpec(t *testing.T) {
 		wantCount int
 		wantHas   []uint16
 		wantNot   []uint16
-		wantErr   bool
+		wantErr   string
 	}{
-		{":5201", "0.0.0.0", 1, []uint16{5201}, []uint16{5200, 5202}, false},
-		{":80,443,5201-5216", "0.0.0.0", 18, []uint16{80, 443, 5201, 5216}, []uint16{81, 5200, 5217}, false},
-		{"10.0.0.2:80,80-82", "10.0.0.2", 3, []uint16{80, 81, 82}, []uint16{79, 83}, false},
-		{"[::]:1-65535", "::", 65535, []uint16{1, 80, 65535}, []uint16{0}, false},
-		{"[fd00::2]:443,8443", "fd00::2", 2, []uint16{443, 8443}, []uint16{80}, false},
-		{":", "", 0, nil, nil, true},
-		{":80,", "", 0, nil, nil, true},
-		{":,80", "", 0, nil, nil, true},
-		{":0-10", "", 0, nil, nil, true},
-		{":5216-5201", "", 0, nil, nil, true},
-		{":80-90-100", "", 0, nil, nil, true},
-		{":80-", "", 0, nil, nil, true},
-		{":65536", "", 0, nil, nil, true},
-		{"host:80,443", "", 0, nil, nil, true},
+		{":5201", "0.0.0.0", 1, []uint16{5201}, []uint16{5200, 5202}, ""},
+		{"0.0.0.0:80", "0.0.0.0", 1, []uint16{80}, []uint16{79, 81}, ""},
+		{":80,443,5201-5216", "0.0.0.0", 18, []uint16{80, 443, 5201, 5216}, []uint16{81, 5200, 5217}, ""},
+		{"10.0.0.2:80,80-82", "10.0.0.2", 3, []uint16{80, 81, 82}, []uint16{79, 83}, ""},
+		{"10.0.0.2:80-80", "10.0.0.2", 1, []uint16{80}, []uint16{79, 81}, ""},
+		{"[::ffff:10.0.0.2]:80,443", "10.0.0.2", 2, []uint16{80, 443}, []uint16{81}, ""},
+		{"[::]:1-65535", "::", 65535, []uint16{1, 80, 65535}, []uint16{0}, ""},
+		{"[fd00::2]:443,8443", "fd00::2", 2, []uint16{443, 8443}, []uint16{80}, ""},
+		{"5201", "", 0, nil, nil, "address 5201: missing port in address"},
+		{"fd00::2:80", "", 0, nil, nil, "address fd00::2:80: too many colons in address"},
+		{"host:80,443", "", 0, nil, nil, `not an IP address: "host"`},
+		{":", "", 0, nil, nil, "empty port specification"},
+		{"10.0.0.2:", "", 0, nil, nil, "empty port specification"},
+		{":80,", "", 0, nil, nil, `empty port entry in "80,"`},
+		{":,80", "", 0, nil, nil, `empty port entry in ",80"`},
+		{":80,,443", "", 0, nil, nil, `empty port entry in "80,,443"`},
+		{":80-90-100", "", 0, nil, nil, `invalid port range "80-90-100"`},
+		{":0-10", "", 0, nil, nil, `port must be in 1..65535 in "0-10": "0"`},
+		{":-10", "", 0, nil, nil, `port must be in 1..65535 in "-10": ""`},
+		{":65536-65537", "", 0, nil, nil, `port must be in 1..65535 in "65536-65537": "65536"`},
+		{":abc-90", "", 0, nil, nil, `port must be in 1..65535 in "abc-90": "abc"`},
+		{":1-0", "", 0, nil, nil, `port must be in 1..65535 in "1-0": "0"`},
+		{":80-", "", 0, nil, nil, `port must be in 1..65535 in "80-": ""`},
+		{":80-65536", "", 0, nil, nil, `port must be in 1..65535 in "80-65536": "65536"`},
+		{":80-xyz", "", 0, nil, nil, `port must be in 1..65535 in "80-xyz": "xyz"`},
+		{":5216-5201", "", 0, nil, nil, `inverted port range "5216-5201"`},
+		{":0", "", 0, nil, nil, `port must be in 1..65535: "0"`},
+		{":65536", "", 0, nil, nil, `port must be in 1..65535: "65536"`},
+		{":http", "", 0, nil, nil, `port must be in 1..65535: "http"`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.in, func(t *testing.T) {
 			ip, bm, count, err := ParseTCPListenSpec(tc.in)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("err = %v, want %q", err, tc.wantErr)
+				}
+				return
 			}
 			if err != nil {
-				return
+				t.Fatalf("unexpected err = %v", err)
 			}
 			if ip.String() != tc.wantIP || count != tc.wantCount {
 				t.Fatalf("got ip=%s count=%d, want ip=%s count=%d", ip, count, tc.wantIP, tc.wantCount)
