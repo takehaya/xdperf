@@ -376,9 +376,6 @@ sudo perf record -g -a -- sleep 5
 sudo perf report --sort=symbol --no-children | head -30
 ```
 
-## パフォーマンスチューニング(intel ice編)　20260413
-さらに性能を上げたいね？ということでベースパケットに対する冗長なコピーを省略することを試みる
-
 ## NUMA を意識した CPU 選択 (--cpu-mode)
 マルチソケット機(2ソケット以上)だと、NIC が刺さってる NUMA ノードと、worker スレッドを回す CPU のノードがズレると地味に遅い。
 パケットバッファや BPF マップへのアクセスがクロスノードのメモリアクセスになるからね。

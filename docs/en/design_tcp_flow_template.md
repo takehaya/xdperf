@@ -403,6 +403,8 @@ The paired differences of TCP data segments/s are as follows.
 | GENEVE 3:1 | 1 | 306.31 [301.33, 311.29] | 102.03 [100.43, 103.63] | 835.85 [822.75, 848.95] | 6.459 [6.430, 6.488] |
 | GENEVE 3:1 | 4 | 1623.35 [1617.49, 1629.21] | 501.94 [500.32, 503.57] | 4111.93 [4098.60, 4125.26] | 6.402 [6.337, 6.467] |
 
+The startup time of VXLAN 3:1 with 1 worker has the same value and interval as base_packet 3:1 with 4 workers. It may be a transcription error, but the raw measurements could not be found, so it cannot be checked.
+
 ### Startup time
 
 | Condition | worker | #121 (s) | #123 (s) | Paired difference (s) [95% CI] | Initial BPF load s (#121 / #123) | Plugin response to start s (#121 / #123) |

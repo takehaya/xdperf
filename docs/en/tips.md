@@ -376,9 +376,6 @@ sudo perf record -g -a -- sleep 5
 sudo perf report --sort=symbol --no-children | head -30
 ```
 
-## Performance tuning (Intel ice) 20260413
-Want even more performance? So I try to skip the redundant copies of the base packet.
-
 ## NUMA-aware CPU selection (--cpu-mode)
 On a multi-socket machine (two or more sockets), when the NUMA node the NIC is attached to differs from the node of the CPUs that run the worker threads, things get somewhat slower, which is easy to miss.
 This is because accesses to packet buffers and BPF maps become cross-node memory accesses.
