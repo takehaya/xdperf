@@ -105,8 +105,19 @@ jobs:
       - name: Run TCP data-plane tests
         run: vimto -kernel :${{ matrix.kernel }} -- go test -v -count 1 -timeout 10m ./pkg/coreelf/ -run TestTcp
 
+      # The three-worker test needs three possible CPUs and the 2M-flow test needs 1.5 GiB free.
       - name: Run mixed TCP tunnel tests
-        run: vimto -kernel :${{ matrix.kernel }} -- go test -v -count 1 -timeout 10m ./pkg/xdperf/ -run '^TestPinInDispatcher$|TestTCP(PortReuseBPF|CPSGateBPF|CPSFairnessBPF|StartBurstBPF|StartBurstMapsBPF|MultiGroupConnectionsAndCPSBPF|MultiGroupMultiCPUMapsAndStartClock|2DMultiGroupFlowBudget|ProductionMapsBPF|2DGridReuseAndRXBPF|2DAnd1DMixedGroupsBPF|FlowReportRingbufBPF|ReceiveTunnels|EncapBPF|RawGeneveBPF|MPLSOnlyBPF|PayloadBPF|TimestampsBPF|FlowParamsBPF|FlowPayloadEncapBPF)$'
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/mixed-tcp.log"
+          vimto -smp cpus=4 -memory 3G -kernel :${{ matrix.kernel }} -- \
+            go test -v -count 1 -timeout 10m ./pkg/xdperf/ -run '^TestPinInDispatcher$|TestTCP(PortReuseBPF|CPSGateBPF|CPSFairnessBPF|StartBurstBPF|StartBurstMapsBPF|MultiGroupConnectionsAndCPSBPF|MultiGroupMultiCPUMapsAndStartClock|2DMultiGroupFlowBudget|ProductionMapsBPF|2DGridReuseAndRXBPF|2DAnd1DMixedGroupsBPF|FlowReportRingbufBPF|ReceiveTunnels|EncapBPF|RawGeneveBPF|MPLSOnlyBPF|PayloadBPF|TimestampsBPF|FlowParamsBPF|FlowPayloadEncapBPF)$' 2>&1 | tee "$log"
+          for test in TestTCPProductionMapsBPF TestTCPMultiGroupMultiCPUMapsAndStartClock; do
+            if grep -Fq -- "--- SKIP: $test " "$log" || ! grep -Fq -- "--- PASS: $test (" "$log"; then
+              echo "::error::$test was skipped or missing from the test output"
+              exit 1
+            fi
+          done
 
   # Same load test against kernels that ghcr.io/cilium/ci-kernels does not
   # publish yet (release candidates). The kernel is built from source with the
@@ -193,8 +204,15 @@ jobs:
           vimto -kernel ~/.cache/rc-kernels/vmlinuz-${{ matrix.kernel }} -- \
             go test -v -count 1 -timeout 10m ./pkg/coreelf/ -run TestTcp
 
-
       - name: Run mixed TCP tunnel tests
+        shell: bash
         run: |
-          vimto -kernel ~/.cache/rc-kernels/vmlinuz-${{ matrix.kernel }} -- \
-            go test -v -count 1 -timeout 10m ./pkg/xdperf/ -run '^TestPinInDispatcher$|TestTCP(PortReuseBPF|CPSGateBPF|CPSFairnessBPF|StartBurstBPF|StartBurstMapsBPF|MultiGroupConnectionsAndCPSBPF|MultiGroupMultiCPUMapsAndStartClock|2DMultiGroupFlowBudget|ProductionMapsBPF|2DGridReuseAndRXBPF|2DAnd1DMixedGroupsBPF|FlowReportRingbufBPF|ReceiveTunnels|EncapBPF|RawGeneveBPF|MPLSOnlyBPF|PayloadBPF|TimestampsBPF|FlowParamsBPF|FlowPayloadEncapBPF)$'
+          log="$RUNNER_TEMP/mixed-tcp.log"
+          vimto -smp cpus=4 -memory 3G -kernel ~/.cache/rc-kernels/vmlinuz-${{ matrix.kernel }} -- \
+            go test -v -count 1 -timeout 10m ./pkg/xdperf/ -run '^TestPinInDispatcher$|TestTCP(PortReuseBPF|CPSGateBPF|CPSFairnessBPF|StartBurstBPF|StartBurstMapsBPF|MultiGroupConnectionsAndCPSBPF|MultiGroupMultiCPUMapsAndStartClock|2DMultiGroupFlowBudget|ProductionMapsBPF|2DGridReuseAndRXBPF|2DAnd1DMixedGroupsBPF|FlowReportRingbufBPF|ReceiveTunnels|EncapBPF|RawGeneveBPF|MPLSOnlyBPF|PayloadBPF|TimestampsBPF|FlowParamsBPF|FlowPayloadEncapBPF)$' 2>&1 | tee "$log"
+          for test in TestTCPProductionMapsBPF TestTCPMultiGroupMultiCPUMapsAndStartClock; do
+            if grep -Fq -- "--- SKIP: $test " "$log" || ! grep -Fq -- "--- PASS: $test (" "$log"; then
+              echo "::error::$test was skipped or missing from the test output"
+              exit 1
+            fi
+          done

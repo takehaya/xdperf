@@ -96,15 +96,14 @@ func TestTCPProductionPlan(t *testing.T) {
 	}
 }
 
-// An OOM kill can't be handled like ENOMEM. Allow room for the kernel array,
-// the Go batch, its encoding and race detector shadow memory. A parent cgroup
-// may be the limiting one even when the leaf has memory.max=max.
+// An OOM kill can't be handled like ENOMEM. A parent cgroup may be the
+// limiting one even when the leaf has memory.max=max.
 func requireTCPMapMemory(t *testing.T) {
 	t.Helper()
-	const need uint64 = 4 << 30
+	const need uint64 = tcpMapHeadroomMiB << 20
 	var as unix.Rlimit
 	if err := unix.Getrlimit(unix.RLIMIT_AS, &as); err == nil && as.Cur < need {
-		t.Skipf("2M flows need 4 GiB headroom, address space limited to %d bytes", as.Cur)
+		t.Skipf("2M flows need %d MiB headroom, address space limited to %d bytes", tcpMapHeadroomMiB, as.Cur)
 	}
 	info, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
@@ -113,7 +112,7 @@ func requireTCPMapMemory(t *testing.T) {
 	var kb uint64
 	_, available, ok := strings.Cut(string(info), "MemAvailable:")
 	if _, err := fmt.Sscan(available, &kb); !ok || err != nil || kb < need/1024 {
-		t.Skipf("2M flows need 4 GiB headroom, MemAvailable = %d KiB", kb)
+		t.Skipf("2M flows need %d MiB headroom, MemAvailable = %d KiB", tcpMapHeadroomMiB, kb)
 	}
 	groups, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
@@ -140,7 +139,7 @@ func requireTCPMapMemory(t *testing.T) {
 				cur, readErr := os.ReadFile(filepath.Join(dir, usage))
 				used, parseErr := strconv.ParseUint(strings.TrimSpace(string(cur)), 10, 64)
 				if err != nil || readErr != nil || parseErr != nil || maxBytes < used+need {
-					t.Skipf("2M flows need 4 GiB free in %s (limit %d, used %d bytes)", dir, maxBytes, used)
+					t.Skipf("2M flows need %d MiB free in %s (limit %d, used %d bytes)", tcpMapHeadroomMiB, dir, maxBytes, used)
 				}
 			}
 			if dir == root {
