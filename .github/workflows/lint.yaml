@@ -67,16 +67,7 @@ jobs:
 
       - name: Run lefthook (push)
         if: github.event_name == 'push'
-        run: |
-          # Feed NUL-separated paths on stdin because --file takes one path per
-          # flag and --files-from-stdin splits on NUL. Exclude deleted paths
-          # (--diff-filter=d) so tools are not invoked on missing files, and
-          # fail if fixers modify files.
-          FILES="$(git diff --name-only --diff-filter=d "${{ github.event.before }}" HEAD)"
-          if [[ -n "$FILES" ]]; then
-            git diff --name-only -z --diff-filter=d "${{ github.event.before }}" HEAD \
-              | lefthook run pre-commit --files-from-stdin --fail-on-changes
-          fi
+        run: make lint-ci DIFF_FROM_BRANCH_NAME="${{ github.event.before }}"
 
       - name: Run lefthook (pull_request)
         if: github.event_name == 'pull_request'
