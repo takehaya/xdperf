@@ -56,7 +56,7 @@ Because the worker keeps its CPU busy, `need_resched()` is rarely true on a kern
 Meanwhile, no RCU grace period can end anywhere in the system.
 Sending with `--pps 1000` for 90 seconds on kernel 7.0 (lazy), `synchronize_rcu()` did not return for 88.8 seconds, and the kernel reported an RCU stall.
 In this state, everything that waits for `synchronize_rcu()` to return, such as deleting a network device or replacing a BPF program, is blocked for as long as sending goes on.
-On kernel 6.17 with voluntary preemption, under the same conditions, `synchronize_rcu()` returned within 0.3 seconds even during sending.
+On kernel 6.17 with voluntary preemption, under the same conditions, `synchronize_rcu()` returned in about 0.3 seconds even during sending.
 
 ### Renewing the call about once a second
 
