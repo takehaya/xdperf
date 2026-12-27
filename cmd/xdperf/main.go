@@ -295,6 +295,22 @@ func newApp(version string) *cli.App {
 	return app
 }
 
+func parseTCPResponderOptions(ctx *cli.Context, c *xdperf.Config) error {
+	if !c.TCPServer {
+		// Check explicit flags before copying defaults such as the 200ms RTO.
+		return c.CheckTCPResponderOnlyFlags(ctx.IsSet)
+	}
+	c.TCPMSS = ctx.Int("tcp-mss")
+	c.TCPRTO = ctx.Duration("tcp-rto")
+	c.TCPVlanID = ctx.Int("tcp-vlan-id")
+	c.TCPVlanPCP = ctx.Int("tcp-vlan-pcp")
+	c.TCPTunnel = ctx.Bool("tcp-tunnel")
+	c.TCPRespond = ctx.String("tcp-respond")
+	c.TCPCloseAfter = ctx.Int("tcp-close-after")
+	c.TCPRespondFile = ctx.String("tcp-respond-file")
+	return nil
+}
+
 func ParseArgs(ctx *cli.Context) (xdperf.Config, error) {
 	var c xdperf.Config
 	// Keep the existing logger-only environment settings. CLI flags resolve
@@ -329,20 +345,12 @@ func ParseArgs(ctx *cli.Context) (xdperf.Config, error) {
 	c.OTLPInsecure = ctx.Bool("otlp-insecure")
 	c.OTLPAttributes = ctx.String("otlp-attributes")
 	c.Version = version
-	c.TCPMSS = ctx.Int("tcp-mss")
-	c.TCPRTO = ctx.Duration("tcp-rto")
-	c.TCPVlanID = ctx.Int("tcp-vlan-id")
-	c.TCPVlanPCP = ctx.Int("tcp-vlan-pcp")
 	c.TCPFlowReport = ctx.String("tcp-flow-report")
 	c.TCPPollInterval = ctx.Duration("tcp-poll-interval")
 	c.TCPServer = ctx.Bool("tcp-server")
 	c.TCPListen = ctx.String("tcp-listen")
 	c.TCPMaxConns = ctx.Int("tcp-max-conns")
 	c.TCPAckEvery = ctx.Int("tcp-ack-every")
-	c.TCPTunnel = ctx.Bool("tcp-tunnel")
-	c.TCPRespond = ctx.String("tcp-respond")
-	c.TCPCloseAfter = ctx.Int("tcp-close-after")
-	c.TCPRespondFile = ctx.String("tcp-respond-file")
 	c.TCPSweepAfter = ctx.Duration("tcp-sweep-after")
 
 	// Parse count
@@ -366,10 +374,8 @@ func ParseArgs(ctx *cli.Context) (xdperf.Config, error) {
 		c.LoggerConfig.Verbose = 1
 	}
 
-	for _, flag := range []string{"tcp-mss", "tcp-rto", "tcp-vlan-id", "tcp-vlan-pcp", "tcp-tunnel", "tcp-respond", "tcp-close-after", "tcp-respond-file"} {
-		if !c.TCPServer && ctx.IsSet(flag) {
-			return xdperf.Config{}, fmt.Errorf("--%s requires --tcp-server", flag)
-		}
+	if err := parseTCPResponderOptions(ctx, &c); err != nil {
+		return xdperf.Config{}, err
 	}
 
 	// Derive computed fields (e.g. PluginLanguage) before validating.

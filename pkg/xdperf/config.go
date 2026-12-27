@@ -139,12 +139,42 @@ func (c *Config) Validate() error {
 	if c.TCPServer {
 		return c.validateTCPServer()
 	}
+	if err := c.CheckTCPResponderOnlyFlags(nil); err != nil {
+		return err
+	}
 
 	// Server mode (recv only) doesn't require sender-specific validations
 	if !c.Sender && c.Receiver {
 		return nil
 	}
 	return c.validateSender()
+}
+
+// CheckTCPResponderOnlyFlags rejects responder settings outside TCP server
+// mode. The CLI passes isSet to catch explicit zero values and empty strings.
+// Validate passes nil because Config alone only records values.
+func (c *Config) CheckTCPResponderOnlyFlags(isSet func(string) bool) error {
+	if c.TCPServer {
+		return nil
+	}
+	for _, opt := range []struct {
+		flag string
+		set  bool
+	}{
+		{"tcp-mss", c.TCPMSS != 0},
+		{"tcp-rto", c.TCPRTO != 0},
+		{"tcp-vlan-id", c.TCPVlanID != 0},
+		{"tcp-vlan-pcp", c.TCPVlanPCP != 0},
+		{"tcp-tunnel", c.TCPTunnel},
+		{"tcp-respond", c.TCPRespond != ""},
+		{"tcp-close-after", c.TCPCloseAfter != 0},
+		{"tcp-respond-file", c.TCPRespondFile != ""},
+	} {
+		if opt.set || (isSet != nil && isSet(opt.flag)) {
+			return fmt.Errorf("--%s requires --tcp-server", opt.flag)
+		}
+	}
+	return nil
 }
 
 // validateOTLP checks the --otlp-* flags. OTLP flags other than

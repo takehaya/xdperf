@@ -88,6 +88,11 @@ func TestConfigValidateErrorTexts(t *testing.T) {
 			"--tcp-server cannot be combined with --swap-resp"},
 		{"tcp-server with send set", server, func(c *Config) { c.Sender = true }, ""},
 		{"tcp-server duration", server, func(c *Config) { c.Duration = -1 }, "duration must be non-negative"},
+		{"close without respond", server, func(c *Config) { c.TCPCloseAfter = 1 }, "--tcp-close-after requires --tcp-respond"},
+		{"file without respond", server, func(c *Config) { c.TCPRespondFile = "resp.bin" }, "--tcp-respond-file requires --tcp-respond"},
+		{"response options", server, func(c *Config) {
+			c.TCPRespond, c.TCPCloseAfter, c.TCPRespondFile = "64:256", 1, "resp.bin"
+		}, ""},
 		{"receive only skips sender checks", func() Config { return Config{Device: "eth0", Receiver: true} },
 			func(c *Config) { c.Parallelism, c.Duration, c.Infinite, c.Count = -1, -1, true, 1 }, ""},
 
@@ -140,6 +145,34 @@ func TestConfigValidateErrorTexts(t *testing.T) {
 			}
 			if !reflect.DeepEqual(c, before) {
 				t.Fatalf("Validate changed the config:\n got %+v\nwant %+v", c, before)
+			}
+		})
+	}
+}
+
+func TestConfigValidateResponderOnly(t *testing.T) {
+	for _, tc := range []struct {
+		flag string
+		cfg  Config
+	}{
+		{"tcp-mss", Config{TCPMSS: 1448}},
+		{"tcp-rto", Config{TCPRTO: 200 * time.Millisecond}},
+		{"tcp-vlan-id", Config{TCPVlanID: 110}},
+		{"tcp-vlan-pcp", Config{TCPVlanPCP: 3}},
+		{"tcp-tunnel", Config{TCPTunnel: true}},
+		{"tcp-respond", Config{TCPRespond: "64:256"}},
+		{"tcp-close-after", Config{TCPCloseAfter: 1}},
+		{"tcp-respond-file", Config{TCPRespondFile: "resp.bin"}},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			for _, sender := range []bool{true, false} {
+				c := tc.cfg
+				c.Device, c.Sender, c.Receiver = "eth0", sender, !sender
+				c.PluginName, c.Parallelism = "tcpflow.go", 1
+				want := "--" + tc.flag + " requires --tcp-server"
+				if err := c.Validate(); err == nil || err.Error() != want {
+					t.Errorf("sender=%t: Validate() = %v, want %q", sender, err, want)
+				}
 			}
 		})
 	}

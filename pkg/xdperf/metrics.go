@@ -34,11 +34,15 @@ type metricsSource struct {
 // ShowStats display path.
 func (x *Xdperf) registerMetrics(meter metric.Meter, ty TrafficType) error {
 	src := metricsSource{}
-	if ty == TrafficTypeTX || ty == TrafficTypeBoth {
-		src.tx = x.statsReader(x.bpfobjs.TxStatsMap)
-	}
-	if ty == TrafficTypeRX || ty == TrafficTypeBoth {
-		src.rx = x.statsReader(x.bpfobjs.RxStatsMap)
+	// The responder has its own map and registers it with the sweeper
+	// before attach so closed includes implicit closes.
+	if !x.cfg.TCPServer {
+		if ty == TrafficTypeTX || ty == TrafficTypeBoth {
+			src.tx = x.statsReader(x.bpfobjs.TxStatsMap)
+		}
+		if ty == TrafficTypeRX || ty == TrafficTypeBoth {
+			src.rx = x.statsReader(x.bpfobjs.RxStatsMap)
+		}
 	}
 	src.nic = func() (NICStats, error) {
 		txPackets, err := x.readNICCounter("tx_packets")
@@ -68,6 +72,18 @@ func (x *Xdperf) statsReader(statMap *ebpf.Map) func() (statsTotals, error) {
 }
 
 func registerMetricsSource(meter metric.Meter, src metricsSource, log *zap.Logger) error {
+	if src.tx != nil || src.rx != nil {
+		if err := registerPacketMetricsSource(meter, src, log); err != nil {
+			return err
+		}
+	}
+	if src.nic != nil {
+		return registerNICMetricsSource(meter, src.nic, log)
+	}
+	return nil
+}
+
+func registerPacketMetricsSource(meter metric.Meter, src metricsSource, log *zap.Logger) error {
 	packets, err := meter.Int64ObservableCounter("xdperf.packets",
 		metric.WithUnit("{packet}"),
 		metric.WithDescription("Packets processed by the XDP data plane"))
@@ -83,18 +99,6 @@ func registerMetricsSource(meter metric.Meter, src metricsSource, log *zap.Logge
 	errCounter, err := meter.Int64ObservableCounter("xdperf.errors",
 		metric.WithUnit("{error}"),
 		metric.WithDescription("Packet generation errors in the XDP data plane"))
-	if err != nil {
-		return err
-	}
-	nicPackets, err := meter.Int64ObservableCounter("xdperf.nic.packets",
-		metric.WithUnit("{packet}"),
-		metric.WithDescription("NIC-level transmitted packets (may include other traffic on the same interface)"))
-	if err != nil {
-		return err
-	}
-	nicDropped, err := meter.Int64ObservableCounter("xdperf.nic.dropped",
-		metric.WithUnit("{packet}"),
-		metric.WithDescription("NIC-level dropped TX packets (may include other traffic on the same interface)"))
 	if err != nil {
 		return err
 	}
@@ -123,18 +127,102 @@ func registerMetricsSource(meter metric.Meter, src metricsSource, log *zap.Logge
 				o.ObserveInt64(bytes, clampToInt64(r.bytes), receive)
 			}
 		}
-		if src.nic != nil {
-			if n, err := src.nic(); err != nil {
-				// Not all drivers expose these counters; skip rather than
-				// report a bogus zero for a cumulative counter.
-				log.Debug("failed to read NIC stats for otlp metrics", zap.Error(err))
-			} else {
-				o.ObserveInt64(nicPackets, clampToInt64(n.TxXdpPackets), transmit)
-				o.ObserveInt64(nicDropped, clampToInt64(n.TxXdpDropped), transmit)
-			}
+		return nil
+	}, packets, bytes, errCounter)
+	return err
+}
+
+func registerNICMetricsSource(meter metric.Meter, read func() (NICStats, error), log *zap.Logger) error {
+	nicPackets, err := meter.Int64ObservableCounter("xdperf.nic.packets",
+		metric.WithUnit("{packet}"),
+		metric.WithDescription("NIC-level transmitted packets (may include other traffic on the same interface)"))
+	if err != nil {
+		return err
+	}
+	nicDropped, err := meter.Int64ObservableCounter("xdperf.nic.dropped",
+		metric.WithUnit("{packet}"),
+		metric.WithDescription("NIC-level dropped TX packets (may include other traffic on the same interface)"))
+	if err != nil {
+		return err
+	}
+	transmit := metric.WithAttributes(attribute.String("network.io.direction", "transmit"))
+	_, err = meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		n, err := read()
+		if err != nil {
+			// Some drivers omit these counters. A zero would look like a reset.
+			log.Debug("failed to read NIC stats for otlp metrics", zap.Error(err))
+			return nil
+		}
+		o.ObserveInt64(nicPackets, clampToInt64(n.TxXdpPackets), transmit)
+		o.ObserveInt64(nicDropped, clampToInt64(n.TxXdpDropped), transmit)
+		return nil
+	}, nicPackets, nicDropped)
+	return err
+}
+
+func (x *Xdperf) registerTCPServerMetrics(sw *tcpServerSweep, respond bool) error {
+	read := func() (coreelf.BpfTcpSrvStats, error) {
+		return x.readTCPServerStats(make([]coreelf.BpfTcpSrvStats, ebpf.MustPossibleCPU()))
+	}
+	return registerTCPServerMetricsSource(x.otlpMeter, read, sw, respond, x.Logger)
+}
+
+func registerTCPServerMetricsSource(meter metric.Meter, read func() (coreelf.BpfTcpSrvStats, error), sw *tcpServerSweep, respond bool, log *zap.Logger) error {
+	connections, err := meter.Int64ObservableCounter("xdperf.tcp_server.connections",
+		metric.WithUnit("{event}"), metric.WithDescription("TCP connection accepts and closes"))
+	if err != nil {
+		return err
+	}
+	errCounter, err := meter.Int64ObservableCounter("xdperf.tcp_server.errors",
+		metric.WithUnit("{error}"), metric.WithDescription("TCP reply build failures and oversized responses"))
+	if err != nil {
+		return err
+	}
+	bytes, err := meter.Int64ObservableCounter("xdperf.tcp_server.bytes",
+		metric.WithUnit("By"), metric.WithDescription("TCP responder payload bytes excluding retransmissions"))
+	if err != nil {
+		return err
+	}
+	instruments := []metric.Observable{connections, errCounter, bytes}
+	var responses, retransmits metric.Int64ObservableCounter
+	if respond {
+		responses, err = meter.Int64ObservableCounter("xdperf.tcp_server.responses",
+			metric.WithUnit("{response}"), metric.WithDescription("TCP responses sent excluding retransmissions"))
+		if err != nil {
+			return err
+		}
+		retransmits, err = meter.Int64ObservableCounter("xdperf.tcp_server.retransmits",
+			metric.WithUnit("{segment}"), metric.WithDescription("Retransmitted TCP response segments"))
+		if err != nil {
+			return err
+		}
+		instruments = append(instruments, responses, retransmits)
+	}
+	accepted := metric.WithAttributes(attribute.String("event", "accepted"))
+	closed := metric.WithAttributes(attribute.String("event", "closed"))
+	buildErr := metric.WithAttributes(attribute.String("error.type", "build_errors"))
+	tooLarge := metric.WithAttributes(attribute.String("error.type", "resp_too_large"))
+	receive := metric.WithAttributes(attribute.String("network.io.direction", "receive"))
+	transmit := metric.WithAttributes(attribute.String("network.io.direction", "transmit"))
+	_, err = meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		s, err := read()
+		if err != nil {
+			log.Warn("failed to read TCP server stats for otlp metrics", zap.Error(err))
+			return nil
+		}
+		o.ObserveInt64(connections, clampToInt64(s.Accepted), accepted)
+		o.ObserveInt64(connections, clampToInt64(s.Closed+sw.closedImplicit.Load()), closed)
+		// SYN-ACKs and bare ACKs use the same reply builder as responses.
+		o.ObserveInt64(errCounter, clampToInt64(s.BuildErrors), buildErr)
+		o.ObserveInt64(bytes, clampToInt64(s.BytesRcvd), receive)
+		if respond {
+			o.ObserveInt64(responses, clampToInt64(s.ResponsesSent))
+			o.ObserveInt64(retransmits, clampToInt64(s.RespRetransmits))
+			o.ObserveInt64(errCounter, clampToInt64(s.RespTooLarge), tooLarge)
+			o.ObserveInt64(bytes, clampToInt64(s.BytesSent), transmit)
 		}
 		return nil
-	}, packets, bytes, errCounter, nicPackets, nicDropped)
+	}, instruments...)
 	return err
 }
 

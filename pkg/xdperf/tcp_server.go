@@ -524,8 +524,8 @@ func (x *Xdperf) tcpServerSweepAfter() time.Duration {
 // tcpServerActive is the number of accepted flows that have not ended. An
 // entry silently evicted by the LRU (table full, see table_full) is not seen
 // and stays counted.
-func tcpServerActive(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep) uint64 {
-	gone := s.Closed + s.ResetEst + s.RecycledEst + sw.closedImplicit.Load()
+func tcpServerActive(s coreelf.BpfTcpSrvStats, closedImplicit uint64) uint64 {
+	gone := s.Closed + s.ResetEst + s.RecycledEst + closedImplicit
 	if s.Accepted < gone {
 		return 0
 	}
@@ -685,9 +685,22 @@ func (x *Xdperf) runTCPServerSweeper(ctx context.Context, sw *tcpServerSweep, st
 	}
 }
 
+func formatTCPServerStats(cur, prev coreelf.BpfTcpSrvStats, closedImplicit uint64, respond bool) string {
+	p := message.NewPrinter(message.MatchLanguage("en"))
+	gbps := float64(safeDelta(cur.BytesRcvd, prev.BytesRcvd)*8) / 1e9
+	line := p.Sprintf("tcp-server: active %d accepted %d closed %d | %.3f Gbps rcvd, %d segs/s, %d acks/s, ooo %d/s, rst %d/s",
+		tcpServerActive(cur, closedImplicit), cur.Accepted, cur.Closed+closedImplicit, gbps,
+		safeDelta(cur.DataSegs, prev.DataSegs), safeDelta(cur.AcksSent, prev.AcksSent),
+		safeDelta(cur.OutOfOrder, prev.OutOfOrder), safeDelta(cur.RstRcvd, prev.RstRcvd))
+	if respond {
+		line += p.Sprintf(" | responses %d, response_bytes %d, resp_retransmits %d, resp_too_large %d",
+			cur.ResponsesSent, cur.BytesSent, cur.RespRetransmits, cur.RespTooLarge)
+	}
+	return line
+}
+
 func (x *Xdperf) showTCPServerStats(ctx context.Context, sw *tcpServerSweep) {
 	recs := make([]coreelf.BpfTcpSrvStats, ebpf.MustPossibleCPU())
-	p := message.NewPrinter(message.MatchLanguage("en"))
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	var prev coreelf.BpfTcpSrvStats
@@ -701,11 +714,7 @@ func (x *Xdperf) showTCPServerStats(ctx context.Context, sw *tcpServerSweep) {
 				x.Logger.Warn("failed to read tcp server stats", zap.Error(err))
 				continue
 			}
-			gbps := float64(safeDelta(cur.BytesRcvd, prev.BytesRcvd)*8) / 1e9
-			p.Printf("tcp-server: active %d accepted %d closed %d | %.3f Gbps rcvd, %d segs/s, %d acks/s, ooo %d/s, rst %d/s\n",
-				tcpServerActive(cur, sw), cur.Accepted, cur.Closed+sw.closedImplicit.Load(), gbps,
-				safeDelta(cur.DataSegs, prev.DataSegs), safeDelta(cur.AcksSent, prev.AcksSent),
-				safeDelta(cur.OutOfOrder, prev.OutOfOrder), safeDelta(cur.RstRcvd, prev.RstRcvd))
+			fmt.Println(formatTCPServerStats(cur, prev, sw.closedImplicit.Load(), x.cfg.TCPRespond != ""))
 			prev = cur
 		}
 	}
@@ -720,7 +729,7 @@ func newTCPServerSummary(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep, respond b
 		Closed:              s.Closed + closedImp,
 		ClosedImplicit:      closedImp,
 		SynTimeouts:         sw.synTimeouts.Load(),
-		Active:              tcpServerActive(s, sw),
+		Active:              tcpServerActive(s, closedImp),
 		Bytes:               s.BytesRcvd,
 		DataSegments:        s.DataSegs,
 		AcksSent:            s.AcksSent,
@@ -754,6 +763,7 @@ func newTCPServerSummary(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep, respond b
 	}
 	return srv
 }
+
 // runTCPServer is the entry point of --tcp-server mode.
 func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	l, err := x.resolveTCPListen()
@@ -762,6 +772,12 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	}
 	if err := x.initTCPServerMaps(l); err != nil {
 		return fmt.Errorf("failed to init TCP server maps: %w", err)
+	}
+	sw := &tcpServerSweep{}
+	if x.otlpMeter != nil {
+		if err := x.registerTCPServerMetrics(sw, l.respBytes > 0); err != nil {
+			return fmt.Errorf("register TCP server metrics: %w", err)
+		}
 	}
 	x.Logger.Info("TCP responder configured",
 		zap.Uint8("ip_version", l.ipVersion),
@@ -801,7 +817,6 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	x.beginSummary()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sw := &tcpServerSweep{}
 	statsDone := make(chan struct{})
 	go func() { defer close(statsDone); x.showTCPServerStats(ctx, sw) }()
 	sweeperDone := make(chan struct{})
@@ -861,7 +876,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Uint64("closed", s.Closed+sw.closedImplicit.Load()),
 		zap.Uint64("closed_implicit", sw.closedImplicit.Load()),
 		zap.Uint64("syn_timeouts", sw.synTimeouts.Load()),
-		zap.Uint64("active", tcpServerActive(s, sw)),
+		zap.Uint64("active", tcpServerActive(s, sw.closedImplicit.Load())),
 		zap.Uint64("bytes", s.BytesRcvd),
 		zap.Uint64("data_segments", s.DataSegs),
 		zap.Uint64("acks_sent", s.AcksSent),

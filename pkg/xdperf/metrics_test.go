@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"net"
+	"strings"
 	"testing"
 
+	"github.com/takehaya/xdperf/pkg/coreelf"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
@@ -66,6 +70,11 @@ func TestRegisterMetricsSourceBothMode(t *testing.T) {
 		},
 	}
 	sm := collectMetrics(t, src)
+	for _, m := range sm.Metrics {
+		if strings.HasPrefix(m.Name, "xdperf.tcp_server") {
+			t.Errorf("packet mode exported %s", m.Name)
+		}
+	}
 
 	wantPackets := metricdata.Metrics{
 		Name:        "xdperf.packets",
@@ -209,6 +218,116 @@ func TestRegisterMetricsSourceSkipsFailedReads(t *testing.T) {
 		if sum, ok := m.Data.(metricdata.Sum[int64]); ok && len(sum.DataPoints) > 0 {
 			t.Errorf("xdperf.nic.packets has %d data points, want 0 on read failure", len(sum.DataPoints))
 		}
+	}
+}
+
+func TestRegisterMetricsTCPServer(t *testing.T) {
+	// Inspect registration so missing sysfs counters cannot mask an unused
+	// packet instrument or make the test depend on the host's NICs.
+	registered := make(map[string]bool)
+	provider := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(sdkmetric.NewManualReader()),
+		sdkmetric.WithView(func(i sdkmetric.Instrument) (sdkmetric.Stream, bool) {
+			registered[i.Name] = true
+			return sdkmetric.Stream{}, false
+		}),
+	)
+	defer func() { _ = provider.Shutdown(context.Background()) }()
+	x := &Xdperf{cfg: Config{TCPServer: true}, Device: &net.Interface{Name: "lo"}, Logger: zap.NewNop()}
+	if err := x.registerMetrics(provider.Meter("test"), TrafficTypeRX); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"xdperf.nic.packets": true, "xdperf.nic.dropped": true}
+	if !maps.Equal(registered, want) {
+		t.Errorf("registered %v, want only %v before responder setup", registered, want)
+	}
+}
+
+func TestTCPServerMetrics(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		respond bool
+		fail    bool
+	}{
+		{"receive", false, false},
+		{"respond", true, false},
+		{"failed read", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := sdkmetric.NewManualReader()
+			provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+			defer func() { _ = provider.Shutdown(context.Background()) }()
+			meter := provider.Meter("test")
+			nic := func() (NICStats, error) { return NICStats{TxXdpPackets: 42}, nil }
+			if err := registerMetricsSource(meter, metricsSource{nic: nic}, zap.NewNop()); err != nil {
+				t.Fatal(err)
+			}
+			reads := 0
+			read := func() (coreelf.BpfTcpSrvStats, error) {
+				reads++
+				if tc.fail {
+					return coreelf.BpfTcpSrvStats{}, errors.New("unavailable")
+				}
+				return sumPerCPU([]coreelf.BpfTcpSrvStats{
+					{Accepted: 7, Closed: 2, BytesRcvd: 320, ResponsesSent: 5, BytesSent: 1280},
+					{Accepted: 3, Closed: 1, BytesRcvd: 128, ResponsesSent: 2, BytesSent: 512,
+						RespRetransmits: 1, BuildErrors: math.MaxUint64},
+				}), nil
+			}
+			sw := &tcpServerSweep{}
+			if err := registerTCPServerMetricsSource(meter, read, sw, tc.respond, zap.NewNop()); err != nil {
+				t.Fatal(err)
+			}
+			sw.closedImplicit.Add(2)
+			var rm metricdata.ResourceMetrics
+			if err := reader.Collect(context.Background(), &rm); err != nil {
+				t.Fatal(err)
+			}
+			if reads != 1 || len(rm.ScopeMetrics) != 1 {
+				t.Fatalf("got %d reads and %d scopes, want one of each", reads, len(rm.ScopeMetrics))
+			}
+			sm := rm.ScopeMetrics[0]
+			for _, name := range []string{"xdperf.nic.packets", "xdperf.nic.dropped"} {
+				if _, ok := findMetric(t, sm, name); !ok {
+					t.Errorf("missing %s", name)
+				}
+			}
+			if tc.fail {
+				if len(sm.Metrics) != 2 {
+					t.Errorf("failed read should leave only NIC metrics: %+v", sm)
+				}
+				return
+			}
+			point := func(key, name string, value int64) metricdata.DataPoint[int64] {
+				return metricdata.DataPoint[int64]{Attributes: attribute.NewSet(attribute.String(key, name)), Value: value}
+			}
+			connections := []metricdata.DataPoint[int64]{point("event", "accepted", 10), point("event", "closed", 5)}
+			failures := []metricdata.DataPoint[int64]{point("error.type", "build_errors", maxObservable)}
+			bytes := []metricdata.DataPoint[int64]{{Attributes: receiveAttr(), Value: 448}}
+			checked := 2 // NIC metrics
+			check := func(name, unit string, points []metricdata.DataPoint[int64]) {
+				t.Helper()
+				checked++
+				m, ok := findMetric(t, sm, name)
+				if !ok || m.Unit != unit {
+					t.Fatalf("want %s in %s, got %+v", name, unit, m)
+				}
+				want := metricdata.Sum[int64]{Temporality: metricdata.CumulativeTemporality, IsMonotonic: true, DataPoints: points}
+				metricdatatest.AssertEqual(t, want, m.Data.(metricdata.Sum[int64]), metricdatatest.IgnoreTimestamp())
+			}
+			if tc.respond {
+				check("xdperf.tcp_server.responses", "{response}", []metricdata.DataPoint[int64]{{Value: 7}})
+				check("xdperf.tcp_server.retransmits", "{segment}", []metricdata.DataPoint[int64]{{Value: 1}})
+				failures = append(failures, point("error.type", "resp_too_large", 0))
+				bytes = append(bytes, metricdata.DataPoint[int64]{Attributes: transmitAttr(), Value: 1792})
+			}
+			check("xdperf.tcp_server.connections", "{event}", connections)
+			check("xdperf.tcp_server.errors", "{error}", failures)
+			check("xdperf.tcp_server.bytes", "By", bytes)
+			if len(sm.Metrics) != checked {
+				t.Errorf("unexpected extra metrics: %+v", sm.Metrics)
+			}
+		})
 	}
 }
 

@@ -245,6 +245,9 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 
 The responder accepts duration without PPS and rejects `--swap-resp`,
 `--rx-device`, `--count`, and `--infinite`.
+With `--tcp-respond`, the one-second status line also shows cumulative totals for `responses`, `response_bytes`, `resp_retransmits`, and `resp_too_large`, including zeros.
+The first two totals count each new response once and exclude retransmissions.
+
 With `--tcp-respond Q:R`, `--tcp-tunnel` warns at startup using the worst-case overhead of each enabled tunnel kind plus Timestamps, naming any kinds that exceed device MTU together with the largest `R` that fits each named kind.
 At runtime, `R` plus sent TCP options must fit the peer's SYN MSS (default 536 IPv4 / 1220 IPv6 when omitted or when a malformed-length MSS option is ignored) and the reply frame must fit device MTU; otherwise the segment is accepted as a whole without sending a response and `resp_too_large` is counted.
 Requests are served one at a time: while a response is unacknowledged, new request bytes are not accepted and resend the outstanding response carrying `ack = rcv_nxt`; when the response fits and an accepted segment crosses a `Q` boundary, only the bytes up to that boundary are accepted and acknowledged so collapsed or coalesced requests are answered one `Q` at a time on peer retransmission (roughly one peer RTO per extra single-segment request, or one `Q` per fast-retransmit/NewReno recovery episode for multi-segment streams), while clients that wait for each response (`tcpflow.go` with `response_bytes`, `xdperf-sink` request/response, `curl --http1.0`) are unaffected.
@@ -660,13 +663,23 @@ backend, e.g. with PromQL `rate()`):
 | `xdperf.bytes` | `By` | `network.io.direction` = `transmit` / `receive` | XDP TX/RX stats maps |
 | `xdperf.errors` | `{error}` | `error.type` = `diff` / `checksum` | XDP TX stats map |
 | `xdperf.mixed.rx` | `{packet}` | `reason` = `parse_failed`, `port_outside`, `tuple_mismatch`, `neighbor`, `other`, `invalid_tcp` | Mixed RX diagnostics; registered only after mixed mode is selected |
+| `xdperf.tcp_server.connections` | `{event}` | `event` = `accepted` / `closed` | Connection accepts and closes |
+| `xdperf.tcp_server.errors` | `{error}` | `error.type` = `build_errors` / `resp_too_large` | All reply build failures, including SYN-ACKs and ACKs. Only `--tcp-respond` adds `resp_too_large` for responses exceeding the peer MSS or device MTU |
+| `xdperf.tcp_server.responses` | `{response}` | None | New responses sent with `--tcp-respond` |
+| `xdperf.tcp_server.retransmits` | `{segment}` | None | Response segments retransmitted with `--tcp-respond` (`resp_retransmits`) |
+| `xdperf.tcp_server.bytes` | `By` | `network.io.direction` = `receive` / `transmit` | Received TCP payload (`bytes`) and, with `--tcp-respond`, response payload (`response_bytes`) |
 | `xdperf.nic.packets` | `{packet}` | `network.io.direction` = `transmit` | `/sys/class/net/<dev>/statistics/tx_packets` |
 | `xdperf.nic.dropped` | `{packet}` | `network.io.direction` = `transmit` | `/sys/class/net/<dev>/statistics/tx_dropped` |
 
 `xdperf.packets`, `xdperf.bytes`, and `xdperf.errors` read the packet-engine
 maps; they do not include the TCP engine’s frames or ACKed bytes.
 
-NIC metrics may include other traffic on the same interface (same caveat as
+With `--tcp-server`, xdperf skips the packet-engine metrics and sums `tcp_srv_stats_map` across CPUs.
+Only this mode exports `xdperf.tcp_server.*`. Summing across `event` counts both accepts and closes, so a connection that opens and closes contributes two events.
+As in the final JSON summary, `closed` includes `LAST_ACK` and `FIN_WAIT` flows retired by the sweeper (`closed_implicit`).
+Retransmissions increment `xdperf.tcp_server.retransmits` and do not add to the response count or transmitted payload bytes.
+
+NIC metrics remain available in all modes and may include other traffic on the same interface (same caveat as
 `--show-nic-stats`). Resource attributes include `service.name=xdperf`,
 `service.version`, `host.name`, `network.interface.name`, and
 `xdperf.mode` (`client` / `server` / `both`), plus anything passed via
