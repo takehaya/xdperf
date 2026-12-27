@@ -463,47 +463,11 @@ func (x *Xdperf) resolveTCPServerMSS(ipVersion uint8) (uint16, error) {
 // sub-interface with another name is a legitimate setup.
 func (x *Xdperf) warnMissingTCPListenAddr(ip net.IP, family int) {
 	link, err := netlink.LinkByName(x.Device.Name)
-	if err != nil {
-		return
-	}
-	if linkHasIP(link, family, ip) {
-		return
-	}
-	if x.cfg.TCPVlanID != 0 && vlanSubinterfaceHasIP(link.Attrs().Index, x.cfg.TCPVlanID, family, ip) {
+	if err != nil || deviceOrVLANHasIP(link, x.cfg.TCPVlanID, family, ip) {
 		return
 	}
 	x.Logger.Warn("listen address is not configured on the device; ARP/NDP for it will go unanswered",
 		zap.String("ip", ip.String()), zap.String("device", x.Device.Name))
-}
-
-func vlanSubinterfaceHasIP(parentIndex, vlanID, family int, ip net.IP) bool {
-	links, err := netlink.LinkList()
-	if err != nil {
-		return false
-	}
-	for _, cand := range links {
-		v, ok := cand.(*netlink.Vlan)
-		if !ok || v.VlanId != vlanID || v.ParentIndex != parentIndex {
-			continue
-		}
-		if linkHasIP(cand, family, ip) {
-			return true
-		}
-	}
-	return false
-}
-
-func linkHasIP(link netlink.Link, family int, ip net.IP) bool {
-	addrs, err := netlink.AddrList(link, family)
-	if err != nil {
-		return false
-	}
-	for _, a := range addrs {
-		if a.IP.Equal(ip) {
-			return true
-		}
-	}
-	return false
 }
 
 func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {

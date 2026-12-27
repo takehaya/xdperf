@@ -2,6 +2,7 @@ package xdperf
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -62,6 +63,46 @@ func procRow(slot int, ip net.IP, port uint16, state uint8, inode uint64, ipv6 b
 	}
 	return fmt.Sprintf("%4d: %s:%04X %s %02X 00000000:00000000 00:00000000 00000000 0 0 %d 1 0000000000000000 100 0 0 10 0",
 		slot, procHexIP(ip, ipv6), port, rem, state, inode)
+}
+
+func TestParseProcNetTCPLiteralKernelRows(t *testing.T) {
+	if binary.NativeEndian.Uint16([]byte{1, 0}) != 1 {
+		t.Skip("literal /proc/net/tcp{,6} rows were captured on a little-endian Linux host")
+	}
+
+	// Literal row copied from /proc/net/tcp on x86_64 Linux: 127.0.0.54:53 LISTEN.
+	const literalV4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   0: 3600007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000   989        0 28821 1 0000000000000000 100 0 0 10 5\n"
+	s4, err := parseProcNetTCP(strings.NewReader(literalV4), false)
+	if err != nil {
+		t.Fatalf("parseProcNetTCP literal v4: %v", err)
+	}
+	if len(s4) != 1 || !s4[0].localIP.Equal(net.IPv4(127, 0, 0, 54)) || s4[0].localPort != 53 ||
+		s4[0].state != linuxTCPListen || s4[0].inode != 28821 || s4[0].fromTCP6 {
+		t.Fatalf("literal v4 parsed = %+v", s4)
+	}
+
+	// Literal rows copied from /proc/net/tcp6 on x86_64 Linux:
+	//   row 1: [::1]:54753 LISTEN
+	//   row 2: [::ffff:127.0.0.1]:41677 ESTABLISHED (dual-stack IPv4-mapped)
+	const literalV6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   1: 00000000000000000000000001000000:D5E1 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 76128947 1 0000000000000000 100 0 0 10 0\n" +
+		"   2: 0000000000000000FFFF00000100007F:A2CD 0000000000000000FFFF00000100007F:857A 01 00000000:00000000 00:00000000 00000000  1000        0 76114543 1 0000000000000000 20 0 0 10 -1\n"
+	s6, err := parseProcNetTCP(strings.NewReader(literalV6), true)
+	if err != nil {
+		t.Fatalf("parseProcNetTCP literal v6: %v", err)
+	}
+	if len(s6) != 2 {
+		t.Fatalf("got %d literal v6 rows, want 2", len(s6))
+	}
+	if !s6[0].localIP.Equal(net.IPv6loopback) || s6[0].localIP.To4() != nil || s6[0].localPort != 0xD5E1 ||
+		s6[0].state != linuxTCPListen || s6[0].inode != 76128947 || !s6[0].fromTCP6 {
+		t.Fatalf("literal v6[0] parsed = %+v", s6[0])
+	}
+	if s6[1].localIP.To4() == nil || !s6[1].localIP.Equal(net.IPv4(127, 0, 0, 1)) || s6[1].localPort != 0xA2CD ||
+		s6[1].state != linuxTCPEstablished || s6[1].inode != 76114543 || !s6[1].fromTCP6 {
+		t.Fatalf("literal v6[1] parsed = %+v", s6[1])
+	}
 }
 
 func TestParseProcNetTCP(t *testing.T) {
@@ -140,12 +181,12 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 	devV4 := []net.IP{net.IPv4(192, 0, 2, 1)}
 	devV6 := []net.IP{net.ParseIP("2001:db8::1")}
 	mappedDevV4 := net.IP{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 0, 2, 1}
-	const stdEph = "32768\t60999\n"
+	const ephLo, ephHi uint16 = 32768, 60999
 
 	t.Run("clean_namespace_no_error_or_warnings", func(t *testing.T) {
 		l := mustTestListen(t, ":5201")
-		rep := checkTCPListenHostState(l, devV4, nil, stdEph)
-		if len(rep.openPorts) != 0 || len(rep.listenPorts) != 0 || rep.ephemeralOverlap != 0 {
+		rep := checkTCPListenHostState(l, devV4, nil, ephLo, ephHi)
+		if len(rep.openPorts) != 0 || len(rep.closingPorts) != 0 || len(rep.listenPorts) != 0 || rep.ephemeralOverlap != 0 {
 			t.Fatalf("unexpected findings: %+v", rep)
 		}
 	})
@@ -158,7 +199,7 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 			{localIP: net.IPv4(192, 0, 2, 1), localPort: 22, state: linuxTCPEstablished, inode: 202},
 			{localIP: net.IPv4(127, 0, 0, 1), localPort: 8765, state: linuxTCPEstablished, inode: 300}, // loopback ignored on eth0
 		}
-		rep := checkTCPListenHostState(l, devV4, sockets, stdEph)
+		rep := checkTCPListenHostState(l, devV4, sockets, ephLo, ephHi)
 		if !reflect.DeepEqual(rep.openPorts, []uint16{22}) {
 			t.Fatalf("openPorts = %v, want [22]", rep.openPorts)
 		}
@@ -192,14 +233,14 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 			{localIP: net.IPv4zero, localPort: 80, state: linuxTCPListen, inode: 101},
 			{localIP: net.IPv6unspecified, localPort: 80, state: linuxTCPListen, inode: 102, fromTCP6: true},
 		}
-		rep := checkTCPListenHostState(l, devV4, sockets, stdEph)
+		rep := checkTCPListenHostState(l, devV4, sockets, ephLo, ephHi)
 		if len(rep.openPorts) != 0 {
 			t.Fatalf("excluded port 22 still matched: %v", rep.openPorts)
 		}
 		if !reflect.DeepEqual(rep.listenPorts, []uint16{80}) {
 			t.Fatalf("listenPorts = %v, want [80]", rep.listenPorts)
 		}
-		if rep.ephemeralOverlap != 60999-32768+1 {
+		if rep.ephemeralOverlap != int(ephHi-ephLo+1) {
 			t.Fatalf("ephemeralOverlap = %d, want 28232", rep.ephemeralOverlap)
 		}
 		listenWarn := tcpListenHostListenWarning(l, "eth0", rep.listenPorts)
@@ -209,34 +250,55 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 			}
 		}
 		ephWarn := tcpListenEphemeralWarning(l, "eth0", rep.ephemeralOverlap, rep.ephemeralLo, rep.ephemeralHi)
-		for _, want := range []string{"28232 port(s)", "32768-60999", "outgoing TCP connections", "eth0"} {
+		for _, want := range []string{
+			"28232 port(s)", "32768-60999", "outgoing TCP connections", "eth0",
+			"Exclude 32768-60999", "dedicated listen address", "net.ipv4.ip_local_reserved_ports",
+		} {
 			if !strings.Contains(ephWarn, want) {
 				t.Errorf("ephemeral warning %q missing %q", ephWarn, want)
 			}
 		}
 	})
 
-	t.Run("every_open_state_blocks_while_time_wait_and_close_do_not", func(t *testing.T) {
+	t.Run("live_states_block_closing_states_only_warn_and_time_wait_close_ignore", func(t *testing.T) {
 		l := mustTestListen(t, "192.0.2.1:5201")
-		openStates := []uint8{
+		liveStates := []uint8{
 			linuxTCPEstablished, linuxTCPSynSent, linuxTCPSynRecv,
-			linuxTCPFinWait1, linuxTCPFinWait2, linuxTCPCloseWait,
-			linuxTCPLastAck, linuxTCPClosing, linuxTCPNewSynRecv,
+			linuxTCPCloseWait, linuxTCPNewSynRecv,
 		}
-		for _, st := range openStates {
+		for _, st := range liveStates {
 			rep := checkTCPListenHostState(l, nil, []procTCPSocket{
 				{localIP: net.IPv4(192, 0, 2, 1), localPort: 5201, state: st, inode: 1},
-			}, stdEph)
-			if len(rep.openPorts) != 1 || rep.openPorts[0] != 5201 {
-				t.Errorf("state %#02x did not trigger open-connection guard: %+v", st, rep)
+			}, ephLo, ephHi)
+			if !reflect.DeepEqual(rep.openPorts, []uint16{5201}) || len(rep.closingPorts) != 0 {
+				t.Errorf("live state %#02x: got %+v, want openPorts=[5201]", st, rep)
 			}
 		}
+
+		closingStates := []uint8{
+			linuxTCPFinWait1, linuxTCPFinWait2, linuxTCPClosing, linuxTCPLastAck,
+		}
+		for _, st := range closingStates {
+			rep := checkTCPListenHostState(l, nil, []procTCPSocket{
+				{localIP: net.IPv4(192, 0, 2, 1), localPort: 5201, state: st, inode: 0},
+			}, ephLo, ephHi)
+			if len(rep.openPorts) != 0 || !reflect.DeepEqual(rep.closingPorts, []uint16{5201}) {
+				t.Errorf("closing state %#02x should warn without blocking: %+v", st, rep)
+			}
+			warn := tcpListenHostClosingWarning(l, "eth0", rep.closingPorts)
+			for _, want := range []string{"5201", "closing host TCP socket(s)", "192.0.2.1"} {
+				if !strings.Contains(warn, want) {
+					t.Errorf("closing warning %q missing %q", warn, want)
+				}
+			}
+		}
+
 		for _, st := range []uint8{linuxTCPTimeWait, linuxTCPClose} {
 			rep := checkTCPListenHostState(l, nil, []procTCPSocket{
 				{localIP: net.IPv4(192, 0, 2, 1), localPort: 5201, state: st, inode: 0},
-			}, stdEph)
-			if len(rep.openPorts) != 0 || len(rep.listenPorts) != 0 {
-				t.Errorf("closed/time-wait state %#02x should not block or warn: %+v", st, rep)
+			}, ephLo, ephHi)
+			if len(rep.openPorts) != 0 || len(rep.closingPorts) != 0 || len(rep.listenPorts) != 0 {
+				t.Errorf("closed/time-wait state %#02x should neither block nor warn: %+v", st, rep)
 			}
 		}
 	})
@@ -254,10 +316,8 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 			{localIP: net.ParseIP("2001:db8::1"), localPort: 22, state: linuxTCPEstablished, inode: 14, fromTCP6: true},
 		}
 
-		// IPv4 wildcard on eth0: blocked by dual-stack ::ffff:192.0.2.1:8080, NOT by IPv6 [2001:db8::1]:22,
-		// warns on [::]:8080 and 0.0.0.0:9000, does NOT warn on 127.0.0.54:53.
 		l4 := mustTestListen(t, ":1-10000")
-		rep4 := checkTCPListenHostState(l4, devV4, sockets, stdEph)
+		rep4 := checkTCPListenHostState(l4, devV4, sockets, ephLo, ephHi)
 		if !reflect.DeepEqual(rep4.openPorts, []uint16{8080}) {
 			t.Fatalf("v4 openPorts = %v, want [8080]", rep4.openPorts)
 		}
@@ -265,10 +325,8 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 			t.Fatalf("v4 listenPorts = %v, want [8080 9000]", rep4.listenPorts)
 		}
 
-		// IPv6 wildcard on eth0: blocked by [2001:db8::1]:22, NOT by ::ffff:192.0.2.1:8080,
-		// warns on [::]:8080, NOT on IPv4-only 0.0.0.0:9000.
 		l6 := mustTestListen(t, "[::]:1-10000")
-		rep6 := checkTCPListenHostState(l6, devV6, sockets, stdEph)
+		rep6 := checkTCPListenHostState(l6, devV6, sockets, ephLo, ephHi)
 		if !reflect.DeepEqual(rep6.openPorts, []uint16{22}) {
 			t.Fatalf("v6 openPorts = %v, want [22]", rep6.openPorts)
 		}
@@ -281,31 +339,38 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 		}
 	})
 
-	t.Run("partial_ephemeral_overlap_and_single_port_fallback_hint", func(t *testing.T) {
-		l := mustTestListen(t, "192.0.2.1:22,32768-32770,60999-61005")
-		rep := checkTCPListenHostState(l, nil, []procTCPSocket{
-			{localIP: net.IPv4(192, 0, 2, 1), localPort: 22, state: linuxTCPSynSent, inode: 500},
-		}, stdEph)
-		if rep.ephemeralOverlap != 4 {
-			t.Fatalf("ephemeralOverlap = %d, want 4", rep.ephemeralOverlap)
-		}
-		err := tcpListenHostOpenError(l, "eth0", rep, map[uint64][]string{500: {"ssh"}})
-		if err == nil || !strings.Contains(err.Error(), "192.0.2.1:32768-32770,60999-61005") {
-			t.Fatalf("err = %v, want exact remaining range hint", err)
+	t.Run("derived_suggestion_empty_and_too_long_never_print_wrong_example", func(t *testing.T) {
+		// Exact remaining spec preserves the user's host spelling (0.0.0.0 vs empty).
+		lSpell := mustTestListen(t, "0.0.0.0:80,443,5201")
+		repSpell := checkTCPListenHostState(lSpell, devV4, []procTCPSocket{
+			{localIP: net.IPv4(192, 0, 2, 1), localPort: 443, state: linuxTCPEstablished, inode: 1},
+		}, ephLo, ephHi)
+		errSpell := tcpListenHostOpenError(lSpell, "eth0", repSpell, nil)
+		if errSpell == nil || !strings.Contains(errSpell.Error(), "--tcp-listen 0.0.0.0:80,5201") {
+			t.Fatalf("errSpell = %v, want 0.0.0.0:80,5201", errSpell)
 		}
 
-		// Single-port spec where nothing remains after exclusion falls back to 1-21,23-65535.
-		lSingle := mustTestListen(t, "192.0.2.1:22")
-		repSingle := checkTCPListenHostState(lSingle, nil, []procTCPSocket{
-			{localIP: net.IPv4(192, 0, 2, 1), localPort: 22, state: linuxTCPEstablished, inode: 0},
-		}, stdEph)
+		// Single-port spec (:5201 with open connection on 5201): nothing remains.
+		// Must NOT print :1-21,23-65535 (which still contains 5201!).
+		lSingle := mustTestListen(t, ":5201")
+		repSingle := checkTCPListenHostState(lSingle, devV4, []procTCPSocket{
+			{localIP: net.IPv4(192, 0, 2, 1), localPort: 5201, state: linuxTCPEstablished, inode: 0},
+		}, ephLo, ephHi)
 		errSingle := tcpListenHostOpenError(lSingle, "eth0", repSingle, nil)
-		if errSingle == nil || !strings.Contains(errSingle.Error(), "--tcp-listen 192.0.2.1:1-21,23-65535") {
-			t.Fatalf("single-port fallback err = %v", errSingle)
+		if errSingle == nil {
+			t.Fatal("expected single-port conflict error")
+		}
+		if strings.Contains(errSingle.Error(), "1-21,23-65535") || strings.Contains(errSingle.Error(), "for example") {
+			t.Fatalf("single-port error printed bogus example: %v", errSingle)
+		}
+		for _, want := range []string{"Removing port(s) 5201", "leaves --tcp-listen empty"} {
+			if !strings.Contains(errSingle.Error(), want) {
+				t.Errorf("single-port error %q missing %q", errSingle.Error(), want)
+			}
 		}
 
-		// Highly fragmented remaining bitmap (>8 ranges) falls back to 1-21,23-65535,
-		// and >16 open/LISTEN ports summarize the tail cleanly.
+		// Fragmented remaining bitmap (>8 ranges): must state it is too long to
+		// print and name the conflicting ports instead of printing :1-21,23-65535.
 		lAll := mustTestListen(t, ":1-65535")
 		var manyOpen []procTCPSocket
 		for i := uint16(1); i <= 20; i++ {
@@ -315,16 +380,265 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 				procTCPSocket{localIP: net.IPv4zero, localPort: port, state: linuxTCPListen, inode: uint64(100 + i)},
 			)
 		}
-		repMany := checkTCPListenHostState(lAll, devV4, manyOpen, stdEph)
+		repMany := checkTCPListenHostState(lAll, devV4, manyOpen, ephLo, ephHi)
 		errMany := tcpListenHostOpenError(lAll, "eth0", repMany, nil)
-		if errMany == nil || !strings.Contains(errMany.Error(), "and 4 more") || !strings.Contains(errMany.Error(), "--tcp-listen :1-21,23-65535") {
-			t.Fatalf("many-port open err = %v", errMany)
+		if errMany == nil {
+			t.Fatal("expected many-port conflict error")
+		}
+		if strings.Contains(errMany.Error(), "1-21,23-65535") || strings.Contains(errMany.Error(), "for example") {
+			t.Fatalf("many-port error printed bogus fallback example: %v", errMany)
+		}
+		for _, want := range []string{"and 4 more", "21 ranges (too long to print)", "remove those port(s)"} {
+			if !strings.Contains(errMany.Error(), want) {
+				t.Errorf("many-port error %q missing %q", errMany.Error(), want)
+			}
 		}
 		warnMany := tcpListenHostListenWarning(lAll, "eth0", repMany.listenPorts)
 		if !strings.Contains(warnMany, "and 4 more") {
 			t.Fatalf("many-port listen warning = %q", warnMany)
 		}
 	})
+
+	t.Run("ephemeral_outgoing_conflict_explains_overlap_and_range_exclusion", func(t *testing.T) {
+		l := mustTestListen(t, ":1-65535")
+		rep := checkTCPListenHostState(l, devV4, []procTCPSocket{
+			{localIP: net.IPv4(192, 0, 2, 1), localPort: 22, state: linuxTCPEstablished, inode: 10},
+			{localIP: net.IPv4(192, 0, 2, 1), localPort: 45120, state: linuxTCPEstablished, inode: 20},
+		}, ephLo, ephHi)
+		err := tcpListenHostOpenError(l, "eth0", rep, map[uint64][]string{
+			10: {"sshd"},
+			20: {"curl"},
+		})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		msg := err.Error()
+		for _, want := range []string{
+			"22 (sshd), 45120 (curl)",
+			"--tcp-listen :1-21,23-45119,45121-65535",
+			"Port(s) 45120 are inside the host ephemeral port range 32768-60999 (outgoing host connections)",
+			"which --tcp-listen overlaps",
+			"exclude 32768-60999 from --tcp-listen",
+			"dedicated listen address",
+			"net.ipv4.ip_local_reserved_ports",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("ephemeral conflict error %q missing %q", msg, want)
+			}
+		}
+	})
+}
+
+func TestGuardStackedLinksFakeLinkTable(t *testing.T) {
+	// Topology under test:
+	//   eth0 (idx 2, master bond0)
+	//     ├── bond0 (idx 3, master br0)
+	//     │     ├── br0 (idx 4)
+	//     │     │     └── mv0 (macvlan, idx 8, parent br0)
+	//     │     └── bond0.30 (vlan 30, idx 7, parent bond0)
+	//     ├── eth0.10 (vlan 10, idx 5, parent eth0, master br10)
+	//     │     ├── br10 (bridge, idx 9)
+	//     │     └── eth0.10.200 (QinQ vlan 200, idx 6, parent eth0.10)
+	//     └── iv0 (ipvlan, idx 10, parent eth0)
+	//
+	// Unrelated / excluded interfaces:
+	//   mgmt0 (idx 20, master brmgmt 21) + mgmt0.5 (vlan 5, idx 22, parent 20)
+	//   eth1  (idx 11, master br0 4) — sibling slave port on br0, not an upper of eth0
+	//   vethc (idx 12, parent 2)     — container veth whose cross-netns peer has ifindex 2
+	eth0 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 2, Name: "eth0", MasterIndex: 3}}
+	bond0 := &netlink.Bond{LinkAttrs: netlink.LinkAttrs{Index: 3, Name: "bond0", MasterIndex: 4}}
+	br0 := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Index: 4, Name: "br0"}}
+	eth0V10 := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 5, Name: "eth0.10", ParentIndex: 2, MasterIndex: 9}, VlanId: 10}
+	qinq := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 6, Name: "eth0.10.200", ParentIndex: 5}, VlanId: 200}
+	bondV30 := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 7, Name: "bond0.30", ParentIndex: 3}, VlanId: 30}
+	mv0 := &netlink.Macvlan{LinkAttrs: netlink.LinkAttrs{Index: 8, Name: "mv0", ParentIndex: 4}}
+	br10 := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Index: 9, Name: "br10"}}
+	iv0 := &netlink.IPVlan{LinkAttrs: netlink.LinkAttrs{Index: 10, Name: "iv0", ParentIndex: 2}}
+
+	eth1 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 11, Name: "eth1", MasterIndex: 4}}
+	vethc := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 12, Name: "vethc", ParentIndex: 2}}
+	mgmt0 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 20, Name: "mgmt0", MasterIndex: 21}}
+	brmgmt := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Index: 21, Name: "brmgmt"}}
+	mgmtV5 := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 22, Name: "mgmt0.5", ParentIndex: 20}, VlanId: 5}
+
+	links := []netlink.Link{
+		eth0, bond0, br0, eth0V10, qinq, bondV30, mv0, br10, iv0,
+		eth1, vethc, mgmt0, brmgmt, mgmtV5,
+	}
+	stackedAddrs := map[string]net.IP{
+		"eth0":        net.IPv4(192, 0, 2, 1),
+		"bond0":       net.IPv4(192, 0, 2, 2),
+		"br0":         net.IPv4(192, 0, 2, 3),
+		"eth0.10":     net.IPv4(192, 0, 2, 4),
+		"eth0.10.200": net.IPv4(192, 0, 2, 5),
+		"bond0.30":    net.IPv4(192, 0, 2, 6),
+		"mv0":         net.IPv4(192, 0, 2, 7),
+		"br10":        net.IPv4(192, 0, 2, 8),
+		"iv0":         net.IPv4(192, 0, 2, 9),
+	}
+	unrelatedAddrs := map[string]net.IP{
+		"eth1":    net.IPv4(10, 255, 1, 1),
+		"vethc":   net.IPv4(10, 255, 2, 1),
+		"mgmt0":   net.IPv4(10, 255, 0, 10),
+		"brmgmt":  net.IPv4(10, 255, 0, 11),
+		"mgmt0.5": net.IPv4(10, 255, 5, 10),
+	}
+
+	makeEnv := func(sockets []procTCPSocket) tcpListenGuardEnv {
+		return tcpListenGuardEnv{
+			readTCP4:     func() ([]procTCPSocket, error) { return sockets, nil },
+			readTCP6:     func() ([]procTCPSocket, error) { return nil, nil },
+			readEphRange: func() (uint16, uint16, error) { return 32768, 60999, nil },
+			linkByName: func(name string) (netlink.Link, error) {
+				if name == "eth0" {
+					return eth0, nil
+				}
+				return nil, fmt.Errorf("unknown link %s", name)
+			},
+			linkList: func() ([]netlink.Link, error) { return links, nil },
+			addrList: func(l netlink.Link, _ int) ([]net.IP, error) {
+				name := l.Attrs().Name
+				if ip, ok := stackedAddrs[name]; ok {
+					return []net.IP{ip}, nil
+				}
+				if ip, ok := unrelatedAddrs[name]; ok {
+					return []net.IP{ip}, nil
+				}
+				return nil, nil
+			},
+			procRoot: t.TempDir(),
+		}
+	}
+
+	l := mustTestListen(t, ":1-30000")
+	// Notice neither TCPVlanID nor TCPTunnel is set: VLANs of any VID, masters,
+	// macvlan, and ipvlan must still be protected, while SSH on mgmt0 is ignored.
+	core, _ := observer.New(zapcore.DebugLevel)
+	x := &Xdperf{
+		cfg:    Config{Device: "eth0", TCPServer: true, TCPListen: ":1-30000"},
+		Device: &net.Interface{Name: "eth0", Index: 2, MTU: 1500},
+		Logger: zap.New(core),
+	}
+
+	var unrelatedSSH []procTCPSocket
+	for _, ip := range unrelatedAddrs {
+		unrelatedSSH = append(unrelatedSSH, procTCPSocket{
+			localIP: ip, localPort: 22, state: linuxTCPEstablished, inode: 99,
+		})
+	}
+	if err := x.guardTCPListenHostWith(l, makeEnv(unrelatedSSH)); err != nil {
+		t.Fatalf("SSH on management/unrelated NICs must not block eth0: %v", err)
+	}
+
+	for linkName, ip := range stackedAddrs {
+		t.Run("blocks_ssh_on_"+linkName, func(t *testing.T) {
+			socks := append([]procTCPSocket{
+				{localIP: ip, localPort: 22, state: linuxTCPEstablished, inode: 42},
+			}, unrelatedSSH...)
+			err := x.guardTCPListenHostWith(l, makeEnv(socks))
+			if err == nil || !strings.Contains(err.Error(), "22") {
+				t.Fatalf("expected conflict on stacked link %s (%s), got %v", linkName, ip, err)
+			}
+		})
+	}
+}
+
+func TestGuardWarnsWhenInputsCannotBeRead(t *testing.T) {
+	l := mustTestListen(t, ":5201")
+	eth0 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 2, Name: "eth0"}}
+
+	baseEnv := func() tcpListenGuardEnv {
+		return tcpListenGuardEnv{
+			readTCP4:     func() ([]procTCPSocket, error) { return nil, nil },
+			readTCP6:     func() ([]procTCPSocket, error) { return nil, nil },
+			readEphRange: func() (uint16, uint16, error) { return 32768, 60999, nil },
+			linkByName:   func(string) (netlink.Link, error) { return eth0, nil },
+			linkList:     func() ([]netlink.Link, error) { return []netlink.Link{eth0}, nil },
+			addrList:     func(netlink.Link, int) ([]net.IP, error) { return []net.IP{net.IPv4(192, 0, 2, 1)}, nil },
+			procRoot:     t.TempDir(),
+		}
+	}
+
+	cases := []struct {
+		name    string
+		mutate  func(*tcpListenGuardEnv)
+		wantMsg string
+	}{
+		{
+			name: "missing_proc_net_tcp",
+			mutate: func(e *tcpListenGuardEnv) {
+				e.readTCP4 = func() ([]procTCPSocket, error) {
+					return readOneProcNetTCP("/nonexistent/thread-self/net/tcp", "/nonexistent/proc/net/tcp", false)
+				}
+			},
+			wantMsg: "could not read /proc/net/tcp",
+		},
+		{
+			name: "missing_proc_net_tcp6",
+			mutate: func(e *tcpListenGuardEnv) {
+				e.readTCP6 = func() ([]procTCPSocket, error) {
+					return readOneProcNetTCP("/nonexistent/thread-self/net/tcp6", "/nonexistent/proc/net/tcp6", true)
+				}
+			},
+			wantMsg: "could not read /proc/net/tcp6",
+		},
+		{
+			name: "unreadable_ip_local_port_range",
+			mutate: func(e *tcpListenGuardEnv) {
+				e.readEphRange = func() (uint16, uint16, error) {
+					return readEphemeralPortRange("/nonexistent/ip_local_port_range")
+				}
+			},
+			wantMsg: "could not read ip_local_port_range",
+		},
+		{
+			name: "netlink_link_by_name_error",
+			mutate: func(e *tcpListenGuardEnv) {
+				e.linkByName = func(string) (netlink.Link, error) {
+					return nil, errors.New("netlink LinkByName failed")
+				}
+			},
+			wantMsg: "could not inspect device link",
+		},
+		{
+			name: "netlink_link_list_error",
+			mutate: func(e *tcpListenGuardEnv) {
+				e.linkList = func() ([]netlink.Link, error) {
+					return nil, errors.New("netlink LinkList failed")
+				}
+			},
+			wantMsg: "could not list network links",
+		},
+		{
+			name: "netlink_addr_list_error",
+			mutate: func(e *tcpListenGuardEnv) {
+				e.addrList = func(netlink.Link, int) ([]net.IP, error) {
+					return nil, errors.New("netlink AddrList failed")
+				}
+			},
+			wantMsg: "could not list addresses on link",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zapcore.WarnLevel)
+			x := &Xdperf{
+				cfg:    Config{Device: "eth0", TCPServer: true, TCPListen: ":5201"},
+				Device: &net.Interface{Name: "eth0", Index: 2, MTU: 1500},
+				Logger: zap.New(core),
+			}
+			env := baseEnv()
+			tc.mutate(&env)
+			if err := x.guardTCPListenHostWith(l, env); err != nil {
+				t.Fatalf("expected warning rather than fatal error, got %v", err)
+			}
+			entries := logs.AllUntimed()
+			if len(entries) != 1 || !strings.Contains(entries[0].Message, tc.wantMsg) {
+				t.Fatalf("logs = %+v, want 1 warning containing %q", entries, tc.wantMsg)
+			}
+		})
+	}
 }
 
 func TestFindProcessesBySocketInodes(t *testing.T) {
@@ -360,7 +674,7 @@ func TestFindProcessesBySocketInodes(t *testing.T) {
 		5201:  {44444},
 	}
 	got := findProcessesBySocketInodes(fakeProc, portInodes)
-	formatted := formatOpenPortsWithProcs([]uint16{22, 45120, 5201}, portInodes, got)
+	formatted := formatGuardPorts([]uint16{22, 45120, 5201}, portInodes, got)
 	const want = "22 (sshd), 45120 (curl), 5201"
 	if formatted != want {
 		t.Fatalf("formatted = %q, want %q", formatted, want)
@@ -389,28 +703,43 @@ func TestGuardTCPListenHostInNetns(t *testing.T) {
 		}
 	}()
 
+	addLink := func(l netlink.Link, cidr string) {
+		t.Helper()
+		if l.Attrs().Name != "lo" {
+			if err := netlink.LinkAdd(l); err != nil {
+				t.Fatalf("LinkAdd(%s): %v", l.Attrs().Name, err)
+			}
+		}
+		if err := netlink.LinkSetUp(l); err != nil {
+			t.Fatalf("LinkSetUp(%s): %v", l.Attrs().Name, err)
+		}
+		if cidr != "" {
+			addr, err := netlink.ParseAddr(cidr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			addr.Flags = unix.IFA_F_NODAD
+			if err := netlink.AddrAdd(l, addr); err != nil {
+				t.Fatalf("AddrAdd(%s, %s): %v", l.Attrs().Name, cidr, err)
+			}
+		}
+	}
+
 	lo, err := netlink.LinkByName("lo")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := netlink.LinkSetUp(lo); err != nil {
-		t.Fatal(err)
-	}
-	g0 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "g0"}}
-	if err := netlink.LinkAdd(g0); err != nil {
-		t.Fatal(err)
-	}
-	if err := netlink.LinkSetUp(g0); err != nil {
-		t.Fatal(err)
-	}
-	addr, err := netlink.ParseAddr("192.0.2.1/24")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr.Flags = unix.IFA_F_NODAD
-	if err := netlink.AddrAdd(g0, addr); err != nil {
-		t.Fatal(err)
-	}
+	addLink(lo, "")
+
+	br0 := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br0"}}
+	addLink(br0, "192.0.2.10/24")
+	g0 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "g0", MasterIndex: br0.Attrs().Index}}
+	addLink(g0, "192.0.2.1/24")
+	g0Vlan := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Name: "g0.100", ParentIndex: g0.Attrs().Index}, VlanId: 100}
+	addLink(g0Vlan, "198.51.100.1/24")
+	mgmt0 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "mgmt0"}}
+	addLink(mgmt0, "203.0.113.10/24")
+
 	dev, err := net.InterfaceByName("g0")
 	if err != nil {
 		t.Fatal(err)
@@ -431,36 +760,58 @@ func TestGuardTCPListenHostInNetns(t *testing.T) {
 		return logs.AllUntimed(), err
 	}
 
-	// Clean namespace: even port 22 has no host SSH session here.
-	if logs, err := runGuard(":22,5201"); err != nil || len(logs) != 0 {
-		t.Fatalf("clean netns: err=%v logs=%+v", err, logs)
+	dialSelf := func(addr string) (net.Listener, net.Conn, net.Conn) {
+		t.Helper()
+		ln, err := net.Listen("tcp4", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			c, err := ln.Accept()
+			if err == nil {
+				accepted <- c
+			}
+		}()
+		cli, err := net.Dial("tcp4", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := <-accepted
+		return ln, cli, srv
 	}
+
+	// An active connection on unrelated mgmt0 must not block --device g0.
+	mgmtLn, mgmtCli, mgmtSrv := dialSelf("203.0.113.10:2222")
+	defer mgmtLn.Close()
+	defer mgmtCli.Close()
+	defer mgmtSrv.Close()
+	if logs, err := runGuard(":2222,5201"); err != nil || len(logs) != 0 {
+		t.Fatalf("clean g0 with active mgmt0 connection: err=%v logs=%+v", err, logs)
+	}
+
+	// A live connection on bridge master br0 (192.0.2.10) or VLAN g0.100 (198.51.100.1)
+	// must block any-address listen on slave/parent g0 even without --tcp-vlan-id.
+	brLn, brCli, brSrv := dialSelf("192.0.2.10:6100")
+	if _, err := runGuard(":6100"); err == nil || !strings.Contains(err.Error(), "6100") {
+		t.Fatalf("expected bridge master connection on 6100 to block g0, got %v", err)
+	}
+	brCli.Close()
+	brSrv.Close()
+	brLn.Close()
+
+	vlanLn, vlanCli, vlanSrv := dialSelf("198.51.100.1:6200")
+	if _, err := runGuard(":6200"); err == nil || !strings.Contains(err.Error(), "6200") {
+		t.Fatalf("expected VLAN child connection on 6200 to block g0, got %v", err)
+	}
+	vlanCli.Close()
+	vlanSrv.Close()
+	vlanLn.Close()
 
 	// Start a listener on 192.0.2.1:5201: warns on LISTEN, does not fail.
-	ln, err := net.Listen("tcp4", "192.0.2.1:5201")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln, cli, srvConn := dialSelf("192.0.2.1:5201")
 	defer ln.Close()
-	if logs, err := runGuard(":5201"); err != nil || len(logs) != 1 || !strings.Contains(logs[0].Message, "5201") {
-		t.Fatalf("with LISTEN: err=%v logs=%+v", err, logs)
-	}
-
-	// Establish a live connection to 192.0.2.1:5201: refuses to start, names port,
-	// and succeeds once 5201 is excluded.
-	accepted := make(chan net.Conn, 1)
-	go func() {
-		c, err := ln.Accept()
-		if err == nil {
-			accepted <- c
-		}
-	}()
-	cli, err := net.Dial("tcp4", "192.0.2.1:5201")
-	if err != nil {
-		t.Fatal(err)
-	}
 	defer cli.Close()
-	srvConn := <-accepted
 	defer srvConn.Close()
 
 	_, err = runGuard(":5200-5202")
@@ -469,8 +820,8 @@ func TestGuardTCPListenHostInNetns(t *testing.T) {
 	}
 	cliPort := cli.LocalAddr().(*net.TCPAddr).Port
 	_, err = runGuard(fmt.Sprintf(":%d", cliPort))
-	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%d", cliPort)) {
-		t.Fatalf("with outgoing ESTABLISHED port %d: err=%v", cliPort, err)
+	if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%d", cliPort)) || !strings.Contains(err.Error(), "ephemeral port range") {
+		t.Fatalf("with outgoing ESTABLISHED port %d: err=%v, want ephemeral warning", cliPort, err)
 	}
 	if _, err := runGuard(":5200,5202"); err != nil {
 		t.Fatalf("excluding 5201 should pass: %v", err)
