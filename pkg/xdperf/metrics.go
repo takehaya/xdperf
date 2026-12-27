@@ -168,8 +168,13 @@ func (x *Xdperf) registerTCPServerMetrics(sw *tcpServerSweep, respond bool) erro
 }
 
 func registerTCPServerMetricsSource(meter metric.Meter, read func() (coreelf.BpfTcpSrvStats, error), sw *tcpServerSweep, respond bool, log *zap.Logger) error {
-	events, err := meter.Int64ObservableCounter("xdperf.tcp_server",
-		metric.WithUnit("{event}"), metric.WithDescription("TCP responder events by counter"))
+	connections, err := meter.Int64ObservableCounter("xdperf.tcp_server.connections",
+		metric.WithUnit("{event}"), metric.WithDescription("TCP connection accepts and closes"))
+	if err != nil {
+		return err
+	}
+	errCounter, err := meter.Int64ObservableCounter("xdperf.tcp_server.errors",
+		metric.WithUnit("{error}"), metric.WithDescription("TCP reply build failures and oversized responses"))
 	if err != nil {
 		return err
 	}
@@ -178,6 +183,25 @@ func registerTCPServerMetricsSource(meter metric.Meter, read func() (coreelf.Bpf
 	if err != nil {
 		return err
 	}
+	instruments := []metric.Observable{connections, errCounter, bytes}
+	var responses, retransmits metric.Int64ObservableCounter
+	if respond {
+		responses, err = meter.Int64ObservableCounter("xdperf.tcp_server.responses",
+			metric.WithUnit("{response}"), metric.WithDescription("TCP responses sent excluding retransmissions"))
+		if err != nil {
+			return err
+		}
+		retransmits, err = meter.Int64ObservableCounter("xdperf.tcp_server.retransmits",
+			metric.WithUnit("{segment}"), metric.WithDescription("Retransmitted TCP response segments"))
+		if err != nil {
+			return err
+		}
+		instruments = append(instruments, responses, retransmits)
+	}
+	accepted := metric.WithAttributes(attribute.String("event", "accepted"))
+	closed := metric.WithAttributes(attribute.String("event", "closed"))
+	buildErr := metric.WithAttributes(attribute.String("error.type", "build_errors"))
+	tooLarge := metric.WithAttributes(attribute.String("error.type", "resp_too_large"))
 	receive := metric.WithAttributes(attribute.String("network.io.direction", "receive"))
 	transmit := metric.WithAttributes(attribute.String("network.io.direction", "transmit"))
 	_, err = meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
@@ -186,21 +210,19 @@ func registerTCPServerMetricsSource(meter metric.Meter, read func() (coreelf.Bpf
 			log.Warn("failed to read TCP server stats for otlp metrics", zap.Error(err))
 			return nil
 		}
-		observe := func(name string, value uint64) {
-			o.ObserveInt64(events, clampToInt64(value), metric.WithAttributes(attribute.String("counter", name)))
-		}
-		observe("accepted", s.Accepted)
-		observe("closed", s.Closed+sw.closedImplicit.Load())
+		o.ObserveInt64(connections, clampToInt64(s.Accepted), accepted)
+		o.ObserveInt64(connections, clampToInt64(s.Closed+sw.closedImplicit.Load()), closed)
+		// SYN-ACKs and bare ACKs use the same reply builder as responses.
+		o.ObserveInt64(errCounter, clampToInt64(s.BuildErrors), buildErr)
 		o.ObserveInt64(bytes, clampToInt64(s.BytesRcvd), receive)
 		if respond {
-			observe("responses", s.ResponsesSent)
-			observe("resp_retransmits", s.RespRetransmits)
-			observe("resp_too_large", s.RespTooLarge)
-			observe("build_errors", s.BuildErrors)
+			o.ObserveInt64(responses, clampToInt64(s.ResponsesSent))
+			o.ObserveInt64(retransmits, clampToInt64(s.RespRetransmits))
+			o.ObserveInt64(errCounter, clampToInt64(s.RespTooLarge), tooLarge)
 			o.ObserveInt64(bytes, clampToInt64(s.BytesSent), transmit)
 		}
 		return nil
-	}, events, bytes)
+	}, instruments...)
 	return err
 }
 

@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"net"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/xdperf/pkg/coreelf"
@@ -67,8 +70,10 @@ func TestRegisterMetricsSourceBothMode(t *testing.T) {
 		},
 	}
 	sm := collectMetrics(t, src)
-	if _, ok := findMetric(t, sm, "xdperf.tcp_server"); ok {
-		t.Error("packet mode exported TCP responder counters")
+	for _, m := range sm.Metrics {
+		if strings.HasPrefix(m.Name, "xdperf.tcp_server") {
+			t.Errorf("packet mode exported %s", m.Name)
+		}
 	}
 
 	wantPackets := metricdata.Metrics{
@@ -216,6 +221,28 @@ func TestRegisterMetricsSourceSkipsFailedReads(t *testing.T) {
 	}
 }
 
+func TestRegisterMetricsTCPServer(t *testing.T) {
+	// Inspect registration so missing sysfs counters cannot mask an unused
+	// packet instrument or make the test depend on the host's NICs.
+	registered := make(map[string]bool)
+	provider := sdkmetric.NewMeterProvider(
+		sdkmetric.WithReader(sdkmetric.NewManualReader()),
+		sdkmetric.WithView(func(i sdkmetric.Instrument) (sdkmetric.Stream, bool) {
+			registered[i.Name] = true
+			return sdkmetric.Stream{}, false
+		}),
+	)
+	defer func() { _ = provider.Shutdown(context.Background()) }()
+	x := &Xdperf{cfg: Config{TCPServer: true}, Device: &net.Interface{Name: "lo"}, Logger: zap.NewNop()}
+	if err := x.registerMetrics(provider.Meter("test"), TrafficTypeRX); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{"xdperf.nic.packets": true, "xdperf.nic.dropped": true}
+	if !maps.Equal(registered, want) {
+		t.Errorf("registered %v, want only %v before responder setup", registered, want)
+	}
+}
+
 func TestTCPServerMetrics(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -271,18 +298,16 @@ func TestTCPServerMetrics(t *testing.T) {
 				}
 				return
 			}
-			event := func(name string, value int64) metricdata.DataPoint[int64] {
-				return metricdata.DataPoint[int64]{Attributes: attribute.NewSet(attribute.String("counter", name)), Value: value}
+			point := func(key, name string, value int64) metricdata.DataPoint[int64] {
+				return metricdata.DataPoint[int64]{Attributes: attribute.NewSet(attribute.String(key, name)), Value: value}
 			}
-			events := []metricdata.DataPoint[int64]{event("accepted", 10), event("closed", 5)}
+			connections := []metricdata.DataPoint[int64]{point("event", "accepted", 10), point("event", "closed", 5)}
+			failures := []metricdata.DataPoint[int64]{point("error.type", "build_errors", maxObservable)}
 			bytes := []metricdata.DataPoint[int64]{{Attributes: receiveAttr(), Value: 448}}
-			if tc.respond {
-				events = append(events, event("responses", 7), event("resp_retransmits", 1),
-					event("resp_too_large", 0), event("build_errors", maxObservable))
-				bytes = append(bytes, metricdata.DataPoint[int64]{Attributes: transmitAttr(), Value: 1792})
-			}
+			checked := 2 // NIC metrics
 			check := func(name, unit string, points []metricdata.DataPoint[int64]) {
 				t.Helper()
+				checked++
 				m, ok := findMetric(t, sm, name)
 				if !ok || m.Unit != unit {
 					t.Fatalf("want %s in %s, got %+v", name, unit, m)
@@ -290,8 +315,18 @@ func TestTCPServerMetrics(t *testing.T) {
 				want := metricdata.Sum[int64]{Temporality: metricdata.CumulativeTemporality, IsMonotonic: true, DataPoints: points}
 				metricdatatest.AssertEqual(t, want, m.Data.(metricdata.Sum[int64]), metricdatatest.IgnoreTimestamp())
 			}
-			check("xdperf.tcp_server", "{event}", events)
+			if tc.respond {
+				check("xdperf.tcp_server.responses", "{response}", []metricdata.DataPoint[int64]{{Value: 7}})
+				check("xdperf.tcp_server.retransmits", "{segment}", []metricdata.DataPoint[int64]{{Value: 1}})
+				failures = append(failures, point("error.type", "resp_too_large", 0))
+				bytes = append(bytes, metricdata.DataPoint[int64]{Attributes: transmitAttr(), Value: 1792})
+			}
+			check("xdperf.tcp_server.connections", "{event}", connections)
+			check("xdperf.tcp_server.errors", "{error}", failures)
 			check("xdperf.tcp_server.bytes", "By", bytes)
+			if len(sm.Metrics) != checked {
+				t.Errorf("unexpected extra metrics: %+v", sm.Metrics)
+			}
 		})
 	}
 }

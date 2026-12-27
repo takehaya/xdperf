@@ -663,8 +663,10 @@ backend, e.g. with PromQL `rate()`):
 | `xdperf.bytes` | `By` | `network.io.direction` = `transmit` / `receive` | XDP TX/RX stats maps |
 | `xdperf.errors` | `{error}` | `error.type` = `diff` / `checksum` | XDP TX stats map |
 | `xdperf.mixed.rx` | `{packet}` | `reason` = `parse_failed`, `port_outside`, `tuple_mismatch`, `neighbor`, `other`, `invalid_tcp` | Mixed RX diagnostics; registered only after mixed mode is selected |
-| `xdperf.tcp_server` | `{event}` | `counter` = `accepted`, `closed` | Connections established and closed by the TCP responder |
-| `xdperf.tcp_server` | `{event}` | `counter` = `responses`, `resp_retransmits`, `resp_too_large`, `build_errors` | TCP responder with `--tcp-respond` |
+| `xdperf.tcp_server.connections` | `{event}` | `event` = `accepted` / `closed` | Connection accepts and closes |
+| `xdperf.tcp_server.errors` | `{error}` | `error.type` = `build_errors` / `resp_too_large` | All reply build failures, including SYN-ACKs and ACKs. Only `--tcp-respond` adds `resp_too_large` for responses exceeding the peer MSS or device MTU |
+| `xdperf.tcp_server.responses` | `{response}` | None | New responses sent with `--tcp-respond` |
+| `xdperf.tcp_server.retransmits` | `{segment}` | None | Response segments retransmitted with `--tcp-respond` (`resp_retransmits`) |
 | `xdperf.tcp_server.bytes` | `By` | `network.io.direction` = `receive` / `transmit` | Received TCP payload (`bytes`) and, with `--tcp-respond`, response payload (`response_bytes`) |
 | `xdperf.nic.packets` | `{packet}` | `network.io.direction` = `transmit` | `/sys/class/net/<dev>/statistics/tx_packets` |
 | `xdperf.nic.dropped` | `{packet}` | `network.io.direction` = `transmit` | `/sys/class/net/<dev>/statistics/tx_dropped` |
@@ -673,9 +675,9 @@ backend, e.g. with PromQL `rate()`):
 maps; they do not include the TCP engine’s frames or ACKed bytes.
 
 With `--tcp-server`, xdperf skips the packet-engine metrics and sums `tcp_srv_stats_map` across CPUs.
-Only this mode exports `xdperf.tcp_server` and `xdperf.tcp_server.bytes`.
+Only this mode exports `xdperf.tcp_server.*`. Summing across `event` counts both accepts and closes, so a connection that opens and closes contributes two events.
 As in the final JSON summary, `closed` includes `LAST_ACK` and `FIN_WAIT` flows retired by the sweeper (`closed_implicit`).
-Retransmissions increment `resp_retransmits` and do not add to `responses` or `response_bytes`.
+Retransmissions increment `xdperf.tcp_server.retransmits` and do not add to the response count or transmitted payload bytes.
 
 NIC metrics remain available in all modes and may include other traffic on the same interface (same caveat as
 `--show-nic-stats`). Resource attributes include `service.name=xdperf`,
