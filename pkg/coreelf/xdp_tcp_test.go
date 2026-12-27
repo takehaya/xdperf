@@ -2552,16 +2552,20 @@ func TestTcpServerRespondSingleSegmentAndLoss(t *testing.T) {
 			}
 
 			// Pipelined Round 2 request arriving while Response 1 is still unacknowledged (ack == iss+1)
-			// is accepted, counted toward Q=300, and emits Response 2 at resp2Seq without resending Response 1.
+			// is accepted and held pending (at most one response unacknowledged at a time); once Response 1
+			// is acknowledged (ack == resp2Seq), Response 2 is emitted at resp2Seq.
 			resp2Seq := iss + 1 + uint32(tc.rLen)
-			ret, d = srvRun(t, objs, toServer(tc.v6, 401, iss+1, tcpACK|tcpPSH, 300))
-			if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != resp2Seq || d.tcp.Ack != 701 || !bytes.Equal(d.tcp.Payload, want) {
-				t.Fatalf("pipelined resp 2: ret %d flags %#x seq %d ack %d len %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+			if ret, _ := srvRun(t, objs, toServer(tc.v6, 401, iss+1, tcpACK|tcpPSH, 300)); ret != xdpDrop {
+				t.Fatalf("pipelined req 2 while resp 1 unacked: ret %d, want XDP_DROP", ret)
 			}
-			// Cumulative ACK of both responses clears resp_in_flight and drops quietly.
+			ret, d = srvRun(t, objs, toServer(tc.v6, 701, resp2Seq, tcpACK, 0))
+			if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != resp2Seq || d.tcp.Ack != 701 || !bytes.Equal(d.tcp.Payload, want) {
+				t.Fatalf("ACK of resp 1 should emit pending resp 2: ret %d seq %d ack %d len %d", ret, d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+			}
+			// ACK of Response 2 clears resp_in_flight and drops quietly.
 			resp3Seq := resp2Seq + uint32(tc.rLen)
 			if ret, _ := srvRun(t, objs, toServer(tc.v6, 701, resp3Seq, tcpACK, 0)); ret != xdpDrop {
-				t.Fatalf("pure ACK of resp 1+2: ret %d, want XDP_DROP", ret)
+				t.Fatalf("pure ACK of resp 2: ret %d, want XDP_DROP", ret)
 			}
 			if f, ok := srvFlow(t, objs, tc.v6); !ok || f.RespInFlight != 0 || f.RespsSent != 2 {
 				t.Fatalf("after pure ACK: ok=%v %+v", ok, f)
