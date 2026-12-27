@@ -273,6 +273,8 @@ sudo out/bin/xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin 
 これらの途中終了は、最終ログの `reason` (`duration elapsed` / `count reached` / `signal`) で、予定数の完了 (`all flows closed`) と区別できます。
 packet バリアントとの混合、複数 TCP バリアントとの併用、`--count` との併用も利用でき、各 TCP バリアントで個別に `connections`・`cps`・`port_reuse_delay_ms` を設定できます (`bytes: "0"` との併用は不可)。
 複数 TCP バリアントを併用する場合、送信元ポート空間 `65536 - port_base` は非反復グループのフロー数を先に確保し、残りを反復グループへ均等配分 (有限 `connections` が均等枠以下のグループはその数だけ確保) します。
+この配分で 2 次元に展開するグループを決めます。送信元 IP が K 個、接続回数が M 回のグループには最大で M/K を切り上げた数のポートを割り当て、余りをほかの反復グループに均等に配り直します。
+全体のフロー数の上限で 2 次元のポート数がさらに減る場合は、空いたポートを 1 次元の反復グループに配ります。追加したポートにも 1 つずつフローが必要なので、上限に収まるように 2 次元の配分も再計算します。
 
 `connections` 指定時は、終了したポートを隔離後に再利用できます。
 `port_reuse_delay_ms` は省略または0で60000ms、明示指定は1000ms以上です。

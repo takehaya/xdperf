@@ -560,3 +560,43 @@ func TestPrepareMixed65536Flows(t *testing.T) {
 		t.Fatalf("plan: flows %d connections %d targets %d", x.mixed.flows, x.mixed.connections, len(x.tcpVariantBytes))
 	}
 }
+
+func TestMixedPortHandOff(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		base     uint16
+		variants []guest.PacketVariant
+		ports    []uint32
+	}{
+		// 100000 connections need 25000 ports across four addresses.
+		{"finite grid", 10000, []guest.PacketVariant{tcpGridVariant(4, 100000), repeatingTCPVariant(0, "1")}, []uint32{25000, 30536}},
+		// Of 20 ports, the grid needs ceil(9/4) = 3. Split the 17 left
+		// between two repeating groups, giving the first the odd port.
+		{"odd remainder", 65516, []guest.PacketVariant{repeatingTCPVariant(0, "1"), tcpGridVariant(4, 9), repeatingTCPVariant(0, "1")}, []uint32{9, 3, 8}},
+		{"finite recipient", 65516, []guest.PacketVariant{tcpGridVariant(4, 9), repeatingTCPVariant(7, "1"), repeatingTCPVariant(0, "1")}, []uint32{3, 7, 10}},
+		{"another grid", 65516, []guest.PacketVariant{tcpGridVariant(4, 12), tcpGridVariant(2, 0)}, []uint32{3, 17}},
+		// The finite recipient only needs 30000 of the 55536 ports.
+		{"flow cap and finite recipient", 10000, []guest.PacketVariant{tcpGridVariant(256, 0), repeatingTCPVariant(30000, "1")}, []uint32{8074, 30000}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := mixedResponse()
+			resp.VariablePacketTemplate.TCPPortBase = tt.base
+			resp.VariablePacketTemplate.Variants = tt.variants
+			x := &Xdperf{cfg: mixedConfig(), Logger: zap.NewNop()}
+			if err := x.prepareMixed(resp); err != nil {
+				t.Fatal(err)
+			}
+			port, flow := uint32(tt.base), uint32(0)
+			for i, g := range x.mixed.groups {
+				if uint32(g.portFirst) != port || g.portCount != tt.ports[i] || g.flowFirst != flow {
+					t.Fatalf("group %d starts at port %d, flow %d with %d ports, want %d, %d, %d", i, g.portFirst, g.flowFirst, g.portCount, port, flow, tt.ports[i])
+				}
+				port += tt.ports[i]
+				flow += tt.ports[i] * g.gridIPs
+			}
+			if flow > 2097152 || port > 65536 || int(flow) != x.mixed.connections {
+				t.Fatalf("end port %d, flows %d, plan %d", port, flow, x.mixed.connections)
+			}
+		})
+	}
+}

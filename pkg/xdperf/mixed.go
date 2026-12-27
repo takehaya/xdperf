@@ -175,11 +175,7 @@ func (x *Xdperf) prepareMixed(resp *guest.GeneratorProcessResponse) error {
 	if err != nil {
 		return err
 	}
-	alloc, err := allocMixedPorts(plan.groups, 65536-portBase)
-	if err != nil {
-		return err
-	}
-	grids, err := planMixedGrids(plan.groups, alloc)
+	alloc, grids, err := planMixedPorts(plan.groups, 65536-portBase)
 	if err != nil {
 		return err
 	}
@@ -455,45 +451,75 @@ func (x *Xdperf) appendTCPFlowBytes(i int, f *guest.TCPFlowVariant, xchg []tcpEx
 	return nil
 }
 
-// allocMixedPorts partitions the totalCap contiguous source ports, from the port
-// base up to 65535, across TCP groups. Non-repeating groups reserve their exact
-// flow count; repeating groups water-fill the remaining capacity so finite
-// groups below the fair share keep 1:1 ports.
-func allocMixedPorts(groups []mixedGroup, totalCap int) ([]int, error) {
-	fixedPorts := 0
-	repCount := 0
-	for i := range groups {
-		if groups[i].repeat {
-			repCount++
-		} else {
-			fixedPorts += len(groups[i].flowBytes)
-		}
-	}
-	if fixedPorts > totalCap || (repCount > 0 && totalCap-fixedPorts < repCount) {
-		return nil, fmt.Errorf("TCP flows exceed source port capacity")
-	}
+// planMixedPorts first determines which groups would need to reuse ports
+// with a single address. Keep that choice and the sampled addresses fixed
+// while redistributing ports, so a group cannot switch modes between passes.
+func planMixedPorts(groups []mixedGroup, capacity int) ([]int, []mixedGrid, error) {
 	alloc := make([]int, len(groups))
-	settled := make([]bool, len(groups))
+	grids := make([]mixedGrid, len(groups))
+	if err := allocMixedPorts(groups, grids, alloc, capacity); err != nil {
+		return nil, nil, err
+	}
+	num2D := 0
 	for i := range groups {
-		if !groups[i].repeat {
-			alloc[i] = len(groups[i].flowBytes)
-			settled[i] = true
+		ips, err := tcpGroupGrid(i, &groups[i], alloc[i])
+		if err != nil {
+			return nil, nil, err
+		}
+		if ips != nil {
+			grids[i].ips = ips
+			num2D++
 		}
 	}
-	if repCount > 0 {
-		fillRepeatingPorts(groups, alloc, settled, totalCap-fixedPorts, repCount)
+	if num2D == 0 {
+		return alloc, grids, nil
 	}
-	return alloc, nil
+	// A finite grid can return ports to any repeating group.
+	if err := allocMixedPorts(groups, grids, alloc, capacity); err != nil {
+		return nil, nil, err
+	}
+	if err := balanceGridFlows(groups, alloc, grids, num2D, capacity); err != nil {
+		return nil, nil, err
+	}
+	return alloc, grids, nil
 }
 
-func fillRepeatingPorts(groups []mixedGroup, alloc []int, settled []bool, remCap, unset int) {
+// Non-repeating groups and grids settled by the flow budget reserve their
+// ports first. A finite group can make one attempt per address on each
+// port before reuse. A zero limit means unbounded demand.
+func allocMixedPorts(groups []mixedGroup, grids []mixedGrid, alloc []int, capacity int) error {
+	limits := make([]uint64, len(groups))
+	settled := make([]bool, len(groups))
+	repeating := 0
+	for i, g := range groups {
+		switch {
+		case !g.repeat:
+			alloc[i] = len(g.flowBytes)
+		case grids[i].ports > 0:
+			alloc[i] = int(grids[i].ports)
+		default:
+			repeating++
+			k := uint64(max(1, len(grids[i].ips)))
+			limits[i] = (g.attempts + k - 1) / k
+			continue
+		}
+		capacity -= alloc[i]
+		settled[i] = true
+	}
+	if capacity < repeating {
+		return fmt.Errorf("TCP flows exceed source port capacity")
+	}
+	fillRepeatingPorts(limits, alloc, settled, capacity, repeating)
+	return nil
+}
+
+func fillRepeatingPorts(limits []uint64, alloc []int, settled []bool, remCap, unset int) {
 	for unset > 0 {
 		progressed := false
 		share := remCap / unset
-		for i := range groups {
-			g := &groups[i]
-			if !settled[i] && g.attempts > 0 && g.attempts <= uint64(share) {
-				alloc[i] = int(g.attempts)
+		for i := range limits {
+			if !settled[i] && limits[i] > 0 && limits[i] <= uint64(share) {
+				alloc[i] = int(limits[i])
 				remCap -= alloc[i]
 				settled[i] = true
 				unset--
@@ -506,7 +532,7 @@ func fillRepeatingPorts(groups []mixedGroup, alloc []int, settled []bool, remCap
 	}
 	if unset > 0 {
 		base, extra := remCap/unset, remCap%unset
-		for i := range groups {
+		for i := range limits {
 			if !settled[i] {
 				alloc[i] = base
 				if extra > 0 {
@@ -524,64 +550,51 @@ type mixedGrid struct {
 	wantPorts, ports uint32
 }
 
-// planMixedGrids discovers candidate 2D multi-source-IP groups and allocates
-// the global maxTCPFlows budget fairly: reserve 1D groups' exact port counts
-// first, then water-fill the remaining flow budget across all 2D groups.
-func planMixedGrids(groups []mixedGroup, alloc []int) ([]mixedGrid, error) {
-	grids := make([]mixedGrid, len(groups))
-	num2D := 0
-	var non2DFlows uint64
-	for i := range groups {
-		ips, wantPorts, err := tcpGroupGrid(i, &groups[i], alloc[i])
-		if err != nil {
-			return nil, err
+// balanceGridFlows reserves the 1D flows before sharing the rest between
+// grids. When the flow cap shrinks a grid, its freed ports cost one flow
+// each in a repeating 1D group. Recheck the cap after each hand-off.
+func balanceGridFlows(groups []mixedGroup, alloc []int, grids []mixedGrid, num2D, capacity int) error {
+	for i := range grids {
+		grids[i].wantPorts = uint32(alloc[i])
+	}
+	reserved := -1
+	for {
+		oneD := 0
+		for i := range grids {
+			if grids[i].ips == nil {
+				oneD += alloc[i]
+			}
 		}
-		if ips == nil {
-			non2DFlows += uint64(alloc[i])
-			continue
+		// Each further pass must reserve more 1D flows, at most one per port.
+		if oneD <= reserved {
+			return nil
 		}
-		grids[i] = mixedGrid{ips: ips, wantPorts: wantPorts}
-		num2D++
+		reserved = oneD
+		if err := fillGridPorts(grids, uint64(maxTCPFlows-reserved), num2D); err != nil {
+			return err
+		}
+		if err := allocMixedPorts(groups, grids, alloc, capacity); err != nil {
+			return err
+		}
 	}
-	if num2D == 0 {
-		return grids, nil
-	}
-	if non2DFlows >= maxTCPFlows {
-		return nil, fmt.Errorf("TCP flows exceed maximum capacity (%d)", maxTCPFlows)
-	}
-	if err := fillGridPorts(grids, uint64(maxTCPFlows)-non2DFlows, num2D); err != nil {
-		return nil, err
-	}
-	return grids, nil
 }
 
-func tcpGroupGrid(group int, g *mixedGroup, ports int) ([]net.IP, uint32, error) {
+func tcpGroupGrid(group int, g *mixedGroup, ports int) ([]net.IP, error) {
 	candidate := g.repeat && len(g.variant.Params) != 0 && (g.attempts == 0 || g.attempts > uint64(ports))
 	if !candidate {
-		return nil, 0, nil
+		return nil, nil
 	}
 	if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); seq && rawCard > maxGridIPsPerGroup {
-		return nil, 0, fmt.Errorf("TCP variant %d: 2D source IP range (%d) exceeds maximum %d source IPs per group", group, rawCard, maxGridIPsPerGroup)
+		return nil, fmt.Errorf("TCP variant %d: 2D source IP range (%d) exceeds maximum %d source IPs per group", group, rawCard, maxGridIPsPerGroup)
 	}
 	distinctIPs, err := collectTCPGroupSourceIPs(g.variant, maxGridIPsPerGroup)
 	if err != nil {
-		return nil, 0, fmt.Errorf("TCP variant %d: %w", group, err)
+		return nil, fmt.Errorf("TCP variant %d: %w", group, err)
 	}
 	if len(distinctIPs) <= 1 {
-		return nil, 0, nil
+		return nil, nil
 	}
-	kIPs := uint32(len(distinctIPs))
-	pWant := uint32(ports)
-	if g.attempts > 0 {
-		needPorts := uint32((g.attempts + uint64(kIPs) - 1) / uint64(kIPs))
-		if needPorts < pWant {
-			pWant = needPorts
-		}
-	}
-	if pWant < 1 {
-		return nil, 0, nil
-	}
-	return distinctIPs, pWant, nil
+	return distinctIPs, nil
 }
 
 func fillGridPorts(grids []mixedGrid, remFlows uint64, unset int) error {

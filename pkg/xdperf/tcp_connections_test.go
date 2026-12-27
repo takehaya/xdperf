@@ -697,8 +697,10 @@ func TestTCP2DMultiGroupFlowBudget(t *testing.T) {
 			t.Fatalf("total flows %d exceeds cap %d", x.mixed.connections, maxTCPFlows)
 		}
 		g0, g1 := x.mixed.groups[0], x.mixed.groups[1]
-		if g0.gridIPs != 256 || g0.gridPorts != 8083 || g1.gridIPs != 1 || g1.flowCount != 27768 || g1.portFirst != 18083 || g1.flowFirst != 2069248 {
-			t.Fatalf("unexpected groups: g0=%+v g1=%+v", g0, g1)
+		// One flow for each of 55536 ports leaves room for another 255
+		// addresses on floor((2097152-55536)/255) = 8006 grid ports.
+		if g0.gridIPs != 256 || g0.gridPorts != 8006 || g1.gridIPs != 1 || g1.flowCount != 47530 || g1.portFirst != 18006 || g1.flowFirst != 2049536 {
+			t.Fatalf("ports %d + %d, second group starts at port %d, flow %d", g0.gridPorts, g1.flowCount, g1.portFirst, g1.flowFirst)
 		}
 		flowSz, slotSz, srcSz, rxSz := tcpMapEntries(x)
 		if flowSz < uint32(x.mixed.connections) || slotSz < uint32(x.mixed.flows) || srcSz < 257 || rxSz < 256 {
