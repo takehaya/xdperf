@@ -1,4 +1,4 @@
-# Tips
+# Troubleshooting and performance tuning
 
 The performance numbers and logs in the first half are records of investigations into the implementation of that time. They do not guarantee current performance.
 For TCP on its own as it is today, see the [TCP guide](tcp_stream.md). For mixed mode, see the [mixed transmission guide](mixed_variants.md).
@@ -130,7 +130,7 @@ The numbers are about the same, but the peak reaches about 50Mpps.
 Per core, by the way, the performance was about 3Mpps.
 
 ```shell
-buntu@takehaya-main:~/private/xdperf$ sudo ./out/bin/xdperf run --device=ens4 --count 1k --parallelism 1 --infinite --cfg '{"dst_port": 10001, "src_ip": "192.168.1.1", "dst_ip": "192.168.1.2", "payload_size": 1500}' --batch-size 64
+ubuntu@takehaya-main:~/private/xdperf$ sudo ./out/bin/xdperf run --device=ens4 --count 1k --parallelism 1 --infinite --cfg '{"dst_port": 10001, "src_ip": "192.168.1.1", "dst_ip": "192.168.1.2", "payload_size": 1500}' --batch-size 64
 // omitted
 3,556,608 xmit/s, 10,249.85 Mbps
 3,586,404 xmit/s, 10,335.56 Mbps

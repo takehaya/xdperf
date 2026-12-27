@@ -148,10 +148,10 @@ veth + netns のローカル環境で送信側 netns から Collector (root netn
 ```
 netns: xdperf-tx                      root netns
 ┌────────────────────┐               ┌──────────────────────────┐
-│ xdp-tx (計測用) ────┼── veth ──────┼─ xdp-rx (xdperf recv,    │
+│ xdp-tx (計測用) ───┼─── veth ──────┼─ xdp-rx (xdperf recv,    │
 │   192.168.100.1    │               │   IPv4/v6 は XDP_DROP)   │
 │                    │               │                          │
-│ mgmt-tx (管理用) ───┼── veth ──────┼─ mgmt-rx                 │
+│ mgmt-tx (管理用) ──┼─── veth ──────┼─ mgmt-rx                 │
 │   192.168.200.1    │               │   192.168.200.2          │
 └────────────────────┘               │  otel collector :4317    │
                                      └──────────────────────────┘
