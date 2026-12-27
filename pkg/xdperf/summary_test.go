@@ -210,3 +210,104 @@ func TestTCPConnectionSummary(t *testing.T) {
 		})
 	}
 }
+
+func TestTCPServerSummaryRespondFields(t *testing.T) {
+	respondKeys := []string{"responses", "response_bytes", "resp_too_large", "resp_retransmits"}
+
+	t.Run("respond_off_omits_respond_keys", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "summary.json")
+		x := &Xdperf{cfg: Config{SummaryJSON: path, TCPServer: true}}
+		x.beginSummary()
+		x.summary.TCPServer = &tcpServerSummary{Accepted: 2, Closed: 2}
+		if err := x.writeSummary(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		srv := got["tcp_server"].(map[string]any)
+		for _, k := range respondKeys {
+			if v, exists := srv[k]; exists {
+				t.Errorf("key %q = %v present when --tcp-respond is off", k, v)
+			}
+		}
+	})
+
+	t.Run("respond_on_emits_zero_respond_keys", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "summary.json")
+		x := &Xdperf{cfg: Config{SummaryJSON: path, TCPServer: true, TCPRespond: "64:80"}}
+		x.beginSummary()
+		x.summary.TCPServer = &tcpServerSummary{Accepted: 2, Closed: 2}
+		if err := x.writeSummary(); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		srv := got["tcp_server"].(map[string]any)
+		for _, k := range respondKeys {
+			v, exists := srv[k]
+			if !exists {
+				t.Errorf("missing key %q when --tcp-respond is on with 0 counts", k)
+				continue
+			}
+			if v != float64(0) {
+				t.Errorf("key %q = %v, want 0", k, v)
+			}
+		}
+	})
+
+	t.Run("new_tcp_server_summary_helper", func(t *testing.T) {
+		sw := &tcpServerSweep{}
+		s := coreelf.BpfTcpSrvStats{
+			Accepted:        5,
+			Closed:          5,
+			ResponsesSent:   3,
+			BytesSent:       240,
+			RespTooLarge:    1,
+			RespRetransmits: 2,
+		}
+		offData, err := json.Marshal(newTCPServerSummary(s, sw, false))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var offMap map[string]any
+		if err := json.Unmarshal(offData, &offMap); err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range respondKeys {
+			if _, ok := offMap[k]; ok {
+				t.Errorf("newTCPServerSummary(respond=false) emitted %q", k)
+			}
+		}
+
+		onData, err := json.Marshal(newTCPServerSummary(s, sw, true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var onMap map[string]any
+		if err := json.Unmarshal(onData, &onMap); err != nil {
+			t.Fatal(err)
+		}
+		for k, want := range map[string]float64{
+			"responses":        3,
+			"response_bytes":   240,
+			"resp_too_large":   1,
+			"resp_retransmits": 2,
+		} {
+			if onMap[k] != want {
+				t.Errorf("newTCPServerSummary(respond=true)[%q] = %v, want %v", k, onMap[k], want)
+			}
+		}
+	})
+}

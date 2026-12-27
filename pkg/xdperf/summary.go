@@ -66,6 +66,8 @@ func (x *Xdperf) writeSummary() error {
 		if err != nil {
 			return fmt.Errorf("summary JSON RX stats: %w", err)
 		}
+	} else {
+		ensureTCPServerRespondSummary(s.TCPServer, x.cfg.TCPRespond != "")
 	}
 	s.setRates(elapsed)
 	data, err := json.MarshalIndent(s, "", "  ")
@@ -189,9 +191,36 @@ type tcpServerSummary struct {
 	Unexpected          uint64 `json:"unexpected"`
 	BadLength           uint64 `json:"bad_length"`
 	ChallengeAcks       uint64 `json:"challenge_acks"`
-	BusyDrops           uint64 `json:"busy_drops"`
-	PawsDrops           uint64 `json:"paws_drops"`
-	Responses           uint64 `json:"responses,omitempty"`
-	ResponseBytes       uint64 `json:"response_bytes,omitempty"`
-	BuildErrors         uint64 `json:"build_errors"`
+	BusyDrops           uint64  `json:"busy_drops"`
+	PawsDrops           uint64  `json:"paws_drops"`
+	Responses           *uint64 `json:"responses,omitempty"`
+	ResponseBytes       *uint64 `json:"response_bytes,omitempty"`
+	RespTooLarge        *uint64 `json:"resp_too_large,omitempty"`
+	RespRetransmits     *uint64 `json:"resp_retransmits,omitempty"`
+	BuildErrors         uint64  `json:"build_errors"`
+}
+
+func ensureTCPServerRespondSummary(srv *tcpServerSummary, respond bool) {
+	if srv == nil {
+		return
+	}
+	if !respond {
+		srv.Responses = nil
+		srv.ResponseBytes = nil
+		srv.RespTooLarge = nil
+		srv.RespRetransmits = nil
+		return
+	}
+	if srv.Responses == nil {
+		srv.Responses = new(uint64)
+	}
+	if srv.ResponseBytes == nil {
+		srv.ResponseBytes = new(uint64)
+	}
+	if srv.RespTooLarge == nil {
+		srv.RespTooLarge = new(uint64)
+	}
+	if srv.RespRetransmits == nil {
+		srv.RespRetransmits = new(uint64)
+	}
 }

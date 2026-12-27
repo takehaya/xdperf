@@ -705,6 +705,49 @@ func (x *Xdperf) showTCPServerStats(ctx context.Context, sw *tcpServerSweep) {
 	}
 }
 
+func newTCPServerSummary(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep, respond bool) *tcpServerSummary {
+	closedImp := sw.closedImplicit.Load()
+	srv := &tcpServerSummary{
+		SynRcvd:             s.SynRcvd,
+		SynackSent:          s.SynackSent,
+		Accepted:            s.Accepted,
+		Closed:              s.Closed + closedImp,
+		ClosedImplicit:      closedImp,
+		SynTimeouts:         sw.synTimeouts.Load(),
+		Active:              tcpServerActive(s, sw),
+		Bytes:               s.BytesRcvd,
+		DataSegments:        s.DataSegs,
+		AcksSent:            s.AcksSent,
+		DupAcksSent:         s.DupAcksSent,
+		OutOfOrder:          s.OutOfOrder,
+		FinRcvd:             s.FinRcvd,
+		FinSent:             s.FinSent,
+		RstRcvd:             s.RstRcvd,
+		Recycled:            s.Recycled,
+		RecycledEstablished: s.RecycledEst,
+		TableFull:           s.TableFull,
+		Stray:               s.Stray,
+		RstSent:             s.RstSent,
+		ResetEstablished:    s.ResetEst,
+		Unexpected:          s.Unexpected,
+		BadLength:           s.BadLen,
+		ChallengeAcks:       s.ChallengeAcks,
+		BusyDrops:           s.BusyDrops,
+		PawsDrops:           s.PawsDrops,
+		BuildErrors:         s.BuildErrors,
+	}
+	if respond {
+		r := s.ResponsesSent
+		rb := s.BytesSent
+		rtl := s.RespTooLarge
+		rrx := s.RespRetransmits
+		srv.Responses = &r
+		srv.ResponseBytes = &rb
+		srv.RespTooLarge = &rtl
+		srv.RespRetransmits = &rrx
+	}
+	return srv
+}
 // runTCPServer is the entry point of --tcp-server mode.
 func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	l, err := x.resolveTCPListen()
@@ -803,37 +846,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	// Field names accepted / closed / bytes match the xdperf-sink JSON so the
 	// two receivers can be compared with the same scripts.
 	if x.summary != nil {
-		x.summary.TCPServer = &tcpServerSummary{
-			SynRcvd:             s.SynRcvd,
-			SynackSent:          s.SynackSent,
-			Accepted:            s.Accepted,
-			Closed:              s.Closed + sw.closedImplicit.Load(),
-			ClosedImplicit:      sw.closedImplicit.Load(),
-			SynTimeouts:         sw.synTimeouts.Load(),
-			Active:              tcpServerActive(s, sw),
-			Bytes:               s.BytesRcvd,
-			DataSegments:        s.DataSegs,
-			AcksSent:            s.AcksSent,
-			DupAcksSent:         s.DupAcksSent,
-			OutOfOrder:          s.OutOfOrder,
-			FinRcvd:             s.FinRcvd,
-			FinSent:             s.FinSent,
-			RstRcvd:             s.RstRcvd,
-			Recycled:            s.Recycled,
-			RecycledEstablished: s.RecycledEst,
-			TableFull:           s.TableFull,
-			Stray:               s.Stray,
-			RstSent:             s.RstSent,
-			ResetEstablished:    s.ResetEst,
-			Unexpected:          s.Unexpected,
-			BadLength:           s.BadLen,
-			ChallengeAcks:       s.ChallengeAcks,
-			BusyDrops:           s.BusyDrops,
-			PawsDrops:           s.PawsDrops,
-			Responses:           s.ResponsesSent,
-			ResponseBytes:       s.BytesSent,
-			BuildErrors:         s.BuildErrors,
-		}
+		x.summary.TCPServer = newTCPServerSummary(s, sw, l.respBytes > 0)
 	}
 	x.Logger.Info("tcp server final statistics",
 		zap.Uint64("syn_rcvd", s.SynRcvd),
@@ -864,6 +877,8 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Uint64("paws_drops", s.PawsDrops),
 		zap.Uint64("responses", s.ResponsesSent),
 		zap.Uint64("response_bytes", s.BytesSent),
+		zap.Uint64("resp_too_large", s.RespTooLarge),
+		zap.Uint64("resp_retransmits", s.RespRetransmits),
 		zap.Uint64("build_errors", s.BuildErrors),
 	)
 	return x.writeSummary()

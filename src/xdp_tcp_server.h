@@ -30,6 +30,8 @@
 #define TCP_SRV_MAX_L4_OFF 256
 #define TCP_SRV_MAX_UDP_SHIM 160
 #define TCP_SRV_MAX_RESP 2048
+#define TCP_SRV_DEFAULT_MSS_V4 536  // RFC 9293 3.7.1 default effective send MSS for IPv4
+#define TCP_SRV_DEFAULT_MSS_V6 1220 // RFC 9293 3.7.1 default effective send MSS for IPv6
 
 enum tcp_srv_state {
     TS_SYN_RCVD = 1, // SYN-ACK sent, waiting for the third ACK
@@ -76,7 +78,9 @@ struct tcp_srv_flow {
     __u32 ts_clock;       // monotonic 1ms clock for our TSval
     __u32 req_bytes;      // request bytes accumulated since last response (< cfg->req_bytes)
     __u32 resps_sent;     // responses emitted on this flow
-    __u32 pad;
+    __u16 peer_mss;       // peer MSS from SYN (or RFC 9293 536 / 1220 default)
+    __u8 peer_wscale;     // peer window scale shift (0..14; 0 when not offered)
+    __u8 pad;
     __u64 bytes_rcvd;
     __u64 last_ns;
 };
@@ -145,14 +149,16 @@ struct tcp_srv_stats {
     __u64 unexpected; // non-ACK, bad ACK in SYN_RCVD, ACK beyond snd_nxt, or missing negotiated TSopt
     __u64 build_errors;
     __u64 rst_sent;
-    __u64 reset_est;      // RSTs that removed an established (or closing) flow
-    __u64 recycled_est;   // new SYNs that replaced an established (or closing) flow
-    __u64 bad_len;        // IP / TCP lengths or options inconsistent with the frame: dropped
-    __u64 challenge_acks; // ACKs sent for a SYN on an established flow or an RST off rcv_nxt (RFC 5961)
-    __u64 busy_drops;     // packets dropped due to per-flow trylock or BPF_NOEXIST contention
-    __u64 paws_drops;     // segments rejected by RFC 7323 PAWS check
-    __u64 responses_sent; // logical single-segment responses emitted (--tcp-respond)
-    __u64 bytes_sent;     // logical response payload bytes emitted (--tcp-respond)
+    __u64 reset_est;        // RSTs that removed an established (or closing) flow
+    __u64 recycled_est;     // new SYNs that replaced an established (or closing) flow
+    __u64 bad_len;          // IP / TCP lengths or options inconsistent with the frame: dropped
+    __u64 challenge_acks;   // ACKs sent for a SYN on an established flow or an RST off rcv_nxt (RFC 5961)
+    __u64 busy_drops;       // packets dropped due to per-flow trylock or BPF_NOEXIST contention
+    __u64 paws_drops;       // segments rejected by RFC 7323 PAWS check
+    __u64 responses_sent;   // single-segment responses sent (--tcp-respond)
+    __u64 bytes_sent;       // response payload bytes sent (--tcp-respond)
+    __u64 resp_too_large;   // responses suppressed because R + opts > peer MSS or frame > MTU
+    __u64 resp_retransmits; // retransmissions of an unacknowledged response
 };
 
 // Reply parameters and parsed tunnel envelope metadata passed via per-CPU
@@ -177,8 +183,12 @@ struct tcp_srv_reply {
     __u8 ip_version;
     __u8 push_vlan;
     __u8 vlan_pcp;
-    __u8 opt_ws;     // scratch output from tcp_srv_parse_opts
-    __u8 opt_has_ts; // scratch output from tcp_srv_parse_opts
+    __u8 opt_ws;      // scratch output from tcp_srv_parse_opts
+    __u8 opt_has_ts;  // scratch output from tcp_srv_parse_opts
+    __u8 opt_has_mss; // scratch output from tcp_srv_parse_opts
+    __u8 opt_pad;
+    __u16 opt_mss; // scratch output from tcp_srv_parse_opts
+    __u16 opt_pad2;
     __u32 opt_tsval; // scratch output from tcp_srv_parse_opts
 
     // Parsed envelope metadata (all offsets relative to ctx->data)
@@ -267,8 +277,39 @@ static __always_inline int tcp_srv_ts_opt_ok(const struct tcp_srv_reply *rep, __
     return len == 10 && !rep->opt_has_ts;
 }
 
-// Parse TCP options in [l4_off + 20, l4_off + doff * 4) for Window Scale and
-// RFC 7323 Timestamps into tcp_srv_reply_map[0]. Global function so the
+static __always_inline int tcp_srv_parse_one_opt(struct xdp_md *ctx, struct tcp_srv_reply *rep, __u32 off, const __u8 *h)
+{
+    if (h[0] == 2) {
+        if (h[1] != 4)
+            return -1;
+        __u8 m[2];
+        if (bpf_xdp_load_bytes(ctx, off + 2, m, 2) < 0)
+            return -1;
+        rep->opt_mss = ((__u16)m[0] << 8) | m[1];
+        rep->opt_has_mss = 1;
+        return 0;
+    }
+    if (h[0] == 3 && h[1] == 3) {
+        __u8 ws = 0xFF;
+        if (bpf_xdp_load_bytes(ctx, off + 2, &ws, 1) < 0)
+            return -1;
+        rep->opt_ws = tcp_srv_clamp_wscale(ws);
+        return 0;
+    }
+    if (h[0] == 8) {
+        if (!tcp_srv_ts_opt_ok(rep, h[1]))
+            return -1;
+        __u8 ts[4];
+        if (bpf_xdp_load_bytes(ctx, off + 2, ts, 4) < 0)
+            return -1;
+        rep->opt_tsval = ((__u32)ts[0] << 24) | ((__u32)ts[1] << 16) | ((__u32)ts[2] << 8) | ts[3];
+        rep->opt_has_ts = 1;
+    }
+    return 0;
+}
+
+// Parse TCP options in [l4_off + 20, l4_off + doff * 4) for MSS, Window Scale
+// and RFC 7323 Timestamps into tcp_srv_reply_map[0]. Global function so the
 // verifier checks the 40-step option loop once instead of per L2/L3 branch.
 // Returns 0 on success, -1 on malformed option lengths or duplicate/invalid TSopt.
 __noinline int tcp_srv_parse_opts(struct xdp_md *ctx, __u32 l4_off, __u32 doff)
@@ -279,6 +320,8 @@ __noinline int tcp_srv_parse_opts(struct xdp_md *ctx, __u32 l4_off, __u32 doff)
         return -1;
     rep->opt_ws = 0xFF;
     rep->opt_has_ts = 0;
+    rep->opt_has_mss = 0;
+    rep->opt_mss = 0;
     rep->opt_tsval = 0;
     if (l4_off > TCP_SRV_MAX_L4_OFF || doff < 5 || doff > 15)
         return -1;
@@ -297,22 +340,8 @@ __noinline int tcp_srv_parse_opts(struct xdp_md *ctx, __u32 l4_off, __u32 doff)
             off++;
             continue;
         }
-        if (tcp_srv_load_opt_hdr(ctx, off, end, h) < 0)
+        if (tcp_srv_load_opt_hdr(ctx, off, end, h) < 0 || tcp_srv_parse_one_opt(ctx, rep, off, h) < 0)
             return -1;
-        if (h[0] == 3 && h[1] == 3) {
-            __u8 ws = 0xFF;
-            if (bpf_xdp_load_bytes(ctx, off + 2, &ws, 1) < 0)
-                return -1;
-            rep->opt_ws = tcp_srv_clamp_wscale(ws);
-        } else if (h[0] == 8) {
-            if (!tcp_srv_ts_opt_ok(rep, h[1]))
-                return -1;
-            __u8 ts[4];
-            if (bpf_xdp_load_bytes(ctx, off + 2, ts, 4) < 0)
-                return -1;
-            rep->opt_tsval = ((__u32)ts[0] << 24) | ((__u32)ts[1] << 16) | ((__u32)ts[2] << 8) | ts[3];
-            rep->opt_has_ts = 1;
-        }
         off += h[1];
     }
     return 0;
@@ -1257,9 +1286,12 @@ struct tcp_srv_seg {
     __u32 doff;        // header length in 32-bit words
     __u32 payload_len; // TCP payload length
     __u32 opt_tsval;
+    __u16 win;
+    __u16 opt_mss;
     __u8 flags;
     __u8 opt_ws; // peer's window scale, 0xFF = not offered
     __u8 opt_has_ts;
+    __u8 opt_has_mss;
 };
 
 // Inner IPv4 header at l3_off of a frame parsed without --tcp-tunnel.
@@ -1429,6 +1461,7 @@ static __always_inline int tcp_srv_match_listen(struct xdp_md *ctx, const struct
     seg->ack = ((__u32)rep->scratch[8] << 24) | ((__u32)rep->scratch[9] << 16) | ((__u32)rep->scratch[10] << 8) | rep->scratch[11];
     seg->doff = rep->scratch[12] >> 4;
     seg->flags = rep->scratch[13];
+    seg->win = ((__u16)rep->scratch[14] << 8) | rep->scratch[15];
     return 1;
 }
 
@@ -1448,12 +1481,16 @@ static __always_inline int tcp_srv_check_seg(struct xdp_md *ctx, const struct tc
 
     seg->opt_ws = 0xFF;
     seg->opt_has_ts = 0;
+    seg->opt_has_mss = 0;
+    seg->opt_mss = 0;
     seg->opt_tsval = 0;
     if (seg->doff > 5) {
         if (tcp_srv_parse_opts(ctx, env->l4_off, seg->doff) < 0)
             return 0;
         seg->opt_ws = rep->opt_ws;
         seg->opt_has_ts = rep->opt_has_ts;
+        seg->opt_has_mss = rep->opt_has_mss;
+        seg->opt_mss = rep->opt_mss;
         seg->opt_tsval = rep->opt_tsval;
     }
     return 1;
@@ -1478,9 +1515,13 @@ struct tcp_srv_decision {
     __u16 mss;
     __u16 resp_len;
     __u8 flags;
-    __u8 syn_opts; // 1 = SYN-ACK options (MSS, window scale)
-    __u8 ts_ok;    // 1 = Timestamps option
-    __u8 wscale;   // 0xFF = send NOPs instead of WS
+    __u8 syn_opts;       // 1 = SYN-ACK options (MSS, window scale)
+    __u8 ts_ok;          // 1 = Timestamps option
+    __u8 wscale;         // 0xFF = send NOPs instead of WS
+    __u8 new_resp;       // 1 = commit response state & counters after frame build
+    __u8 resp_peer_fin;  // 1 = new_resp also accepted peer FIN -> TS_LAST_ACK
+    __u8 resp_close_fin; // 1 = new_resp piggybacks --tcp-close-after FIN -> TS_FIN_WAIT
+    __u8 retrans_resp;   // 1 = retransmitting unacknowledged response
     __u64 *gone;
 };
 
@@ -1564,6 +1605,18 @@ static __always_inline int tcp_srv_clamp_mss(const struct tcp_srv_cfg *cfg, cons
     return 1;
 }
 
+static __always_inline __u16 tcp_srv_peer_mss(const struct tcp_srv_cfg *cfg, const struct tcp_srv_seg *seg)
+{
+    if (seg->opt_has_mss)
+        return seg->opt_mss;
+    return cfg->ip_version == 6 ? TCP_SRV_DEFAULT_MSS_V6 : TCP_SRV_DEFAULT_MSS_V4;
+}
+
+static __always_inline __u8 tcp_srv_peer_wscale(const struct tcp_srv_seg *seg)
+{
+    return seg->opt_ws != 0xFF ? seg->opt_ws : 0;
+}
+
 // SYN without ACK. TCP_SRV_NEW_ISN: xdp_rx_tcp_server draws the ISN and
 // recycles f or inserts a new flow.
 static __always_inline enum tcp_srv_verdict tcp_srv_on_syn(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
@@ -1589,6 +1642,9 @@ static __always_inline enum tcp_srv_verdict tcp_srv_on_syn(const struct tcp_srv_
         // Same SYN again: our SYN-ACK was lost, resend the same one. The
         // entry is alive: refresh its age for the control-plane sweeper.
         f->last_ns = now;
+        f->wscale_ok = (seg->opt_ws != 0xFF);
+        f->peer_wscale = tcp_srv_peer_wscale(seg);
+        f->peer_mss = tcp_srv_peer_mss(cfg, seg);
         f->ts_ok = seg->opt_has_ts;
         f->ts_recent = seg->opt_has_ts ? seg->opt_tsval : 0;
         tcp_srv_synack(st, d, f->iss, f->rcv_nxt, f->wscale_ok);
@@ -1641,16 +1697,21 @@ struct tcp_srv_rx {
     __u8 need_ack;
     __u8 fin_in_order; // a FIN on this segment is in order
     __u8 trigger_resp; // accumulated request bytes reached cfg->req_bytes
+    __u8 new_data;     // in-order bytes beyond rcv_nxt were accepted
+    __u8 dup_data;     // payload_len > 0 with end <= rcv_nxt
+    __u8 ooo;          // seq > rcv_nxt (hole before payload or empty segment)
 };
 
-// Takes the bytes of an ESTABLISHED or FIN_WAIT segment beyond rcv_nxt (end is
-// its end sequence number), updating rx.need_ack and rx.trigger_resp.
+// Returns 1 when R plus any negotiated TCP options fits both the peer's MSS
+// (RFC 9293 / RFC 6691) and the device MTU.
 static __always_inline int tcp_srv_resp_fits(const struct tcp_srv_cfg *cfg, const struct tcp_srv_reply *rep,
                                              const struct tcp_srv_flow *f, __u32 l4_off)
 {
+    __u32 tcp_opt_len = f->ts_ok ? TCP_TS_OPT_LEN : 0;
+    if ((__u32)cfg->resp_bytes + tcp_opt_len > (__u32)f->peer_mss)
+        return 0;
     if (cfg->mtu == 0)
         return 1;
-    __u32 tcp_opt_len = f->ts_ok ? TCP_TS_OPT_LEN : 0;
     __u32 total_l3 = (l4_off - rep->outer_l3_off) + TCP_HDR_LEN + tcp_opt_len + cfg->resp_bytes;
     if (rep->outer_vlans >= 2)
         total_l3 += 4;
@@ -1670,13 +1731,15 @@ static __always_inline void tcp_srv_accum_req(const struct tcp_srv_cfg *cfg, str
     }
     f->req_bytes = (__u32)(req % cfg->req_bytes);
     if (!tcp_srv_resp_fits(cfg, rep, f, l4_off)) {
-        st->build_errors++;
+        st->resp_too_large++;
         rx->need_ack = 1;
         return;
     }
     rx->trigger_resp = 1;
 }
 
+// Takes the bytes of an ESTABLISHED or FIN_WAIT segment beyond rcv_nxt (end is
+// its end sequence number), updating rx.need_ack, rx.new_data and rx.trigger_resp.
 static __always_inline void tcp_srv_take_bytes(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
                                                const struct tcp_srv_reply *rep, struct tcp_srv_flow *f, __u32 l4_off,
                                                const struct tcp_srv_seg *seg, __u32 end, __u8 state, struct tcp_srv_rx *rx)
@@ -1687,6 +1750,7 @@ static __always_inline void tcp_srv_take_bytes(const struct tcp_srv_cfg *cfg, st
     f->bytes_rcvd += n;
     st->bytes_rcvd += n;
     st->data_segs++;
+    rx->new_data = 1;
     if (state == TS_ESTABLISHED)
         tcp_srv_accum_req(cfg, st, rep, f, l4_off, n, rx);
     f->unacked_segs++;
@@ -1709,6 +1773,8 @@ static __always_inline struct tcp_srv_rx tcp_srv_on_data(const struct tcp_srv_cf
             // rcv_nxt - 1) or a FIN ahead of missing data. Answer with the
             // current rcv_nxt (RFC 9293 3.10.7.4).
             rx.need_ack = 1;
+            if (seq_after(seq, rcv_nxt))
+                rx.ooo = 1;
         }
         return rx;
     }
@@ -1726,7 +1792,7 @@ static __always_inline struct tcp_srv_rx tcp_srv_on_data(const struct tcp_srv_cf
         // Duplicate / already received: ack what we have. A FIN right
         // after the duplicate data is still in order.
         rx.need_ack = 1;
-        st->dup_acks_sent++;
+        rx.dup_data = 1;
         rx.fin_in_order = (end == rcv_nxt);
     } else {
         // Hole before this segment: duplicate ACK triggers the peer's
@@ -1734,6 +1800,7 @@ static __always_inline struct tcp_srv_rx tcp_srv_on_data(const struct tcp_srv_cf
         st->out_of_order++;
         st->dup_acks_sent++;
         rx.need_ack = 1;
+        rx.ooo = 1;
     }
     return rx;
 }
@@ -1751,66 +1818,93 @@ static __always_inline enum tcp_srv_verdict tcp_srv_on_time_wait(struct tcp_srv_
     return TCP_SRV_DROP;
 }
 
-// Advance snd_una once the entire single-segment response (and/or FIN) is
-// acked. If a response is still in flight (dropped response or lost ACK),
-// fill d to retransmit [snd_una, snd_una + resp_in_flight) (+ FIN if sent)
-// and return 1 instead of accepting new request bytes into the single slot.
-static __always_inline int tcp_srv_check_inflight(struct tcp_srv_stats *st, struct tcp_srv_flow *f, const struct tcp_srv_seg *seg,
-                                                  struct tcp_srv_decision *d)
+// Advance snd_una across whole R-byte responses (and FIN) acknowledged by ack.
+// Returns 1 when snd_una advanced, else 0.
+static __always_inline int tcp_srv_advance_ack(const struct tcp_srv_cfg *cfg, struct tcp_srv_flow *f, __u32 ack)
 {
-    if (seq_after(seg->ack, f->snd_una)) {
-        __u32 data_end = f->snd_nxt - f->fin_sent;
-        if (!seq_after(data_end, seg->ack)) {
-            f->snd_una = seg->ack;
-            f->resp_in_flight = 0;
-        }
-    }
-    if (f->resp_in_flight == 0)
+    if (!seq_after(ack, f->snd_una))
         return 0;
-    d->seq = f->snd_una;
-    d->ack = f->rcv_nxt;
-    d->flags = TCPF_ACK | TCPF_PSH | (f->fin_sent ? TCPF_FIN : 0);
-    d->resp_len = f->resp_in_flight;
-    st->acks_sent++;
+    __u32 data_end = f->snd_nxt - f->fin_sent;
+    if (!seq_after(data_end, ack)) {
+        f->snd_una = ack;
+        f->resp_in_flight = 0;
+        return 1;
+    }
+    if (cfg->resp_bytes == 0)
+        return 0;
+    __u32 step = ((ack - f->snd_una) / cfg->resp_bytes) * cfg->resp_bytes;
+    if (step == 0)
+        return 0;
+    f->snd_una += step;
     return 1;
 }
 
-// Emit a single-segment fixed response when accumulated request bytes reached
-// cfg->req_bytes and tcp_srv_resp_fits verified MTU, piggybacking FIN when the
-// peer sent FIN or --tcp-close-after is met.
-static __always_inline enum tcp_srv_verdict tcp_srv_emit_resp(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
-                                                              struct tcp_srv_flow *f, const struct tcp_srv_seg *seg,
-                                                              struct tcp_srv_rx rx, struct tcp_srv_decision *d)
+// Retransmit the oldest unacknowledged response [snd_una, snd_una + resp_in_flight)
+// on a duplicate ACK (no new data, no new in-order FIN, and snd_una did not advance),
+// unless the peer advertises a scaled receive window smaller than R.
+static __always_inline enum tcp_srv_verdict tcp_srv_retrans_inflight(const struct tcp_srv_flow *f, const struct tcp_srv_seg *seg,
+                                                                     struct tcp_srv_decision *d)
+{
+    __u32 peer_wnd = (__u32)seg->win << (f->peer_wscale & 15);
+    if (peer_wnd < f->resp_in_flight)
+        return TCP_SRV_DROP;
+    __u32 data_end = f->snd_nxt - f->fin_sent;
+    __u8 piggy_fin = (f->fin_sent && f->snd_una + f->resp_in_flight == data_end) ? TCPF_FIN : 0;
+    d->seq = f->snd_una;
+    d->ack = f->rcv_nxt;
+    d->flags = TCPF_ACK | TCPF_PSH | piggy_fin;
+    d->resp_len = f->resp_in_flight;
+    d->retrans_resp = 1;
+    return TCP_SRV_SEND;
+}
+
+// Stage a single-segment fixed response when accumulated request bytes reached
+// cfg->req_bytes and tcp_srv_resp_fits verified peer MSS and MTU. Flow send
+// state and response counters are committed by tcp_srv_commit_resp only after
+// tcp_srv_build_reply succeeds.
+static __always_inline enum tcp_srv_verdict tcp_srv_emit_resp(const struct tcp_srv_cfg *cfg, const struct tcp_srv_flow *f,
+                                                              const struct tcp_srv_seg *seg, struct tcp_srv_rx rx,
+                                                              struct tcp_srv_decision *d)
 {
     __u16 rlen = cfg->resp_bytes;
     d->seq = f->snd_nxt;
-    f->snd_una = d->seq;
-    f->snd_nxt += rlen;
-    f->resp_in_flight = rlen;
+    d->ack = f->rcv_nxt;
+    d->resp_len = rlen;
+    d->flags = TCPF_ACK | TCPF_PSH;
+    d->new_resp = 1;
+    if ((seg->flags & TCPF_FIN) && rx.fin_in_order) {
+        d->ack += 1;
+        d->flags |= TCPF_FIN;
+        d->resp_peer_fin = 1;
+    } else if (cfg->close_after > 0 && (__u64)f->resps_sent + 1 >= cfg->close_after) {
+        d->flags |= TCPF_FIN;
+        d->resp_close_fin = 1;
+    }
+    return TCP_SRV_SEND;
+}
+
+static __always_inline void tcp_srv_commit_resp(struct tcp_srv_stats *st, struct tcp_srv_flow *f, const struct tcp_srv_decision *d)
+{
+    f->snd_nxt += d->resp_len;
+    f->resp_in_flight = d->resp_len;
     f->resps_sent++;
     f->unacked_segs = 0;
     st->responses_sent++;
-    st->bytes_sent += rlen;
-    d->resp_len = rlen;
-    d->flags = TCPF_ACK | TCPF_PSH;
-    if ((seg->flags & TCPF_FIN) && rx.fin_in_order) {
+    st->bytes_sent += d->resp_len;
+    st->acks_sent++;
+    if (d->resp_peer_fin) {
         f->rcv_nxt += 1;
         f->state = TS_LAST_ACK;
         f->snd_nxt += 1;
         f->fin_sent = 1;
-        d->flags |= TCPF_FIN;
         st->fin_rcvd++;
         st->fin_sent++;
-    } else if (cfg->close_after > 0 && f->resps_sent >= cfg->close_after) {
+    } else if (d->resp_close_fin) {
         f->state = TS_FIN_WAIT;
         f->snd_nxt += 1;
         f->fin_sent = 1;
-        d->flags |= TCPF_FIN;
         st->fin_sent++;
     }
-    d->ack = f->rcv_nxt;
-    st->acks_sent++;
-    return TCP_SRV_SEND;
 }
 
 // Active-close handling after our piggybacked FIN was sent (--tcp-close-after).
@@ -1832,6 +1926,11 @@ static __always_inline enum tcp_srv_verdict tcp_srv_on_fin_wait(struct tcp_srv_s
         }
         // Simultaneous close: peer FIN arrived before our FIN was acked.
         f->state = TS_LAST_ACK;
+        if (f->resp_in_flight != 0) {
+            tcp_srv_ack_now(f, d);
+            st->acks_sent++;
+            return TCP_SRV_SEND;
+        }
         tcp_srv_resend_fin(st, f, d);
         return TCP_SRV_SEND;
     }
@@ -1855,7 +1954,7 @@ static __always_inline enum tcp_srv_verdict tcp_srv_after_data(const struct tcp_
                                                                struct tcp_srv_rx rx, struct tcp_srv_decision *d)
 {
     if (rx.trigger_resp)
-        return tcp_srv_emit_resp(cfg, st, f, seg, rx, d);
+        return tcp_srv_emit_resp(cfg, f, seg, rx, d);
     if (state == TS_FIN_WAIT)
         return tcp_srv_on_fin_wait(st, f, seg, rx, d);
 
@@ -1951,10 +2050,14 @@ static __always_inline enum tcp_srv_verdict tcp_srv_on_ack(const struct tcp_srv_
 
     if (state == TS_TIME_WAIT)
         return tcp_srv_on_time_wait(st, f, seg, d);
-    if (tcp_srv_check_inflight(st, f, seg, d))
-        return TCP_SRV_SEND;
 
+    int ack_advanced = tcp_srv_advance_ack(cfg, f, seg->ack);
     struct tcp_srv_rx rx = tcp_srv_on_data(cfg, st, rep, f, l4_off, seg, state);
+    __u8 new_fin = ((seg->flags & TCPF_FIN) && rx.fin_in_order && (state == TS_ESTABLISHED || state == TS_FIN_WAIT));
+    if (f->resp_in_flight != 0 && !ack_advanced && !rx.new_data && !new_fin && !rx.ooo)
+        return tcp_srv_retrans_inflight(f, seg, d);
+    if (rx.dup_data)
+        st->dup_acks_sent++;
     return tcp_srv_after_data(cfg, st, f, seg, state, rx, d);
 }
 
@@ -1981,8 +2084,8 @@ static __always_inline enum tcp_srv_verdict tcp_srv_decide(const struct tcp_srv_
 // another ISN, LAST_ACK, FIN_WAIT, or TIME_WAIT): avoids a map allocation and
 // keeps updates serialized across CPUs. TIME_WAIT was already counted in
 // st->closed.
-static __always_inline void tcp_srv_recycle(struct tcp_srv_stats *st, struct tcp_srv_flow *f, const struct tcp_srv_seg *seg,
-                                            __u64 now, __u32 iss)
+static __always_inline void tcp_srv_recycle(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st, struct tcp_srv_flow *f,
+                                            const struct tcp_srv_seg *seg, __u64 now, __u32 iss)
 {
     st->recycled++;
     if (f->state != TS_SYN_RCVD && f->state != TS_TIME_WAIT)
@@ -2001,6 +2104,8 @@ static __always_inline void tcp_srv_recycle(struct tcp_srv_stats *st, struct tcp
     f->ts_clock = (__u32)(now / 1000000ULL);
     f->req_bytes = 0;
     f->resps_sent = 0;
+    f->peer_mss = tcp_srv_peer_mss(cfg, seg);
+    f->peer_wscale = tcp_srv_peer_wscale(seg);
     f->bytes_rcvd = 0;
     f->last_ns = now;
 }
@@ -2008,8 +2113,8 @@ static __always_inline void tcp_srv_recycle(struct tcp_srv_stats *st, struct tcp
 // Inserts a new SYN_RCVD flow (BPF_NOEXIST) when the SYN found none, so no
 // lock is held. Sets the SYN-ACK's Timestamps from the new flow's values.
 // Returns 0 when the insert fails.
-static __always_inline int tcp_srv_insert(struct tcp_srv_stats *st, struct tcp_srv_reply *rep, const struct tcp_srv_seg *seg,
-                                          __u64 now, __u32 iss, struct tcp_srv_decision *d)
+static __always_inline int tcp_srv_insert(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st, struct tcp_srv_reply *rep,
+                                          const struct tcp_srv_seg *seg, __u64 now, __u32 iss, struct tcp_srv_decision *d)
 {
     __u8 ts_ok = seg->opt_has_ts;
     __u32 ts_recent = ts_ok ? seg->opt_tsval : 0;
@@ -2024,6 +2129,8 @@ static __always_inline int tcp_srv_insert(struct tcp_srv_stats *st, struct tcp_s
     rep->new_flow.rcv_nxt = seg->seq + 1;
     rep->new_flow.ts_recent = ts_recent;
     rep->new_flow.ts_clock = ts_clock;
+    rep->new_flow.peer_mss = tcp_srv_peer_mss(cfg, seg);
+    rep->new_flow.peer_wscale = tcp_srv_peer_wscale(seg);
     rep->new_flow.last_ns = now;
     long err = bpf_map_update_elem(&tcp_srv_flow_map, &rep->key, &rep->new_flow, BPF_NOEXIST);
     if (err < 0) {
@@ -2039,16 +2146,13 @@ static __always_inline int tcp_srv_insert(struct tcp_srv_stats *st, struct tcp_s
     return 1;
 }
 
-// Sets the reply's Timestamps from f, then releases f's lock: the clock
-// update writes f, so it must come before the unlock.
-static __always_inline void tcp_srv_release(struct tcp_srv_flow *f, __u64 now, struct tcp_srv_decision *d)
+static __always_inline void tcp_srv_set_reply_ts(struct tcp_srv_flow *f, __u64 now, struct tcp_srv_decision *d)
 {
     if (f->ts_ok && !(d->flags & TCPF_RST)) {
         d->ts_ok = 1;
         d->tsval = tcp_srv_ts_clock(f, now);
         d->tsecr = f->ts_recent;
     }
-    tcp_srv_unlock(f);
 }
 
 static __always_inline void tcp_srv_fill_reply(const struct tcp_srv_cfg *cfg, struct tcp_srv_reply *rep,
@@ -2100,6 +2204,32 @@ static __always_inline int tcp_srv_build_reply(struct xdp_md *ctx, struct tcp_sr
     return XDP_TX;
 }
 
+static __always_inline int tcp_srv_send_reply(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
+                                              struct tcp_srv_reply *rep, struct tcp_srv_flow *f, struct tcp_srv_decision *d,
+                                              __u8 tagged, __u64 now)
+{
+    if (f) {
+        tcp_srv_set_reply_ts(f, now, d);
+        if (!d->new_resp) {
+            tcp_srv_unlock(f);
+            f = NULL;
+        }
+    }
+    tcp_srv_fill_reply(cfg, rep, d, tagged);
+    int action = tcp_srv_build_reply(ctx, st, rep);
+    if (action == XDP_TX) {
+        if (f)
+            tcp_srv_commit_resp(st, f, d);
+        else if (d->retrans_resp) {
+            st->resp_retransmits++;
+            st->acks_sent++;
+        }
+    }
+    if (f)
+        tcp_srv_unlock(f);
+    return action;
+}
+
 SEC("xdp")
 int xdp_rx_tcp_server(struct xdp_md *ctx)
 {
@@ -2139,8 +2269,8 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
     if (v == TCP_SRV_NEW_ISN) {
         __u32 iss = bpf_get_prandom_u32();
         if (f)
-            tcp_srv_recycle(st, f, &seg, now, iss);
-        else if (!tcp_srv_insert(st, rep, &seg, now, iss, &d))
+            tcp_srv_recycle(cfg, st, f, &seg, now, iss);
+        else if (!tcp_srv_insert(cfg, st, rep, &seg, now, iss, &d))
             goto drop;
         tcp_srv_synack(st, &d, iss, seg.seq + 1, seg.opt_ws != 0xFF);
         v = TCP_SRV_SEND;
@@ -2157,12 +2287,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
     if (v != TCP_SRV_SEND)
         goto drop;
 
-    if (f) {
-        tcp_srv_release(f, now, &d);
-        f = NULL;
-    }
-    tcp_srv_fill_reply(cfg, rep, &d, env.tagged);
-    return tcp_srv_build_reply(ctx, st, rep);
+    return tcp_srv_send_reply(ctx, cfg, st, rep, f, &d, env.tagged, now);
 
 drop:
     if (f)
