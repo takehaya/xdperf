@@ -329,7 +329,7 @@ struct tcp_srv_key {            // (内側 4-tuple + テナント識別子)。IP
 enum tcp_srv_state { TS_SYN_RCVD = 1, TS_ESTABLISHED, TS_LAST_ACK, TS_FIN_WAIT, TS_TIME_WAIT };
 
 struct tcp_srv_flow {
-    __u32 busy;           // atomic trylock (0=空き、1=処理中または削除済み)
+    __u64 busy;           // 0=空き、1=処理中、(seq << 32) | 2=処理中に RST を受信
     __u8  state;
     __u8  wscale_ok;      // クライアントが SYN で WS を提示した
     __u8  ts_ok;          // クライアントが SYN で RFC 7323 Timestamps を提示した
@@ -346,7 +346,7 @@ struct tcp_srv_flow {
     __u8  resp_wnd_blocked; // 未確認応答を < R の窓へ送出したか、< R の窓で再送を抑止した印
     __u64 bytes_rcvd;
     __u64 last_ns;
-}; // 64B (_Static_assert)
+}; // 72B (_Static_assert)
 
 struct tcp_srv_cfg {
     __u16 vlan_id, mss, mtu, resp_bytes; // SYN-ACK 広告 MSS、トンネル動的クランプ用 MTU、単一セグメント応答長
@@ -369,16 +369,24 @@ struct tcp_srv_stats {  // PERCPU
 `tcp_srv_cfg_map` (ARRAY 1)、`tcp_srv_stats_map` (PERCPU_ARRAY 1)、`tcp_srv_reply_map` (PERCPU_ARRAY 1、応答パラメータ・オプション解析結果・ステージングした統計加算値 `rep->d`・および既存フローのロールバック用スナップショット `rep->new_flow` のスクラッチ)、
 `tcp_srv_resp_map` (ARRAY 1、`--tcp-respond` 用の応答バイト列と事前計算した O(1) プレフィックスチェックサム `csum_prefix[2049]`)。
 
-フローキーは 80 バイト。既定の 262144 エントリでキーが 20 MiB、値が 16 MiB を占める（LRU やハッシュ表の管理領域を除く）。
+フローキーは 80 バイト。既定の 262144 エントリでキーが 20 MiB、値が 18 MiB を占める（LRU やハッシュ表の管理領域を除く）。
 `--tcp-tunnel` では外側 IPv4 / IPv6 の両端を省略せずに格納する。同じ内側 4 タプル、同じ VNI でも、外側のアドレスか VLAN が異なれば別の接続になる。
 VLAN タグの枚数と VID は設定したタグの復元後の値を使う。PCP と外側 UDP ポートは照合しない。
 
 クライアント側 (`tcp_flow_map`) と違い `bpf_spin_lock` は LRU_HASH に置けないため、
 各エントリの `busy` に対する non-blocking な atomic `cmpxchg` trylock で同一フローへの並列更新を防ぐ。
-すでに別の CPU が処理中 (`busy == 1`) のフローへのパケットはスピンせず即 `XDP_DROP` (`busy_drops++`) とし、
-TCP の再送に委ねる。判定中の統計カウンタ増分は `rep->d` にステージングし、応答フレームの組み立て (`tcp_srv_build_reply`、サイズ調整・最大 2 KB の応答ペイロード書き込み・外側ヘッダ更新を含む) が成功した後にのみ (`TCP_SRV_DROP` / `TCP_SRV_DELETE` で応答フレームを組み立てない場合はその場で) `tcp_srv_commit_stats` により `tcp_srv_stats_map` へ反映する。構築失敗時はステージングした増分を破棄して `build_errors++` のみを加算し (統計カウンタが減少することはない)、既存フローの状態を受信前のスナップショット (`rep->new_flow`) へ巻き戻すため、`tcp_srv_send_reply` はフレーム構築完了まで `busy` を保持してから解放する（同一フローのパケットが複数 CPU に散る環境では、このクリティカルセクションの分だけ `busy_drops` の競合窓が広くなる）。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` を `busy_drops++` として数え、
+別の CPU が処理中のフローに届いたパケットは、下記の RST を除き、スピンせず `XDP_DROP` として `busy_drops` に数える。
+データや FIN は再送されるが、単独の ACK と RST は再送されない。
+
+`rcv_nxt` に一致する RST は、シーケンス番号と処理中の印を一度の atomic exchange で `busy` に書き、`rst_rcvd` に数える。
+交換前が 0 なら受信した CPU が、処理中ならロックを持つ CPU が、解放時に削除を担当する。
+通常の解放は `cmpxchg(1, 0)` で行い、RST の印を見つけたら、応答の確定または巻き戻し後の `rcv_nxt` ともう一度照合する。
+一致した場合だけ削除し、削除に成功した確立済みの接続（`LAST_ACK`、`FIN_WAIT` を含む）を `reset_est` に数える。
+処理中のセグメントで受信位置が変わり、番号が一致しなくなった RST は破棄する。
+
+判定中の統計カウンタ増分は `rep->d` にステージングし、応答フレームの組み立て (`tcp_srv_build_reply`、サイズ調整・最大 2 KB の応答ペイロード書き込み・外側ヘッダ更新を含む) が成功した後にのみ (`TCP_SRV_DROP` / `TCP_SRV_DELETE` で応答フレームを組み立てない場合はその場で) `tcp_srv_commit_stats` により `tcp_srv_stats_map` へ反映する。構築失敗時はステージングした増分を破棄して `build_errors++` のみを加算し (統計カウンタが減少することはない)、既存フローの状態を受信前のスナップショット (`rep->new_flow`) へ巻き戻すため、`tcp_srv_send_reply` はフレーム構築完了まで `busy` を保持してから解放する（同一フローのパケットが複数 CPU に散る環境では、このクリティカルセクションの分だけ `busy_drops` の競合窓が広くなる）。新規 SYN は `BPF_NOEXIST` で挿入し `-EEXIST` を `busy_drops++` として数え、
 既存エントリの再利用 (fast recycle) はロックを保持したまま in-place で書き換える。
-削除時は `busy = 1` のまま `bpf_map_delete_elem` する (delete poisoning) ことで、LRU 再利用で上書きされるまでの
+削除時は `busy != 0` のまま `bpf_map_delete_elem` する (delete poisoning) ことで、LRU 再利用で上書きされるまでの
 並行参照 CPU による誤操作を防ぎ、稼働中スイーパも `busy != 0` のエントリをスキップする。
 
 ### 12.4 受信プログラム `xdp_rx_tcp_server`
@@ -509,7 +517,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
   「届いたと主張された量」になる。NIC の RX チェックサムオフロード結果を XDP から読めるようになれば
   (`bpf_xdp_metadata_rx_*` に checksum が入れば) そこで落とす。
 - 同じフローのパケットが複数の CPU で同時に到着した場合は、`busy` の atomic trylock で直列化し、後着の競合パケットは
-  スピンせず `busy_drops` として落として TCP の再送に委ねる。実 NIC では RSS が 4-tuple で同じキューに振るため通常
+  受信位置に一致する RST を除いて `busy_drops` として落とす（12.3 節）。単独の ACK は再送されない。実 NIC では RSS が 4-tuple で同じキューに振るため通常
   `busy_drops` は 0 になる。RSS が効かない環境や veth で複数キューに散る場合に `busy_drops` が増えれば送信キュー配置を見直す。
 - LRU による追い出し (テーブル満杯) は検出できないので、表示上の active には残る。`table_full` が 0 でなければ
   `--tcp-max-conns` を増やす。

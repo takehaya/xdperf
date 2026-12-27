@@ -12,8 +12,8 @@
 // and ID, outer endpoints and VLANs. Stale entries are evicted by
 // the LRU or recycled by a new SYN from the same peer. Concurrent packets for
 // the same flow across multiple RX queues are serialized by a non-blocking
-// per-flow atomic trylock (busy): a colliding packet is dropped (busy_drops++)
-// rather than spinning in NAPI, letting TCP retransmission recover cleanly.
+// per-flow atomic trylock (busy). A matching RST is handed to the owner
+// because it will not be retransmitted. Other collisions count as busy_drops.
 // With --tcp-tunnel enabled, symmetric outer envelopes (QinQ, VXLAN, GENEVE,
 // GTP-U, GRE v0 with optional key, IPIP/SIT, single-label MPLS) are parsed and rewritten
 // in place; asymmetric tunnels (SRv6, GRE with C/R/S, GTP-U ext, multi-MPLS)
@@ -70,7 +70,7 @@ struct tcp_srv_key {
 _Static_assert(sizeof(struct tcp_srv_key) == 80, "tcp_srv_key size");
 
 struct tcp_srv_flow {
-    __u32 busy; // atomic trylock: 0 = idle, 1 = held (kept 1 on delete)
+    __u64 busy; // 0 = idle, 1 = held, (seq << 32) | 2 = held with pending RST
     __u8 state;
     __u8 wscale_ok;        // peer offered window scaling in its SYN
     __u8 ts_ok;            // peer offered RFC 7323 Timestamps in its SYN
@@ -91,17 +91,11 @@ struct tcp_srv_flow {
     __u64 bytes_rcvd;
     __u64 last_ns;
 };
-_Static_assert(sizeof(struct tcp_srv_flow) == 64, "tcp_srv_flow size");
+_Static_assert(sizeof(struct tcp_srv_flow) == 72, "tcp_srv_flow size");
 
 static __always_inline int tcp_srv_trylock(struct tcp_srv_flow *f)
 {
     return __sync_val_compare_and_swap(&f->busy, 0, 1) == 0;
-}
-
-static __always_inline void tcp_srv_unlock(struct tcp_srv_flow *f)
-{
-    // BPF_XCHG provides full barrier semantics on all architectures (including ARM64).
-    (void)__sync_lock_test_and_set(&f->busy, 0);
 }
 
 static __always_inline __u32 tcp_srv_ts_clock(struct tcp_srv_flow *f, __u64 now)
@@ -2347,7 +2341,7 @@ static __always_inline enum tcp_srv_verdict tcp_srv_decide(const struct tcp_srv_
     return v;
 }
 
-// Fast recycle in place while holding f->busy == 1 (a SYN_RCVD flow with
+// Fast recycle in place while holding f->busy (a SYN_RCVD flow with
 // another ISN, LAST_ACK, FIN_WAIT, or TIME_WAIT): avoids a map allocation and
 // keeps updates serialized across CPUs. TIME_WAIT was already counted in
 // st->closed.
@@ -2525,6 +2519,57 @@ __noinline int tcp_srv_build_reply(struct xdp_md *ctx)
     return 0;
 }
 
+static __always_inline __u64 tcp_srv_pending_rst(__u32 seq)
+{
+    return ((__u64)seq << 32) | 2;
+}
+
+// A reset races with the owner's release, never with an unlocked delete.
+// If the owner advanced rcv_nxt or rolled back a reply, discard the stale
+// request only if a newer matching request has not taken its place.
+static __always_inline void tcp_srv_release(struct tcp_srv_flow *f, struct tcp_srv_stats *st, const struct tcp_srv_key *key)
+{
+    __u64 pending = __sync_val_compare_and_swap(&f->busy, 1, 0);
+    if (pending == 1 || pending == 0)
+        return;
+    __u64 want = tcp_srv_pending_rst(f->rcv_nxt);
+    if (pending != want) {
+        __u64 current = __sync_val_compare_and_swap(&f->busy, pending, 0);
+        if (current == pending)
+            return;
+        if (current != want)
+            goto unlock;
+    }
+    __u8 state = f->state;
+    long err = bpf_map_delete_elem(&tcp_srv_flow_map, key);
+    if (err == 0) {
+        if (state != TS_SYN_RCVD && state != TS_TIME_WAIT)
+            st->reset_est++;
+        return;
+    }
+    if (err == -ENOENT)
+        return;
+unlock:
+    (void)__sync_lock_test_and_set(&f->busy, 0);
+}
+
+// Publish the sequence and claim an idle entry in one atomic operation.
+// Exactly one CPU owns the release, even if the previous owner just left.
+static __always_inline int tcp_srv_acquire(struct tcp_srv_flow *f, const struct tcp_srv_seg *seg, struct tcp_srv_stats *st,
+                                           const struct tcp_srv_key *key)
+{
+    if ((seg->flags & TCPF_RST) && seg->seq == f->rcv_nxt) {
+        st->rst_rcvd++;
+        if (__sync_lock_test_and_set(&f->busy, tcp_srv_pending_rst(seg->seq)) == 0)
+            tcp_srv_release(f, st, key);
+        return 0;
+    }
+    if (tcp_srv_trylock(f))
+        return 1;
+    st->busy_drops++;
+    return 0;
+}
+
 static __always_inline int tcp_srv_send_reply(struct xdp_md *ctx, const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
                                               struct tcp_srv_reply *rep, struct tcp_srv_flow *f, struct tcp_srv_decision *d,
                                               __u8 tagged, __u64 now)
@@ -2535,14 +2580,15 @@ static __always_inline int tcp_srv_send_reply(struct xdp_md *ctx, const struct t
     if (tcp_srv_build_reply(ctx) < 0) {
         st->build_errors++;
         if (f) {
-            __builtin_memcpy((__u8 *)f + 4, (__u8 *)&rep->new_flow + 4, sizeof(*f) - 4);
-            tcp_srv_unlock(f);
+            // Preserve a reset published while the reply was being built.
+            __builtin_memcpy(&f->state, &rep->new_flow.state, sizeof(*f) - sizeof(f->busy));
+            tcp_srv_release(f, st, &rep->key);
         }
         return XDP_DROP;
     }
     tcp_srv_flush_stats(rep);
     if (f)
-        tcp_srv_unlock(f);
+        tcp_srv_release(f, st, &rep->key);
     return XDP_TX;
 }
 
@@ -2582,10 +2628,8 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
     __u64 now = bpf_ktime_get_ns();
     struct tcp_srv_flow *f = bpf_map_lookup_elem(&tcp_srv_flow_map, &rep->key);
     if (f) {
-        if (!tcp_srv_trylock(f)) {
-            st->busy_drops++;
+        if (!tcp_srv_acquire(f, &seg, st, &rep->key))
             return XDP_DROP;
-        }
         rep->new_flow = *f;
     }
 
@@ -2611,7 +2655,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
         else if (err < 0 && err != -ENOENT)
             goto drop; // entry still in map: release lock
         tcp_srv_flush_stats(rep);
-        // Leave f->busy = 1 (delete poisoning) until LRU reuse overwrites the slot.
+        // Leave f->busy set (delete poisoning) until LRU reuse overwrites the slot.
         return XDP_DROP;
     }
     if (v != TCP_SRV_SEND)
@@ -2622,7 +2666,7 @@ int xdp_rx_tcp_server(struct xdp_md *ctx)
 drop:
     tcp_srv_flush_stats(rep);
     if (f)
-        tcp_srv_unlock(f);
+        tcp_srv_release(f, st, &rep->key);
     return XDP_DROP;
 }
 

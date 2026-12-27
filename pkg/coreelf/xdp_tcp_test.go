@@ -1634,12 +1634,12 @@ func TestTcpServerTrylockDropsBusyFlow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// DATA, SYN, FIN, and RST must all drop with busy_drops++ without touching state.
+	// DATA, SYN, FIN, and an off-sequence RST leave the owner undisturbed.
 	for _, s := range []seg{
 		toServer(false, 101, iss+1, tcpACK|tcpPSH, 500),
 		toServer(false, 9000, 0, tcpSYN, 0),
 		toServer(false, 101, iss+1, tcpFIN|tcpACK, 0),
-		toServer(false, 101, 0, tcpRST, 0),
+		toServer(false, 102, 0, tcpRST, 0),
 	} {
 		if ret, _ := srvRun(t, objs, s); ret != xdpDrop {
 			t.Fatalf("busy flow flags %#x: ret %d, want XDP_DROP", s.flags, ret)
@@ -6362,5 +6362,34 @@ func TestTcpServerVLANsSeparateSameVNI(t *testing.T) {
 	}
 	if st := srvStats(t, objs); st.Recycled != 0 || st.SynackSent != 2 {
 		t.Fatalf("want two independent half-open connections: %+v", st)
+	}
+}
+
+func TestTcpServerBusyRST(t *testing.T) {
+	objs := sharedTCPServerObjs(t)
+	setupServer(t, objs, false, 1, false)
+	handshake(t, objs, false)
+	k := srvKey(false)
+	for _, seq := range []uint32{101, 0, math.MaxUint32} {
+		f, ok := srvFlow(t, objs, false)
+		if !ok {
+			t.Fatal("missing established flow")
+		}
+		f.Busy, f.RcvNxt = 1, seq
+		if err := objs.TcpSrvFlowMap.Put(&k, &f); err != nil {
+			t.Fatal(err)
+		}
+		if ret, _ := srvRun(t, objs, toServer(false, seq, 0, tcpRST, 0)); ret != xdpDrop {
+			t.Fatalf("contended RST: ret %d", ret)
+		}
+		got, ok := srvFlow(t, objs, false)
+		// The owner must receive the complete sequence number, including
+		// zero, and retain exclusive access until it commits or rolls back.
+		if !ok || uint64(got.Busy) != uint64(seq)<<32|2 || got.RcvNxt != seq || got.State != tsEstablished {
+			t.Fatalf("no reset handed to owner for seq %d: %+v", seq, got)
+		}
+	}
+	if st := srvStats(t, objs); st.RstRcvd != 3 || st.ResetEst != 0 || st.BusyDrops != 0 {
+		t.Fatalf("count receipt now and retirement only on delete: %+v", st)
 	}
 }

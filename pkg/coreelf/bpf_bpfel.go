@@ -301,7 +301,7 @@ type BpfTcpSrvCfg struct {
 
 type BpfTcpSrvFlow struct {
 	_              structs.HostLayout
-	Busy           uint32
+	Busy           uint64
 	State          uint8
 	WscaleOk       uint8
 	TsOk           uint8
@@ -319,6 +319,7 @@ type BpfTcpSrvFlow struct {
 	PeerMss        uint16
 	PeerWscale     uint8
 	RespWndBlocked uint8
+	_              [4]byte
 	BytesRcvd      uint64
 	LastNs         uint64
 }
