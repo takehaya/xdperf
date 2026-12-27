@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -365,7 +366,7 @@ func TestResolveTCPServerRespond(t *testing.T) {
 			name:       "missing file",
 			mtu:        1500,
 			cfg:        Config{TCPListen: ":5201", TCPRespond: fmt.Sprintf("64:%d", len(validPayload)), TCPRespondFile: missingFile},
-			wantErrSub: "read --tcp-respond-file",
+			wantErrSub: "stat --tcp-respond-file",
 		},
 		{
 			name:       "file shorter than R",
@@ -411,4 +412,139 @@ func TestResolveTCPServerRespond(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResolveTCPServerRespondFileChecks(t *testing.T) {
+	dir := t.TempDir()
+	const rLen = 16
+	spec := fmt.Sprintf("64:%d", rLen)
+	validBytes := []byte("0123456789abcdef")
+
+	validFile := filepath.Join(dir, "valid.bin")
+	if err := os.WriteFile(validFile, validBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	symValid := filepath.Join(dir, "sym-valid.bin")
+	if err := os.Symlink(validFile, symValid); err != nil {
+		t.Fatal(err)
+	}
+	missingFile := filepath.Join(dir, "no-such-file.bin")
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	if err := unix.Mkfifo(fifoPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("missing_file_fails_stat", func(t *testing.T) {
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":5201", TCPRespond: spec, TCPRespondFile: missingFile})
+		if !strings.Contains(r.err, "stat --tcp-respond-file") {
+			t.Fatalf("error = %q, want stat failure", r.err)
+		}
+	})
+
+	t.Run("char_device_rejected_as_not_regular", func(t *testing.T) {
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":5201", TCPRespond: spec, TCPRespondFile: "/dev/null"})
+		if !strings.Contains(r.err, "not a regular file") {
+			t.Fatalf("error = %q, want not a regular file", r.err)
+		}
+	})
+
+	t.Run("directory_rejected_as_not_regular", func(t *testing.T) {
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":5201", TCPRespond: spec, TCPRespondFile: subDir})
+		if !strings.Contains(r.err, "not a regular file") {
+			t.Fatalf("error = %q, want not a regular file", r.err)
+		}
+	})
+
+	t.Run("fifo_rejected_without_blocking", func(t *testing.T) {
+		done := make(chan resolvedListen, 1)
+		t.Cleanup(func() {
+			// Unblock any reader that opened the FIFO without os.Stat first.
+			if fd, err := unix.Open(fifoPath, unix.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
+				_ = unix.Close(fd)
+			}
+		})
+		go func() {
+			done <- resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":5201", TCPRespond: spec, TCPRespondFile: fifoPath})
+		}()
+		select {
+		case r := <-done:
+			if !strings.Contains(r.err, "not a regular file") {
+				t.Fatalf("error = %q, want not a regular file", r.err)
+			}
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("resolveTCPServerRespond blocked opening FIFO instead of checking os.Stat first")
+		}
+	})
+
+	t.Run("symlink_to_regular_file_succeeds", func(t *testing.T) {
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":5201", TCPRespond: spec, TCPRespondFile: symValid})
+		if r.err != "" || !bytes.Equal(r.l.respPayload, validBytes) {
+			t.Fatalf("err=%q payload=%q", r.err, r.l.respPayload)
+		}
+	})
+}
+
+func TestResolveTCPServerRespondTunnelWarning(t *testing.T) {
+	// On MTU 1500 with inner IPv4 (20B IP + 20B TCP + 12B TS = 52B), worst-case
+	// enabled tunnel overheads are: QinQ 4B, MPLS 8B, IPIP 44B, GTP-U 60B,
+	// GRE 66B, VXLAN 78B, GENEVE 142B.
+	t.Run("fits_every_tunnel_kind_no_warning", func(t *testing.T) {
+		// 52 + 1306 + 142 == 1500 -> fits all kinds, 0 warnings.
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{
+			TCPListen: ":5201", TCPTunnel: true, TCPRespond: "64:1306",
+		})
+		if r.err != "" {
+			t.Fatalf("unexpected error: %s", r.err)
+		}
+		if len(r.logs) != 0 {
+			t.Fatalf("expected no warning when R=1306 fits largest tunnel overhead, got %+v", r.logs)
+		}
+	})
+
+	t.Run("exceeds_geneve_only_warns_naming_geneve", func(t *testing.T) {
+		// 52 + 1350 = 1402 -> 98B headroom (< 142B GENEVE, >= 78B VXLAN).
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{
+			TCPListen: ":5201", TCPTunnel: true, TCPRespond: "64:1350",
+		})
+		if r.err != "" {
+			t.Fatalf("must warn, not fail: err=%s", r.err)
+		}
+		if len(r.logs) != 1 || r.logs[0].Level != zapcore.WarnLevel {
+			t.Fatalf("logs = %+v, want 1 warning", r.logs)
+		}
+		ctxMap := r.logs[0].ContextMap()
+		raw := fmt.Sprint(r.logs[0].Message, ctxMap)
+		if !strings.Contains(raw, "GENEVE") || strings.Contains(raw, "VXLAN") {
+			t.Fatalf("warning %s should name GENEVE and not VXLAN", raw)
+		}
+	})
+
+	t.Run("exceeds_multiple_tunnels_warns_naming_all_exceeding_kinds", func(t *testing.T) {
+		// 52 + 1400 = 1452 -> 48B headroom: exceeds GTP-U(60), GRE(66), VXLAN(78), GENEVE(142);
+		// fits QinQ(4), MPLS(8), IPIP(44).
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{
+			TCPListen: ":5201", TCPTunnel: true, TCPRespond: "64:1400",
+		})
+		if r.err != "" {
+			t.Fatalf("must warn, not fail: err=%s", r.err)
+		}
+		if len(r.logs) != 1 || r.logs[0].Level != zapcore.WarnLevel {
+			t.Fatalf("logs = %+v, want 1 warning", r.logs)
+		}
+		raw := fmt.Sprint(r.logs[0].Message, r.logs[0].ContextMap())
+		for _, wantKind := range []string{"GTP-U", "GRE", "VXLAN", "GENEVE"} {
+			if !strings.Contains(raw, wantKind) {
+				t.Errorf("warning %s missing exceeding kind %q", raw, wantKind)
+			}
+		}
+		for _, fitKind := range []string{"QinQ", "MPLS", "IPIP"} {
+			if strings.Contains(raw, fitKind) {
+				t.Errorf("warning %s named fitting kind %q", raw, fitKind)
+			}
+		}
+	})
 }

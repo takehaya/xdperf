@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -246,9 +247,82 @@ func (x *Xdperf) effectiveTCPServerMSS(l *tcpListen) int {
 	return eff
 }
 
+// tcpTunnelKindMaxOverhead lists the largest L3-MTU overhead (bytes beyond the
+// inner IP + 20B TCP + 12B Timestamps headers) accepted by xdp_rx_tcp_server
+// for each symmetric tunnel kind when --tcp-tunnel is enabled.
+var tcpTunnelKindMaxOverhead = [...]struct {
+	name        string
+	maxOverhead int
+}{
+	{"QinQ", 4},     // 2nd outer 802.1Q tag
+	{"MPLS", 8},     // outer QinQ(4) + single MPLS label(4)
+	{"IPIP", 44},    // outer QinQ(4) + outer IPv6(40)
+	{"GTP-U", 60},   // outer QinQ(4) + outer IPv6(40) + UDP(8) + GTP-U(8)
+	{"GRE", 66},     // outer QinQ(4) + outer IPv6(40) + GRE(4) + inner Eth+802.1Q(18)
+	{"VXLAN", 78},   // outer QinQ(4) + outer IPv6(40) + UDP(8) + VXLAN(8) + inner Eth+802.1Q(18)
+	{"GENEVE", 142}, // outer QinQ(4) + outer IPv6(40) + UDP(8) + GENEVE(8+64) + inner Eth+802.1Q(18)
+}
+
+func loadTCPRespondFile(path, spec string, respBytes uint16) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat --tcp-respond-file %q: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("--tcp-respond-file %q is not a regular file (mode %s)", path, fi.Mode().Type())
+	}
+	if fi.Size() != int64(respBytes) {
+		return nil, fmt.Errorf("--tcp-respond-file %q has size %d bytes, want exact R=%d from --tcp-respond %s",
+			path, fi.Size(), respBytes, spec)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open --tcp-respond-file %q: %w", path, err)
+	}
+	defer f.Close()
+	if ffi, err := f.Stat(); err != nil {
+		return nil, fmt.Errorf("stat opened --tcp-respond-file %q: %w", path, err)
+	} else if !ffi.Mode().IsRegular() {
+		return nil, fmt.Errorf("--tcp-respond-file %q is not a regular file (mode %s)", path, ffi.Mode().Type())
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, int64(respBytes)+1))
+	if err != nil {
+		return nil, fmt.Errorf("read --tcp-respond-file %q: %w", path, err)
+	}
+	if len(raw) != int(respBytes) {
+		return nil, fmt.Errorf("--tcp-respond-file %q read %d bytes, want exact R=%d from --tcp-respond %s",
+			path, len(raw), respBytes, spec)
+	}
+	return raw, nil
+}
+
+func (x *Xdperf) warnTCPTunnelRespondMTU(l *tcpListen) {
+	if !x.cfg.TCPTunnel || x.Device == nil || x.Device.MTU <= 0 {
+		return
+	}
+	ipLen := 20
+	if l.ipVersion == 6 {
+		ipLen = 40
+	}
+	base := ipLen + tcpHeaderLen + tcpTSOptLen + int(l.respBytes)
+	var kinds []string
+	for _, tk := range tcpTunnelKindMaxOverhead {
+		if base+tk.maxOverhead > x.Device.MTU {
+			kinds = append(kinds, tk.name)
+		}
+	}
+	if len(kinds) > 0 {
+		x.Logger.Warn("response size with tunnel headers and Timestamps may exceed device MTU",
+			zap.Uint16("resp_bytes", l.respBytes),
+			zap.Int("mtu", x.Device.MTU),
+			zap.Strings("tunnel_kinds", kinds),
+		)
+	}
+}
+
 // resolveTCPServerRespond validates --tcp-respond against the resolved MSS
-// (reserving 12 bytes for RFC 7323 Timestamps) and loads any
-// --tcp-respond-file payload into l.
+// (reserving 12 bytes for RFC 7323 Timestamps), warns when tunnel encapsulation
+// overhead could exceed MTU, and loads any --tcp-respond-file payload into l.
 func (x *Xdperf) resolveTCPServerRespond(l *tcpListen) error {
 	reqBytes, respBytes, err := ParseTCPRespond(x.cfg.TCPRespond, x.cfg.TCPCloseAfter, x.cfg.TCPRespondFile)
 	if err != nil {
@@ -268,18 +342,14 @@ func (x *Xdperf) resolveTCPServerRespond(l *tcpListen) error {
 	l.reqBytes = reqBytes
 	l.respBytes = respBytes
 	l.closeAfter = uint32(x.cfg.TCPCloseAfter)
-	if x.cfg.TCPRespondFile == "" {
-		return nil
+	if x.cfg.TCPRespondFile != "" {
+		raw, err := loadTCPRespondFile(x.cfg.TCPRespondFile, x.cfg.TCPRespond, respBytes)
+		if err != nil {
+			return err
+		}
+		l.respPayload = raw
 	}
-	raw, err := os.ReadFile(x.cfg.TCPRespondFile)
-	if err != nil {
-		return fmt.Errorf("read --tcp-respond-file %q: %w", x.cfg.TCPRespondFile, err)
-	}
-	if len(raw) != int(respBytes) {
-		return fmt.Errorf("--tcp-respond-file %q has %d bytes, want exact R=%d from --tcp-respond %s",
-			x.cfg.TCPRespondFile, len(raw), respBytes, x.cfg.TCPRespond)
-	}
-	l.respPayload = raw
+	x.warnTCPTunnelRespondMTU(l)
 	return nil
 }
 
