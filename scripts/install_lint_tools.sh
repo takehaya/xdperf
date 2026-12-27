@@ -66,8 +66,7 @@ install_tool "golangci-lint" "go install github.com/golangci/golangci-lint/v2/cm
 # cccc (complexity limits in cccc.toml), pinned with its sha256
 "${SCRIPT_DIR}/install_cccc.sh"
 
-# taplo (TOML linter)
-install_tool "taplo" "curl -fsSL https://github.com/tamasfe/taplo/releases/latest/download/taplo-linux-x86_64.gz | gzip -d - | install -m 755 /dev/stdin ~/.local/bin/taplo"
+"${SCRIPT_DIR}/install_taplo.sh"
 
 echo ""
 echo "✅ All lint tools have been installed successfully!"

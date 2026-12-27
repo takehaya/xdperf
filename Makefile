@@ -114,12 +114,24 @@ lint: ## Run lefthook, fmt and lint for this project.
 # the lefthook step itself fail and a local make lint-ci report fixer edits
 # (lefthook defaults to fail_on_changes: never); --no-stage-fixed is needed
 # because lint-ci is not a commit, so lefthook must not stash unstaged changes.
+# Deleting Go files can leave unused code, so force the package-wide check
+# when no surviving Go path triggers it in the regular run. Check the command
+# name first because lefthook silently accepts an unknown --command.
 .PHONY: lint-ci
 lint-ci: ## Run lefthook for CI
 	FILES="$$(git diff --name-only --diff-filter=d "$(DIFF_FROM_BRANCH_NAME)" HEAD)" && \
 	if [ -n "$$FILES" ]; then \
 		git diff --name-only -z --diff-filter=d "$(DIFF_FROM_BRANCH_NAME)" HEAD \
 			| lefthook run pre-commit --files-from-stdin --fail-on-changes --no-stage-fixed; \
+	fi
+	if ! git diff --quiet --diff-filter=D "$(DIFF_FROM_BRANCH_NAME)" HEAD -- '*.go' && \
+		git diff --quiet --diff-filter=d "$(DIFF_FROM_BRANCH_NAME)" HEAD -- '*.go'; then \
+		go_lint=golangci-lint; \
+		lefthook dump --format json | jq -e --arg name "$$go_lint" '.["pre-commit"].commands[$$name]' >/dev/null || { \
+			echo "lint-ci: missing pre-commit command '$$go_lint' in lefthook.yaml" >&2; \
+			exit 1; \
+		}; \
+		lefthook run pre-commit --command "$$go_lint" --force --fail-on-changes --no-stage-fixed; \
 	fi
 
 .PHONY: nilaway
