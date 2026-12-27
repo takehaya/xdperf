@@ -50,13 +50,19 @@ func ParseXDPMode(s string) (XDPMode, error) {
 }
 
 // attachXDP attaches prog to dev according to cfg.XDPMode.
+func (x *Xdperf) attachXDP(prog *ebpf.Program, dev *net.Interface) (link.Link, error) {
+	l, _, err := x.attachXDPWithMode(prog, dev)
+	return l, err
+}
+
+// attachXDPWithMode returns the mode used for the successful attempt.
 // In auto mode it first attaches with no mode flag (the kernel picks native
 // when the driver supports it) and retries in generic mode when that fails,
 // e.g. on veth interfaces where the native attach can be rejected.
-func (x *Xdperf) attachXDP(prog *ebpf.Program, dev *net.Interface) (link.Link, error) {
+func (x *Xdperf) attachXDPWithMode(prog *ebpf.Program, dev *net.Interface) (link.Link, XDPMode, error) {
 	mode, err := ParseXDPMode(x.cfg.XDPMode)
 	if err != nil {
-		return nil, err
+		return nil, mode, err
 	}
 	opts := link.XDPOptions{
 		Program:   prog,
@@ -78,13 +84,13 @@ func (x *Xdperf) attachXDP(prog *ebpf.Program, dev *net.Interface) (link.Link, e
 		if x.cfg.Sender && x.Device != nil && dev.Index == x.Device.Index {
 			if err := checkLiveFrameTXSupport(dev); err != nil {
 				_ = l.Close()
-				return nil, err
+				return nil, mode, err
 			}
 		}
-		return l, nil
+		return l, mode, nil
 	}
 	if mode != XDPModeAuto {
-		return nil, fmt.Errorf("failed to attach XDP program in %s mode: %w", mode, err)
+		return nil, mode, fmt.Errorf("failed to attach XDP program in %s mode: %w", mode, err)
 	}
 
 	// The first attempt ran with no mode flag (kernel-preferred, usually
@@ -93,18 +99,18 @@ func (x *Xdperf) attachXDP(prog *ebpf.Program, dev *net.Interface) (link.Link, e
 	opts.Flags = link.XDPGenericMode
 	l, err = link.AttachXDP(opts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to attach XDP program in both default and generic mode: %w", errors.Join(defaultErr, err))
+		return nil, mode, fmt.Errorf("failed to attach XDP program in both default and generic mode: %w", errors.Join(defaultErr, err))
 	}
 	if x.cfg.Sender && x.Device != nil && dev.Index == x.Device.Index {
 		if err := checkLiveFrameTXSupport(dev); err != nil {
 			_ = l.Close()
-			return nil, err
+			return nil, mode, err
 		}
 	}
 	x.Logger.Warn("default XDP attach failed; fell back to generic (SKB) mode with much lower performance",
 		zap.String("device", dev.Name),
 		zap.NamedError("default_attach_error", defaultErr))
-	return l, nil
+	return l, XDPModeGeneric, nil
 }
 
 // checkLiveFrameTXSupport verifies that dev supports the ndo_xdp_xmit path

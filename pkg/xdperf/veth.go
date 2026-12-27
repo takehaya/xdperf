@@ -27,12 +27,16 @@ func warnVethQueues(logger *zap.Logger, dev string, workers int) {
 		zap.String("device", dev), zap.Int("workers", workers), zap.Int("queues", queues))
 }
 
+func isVeth(link netlink.Link) bool {
+	return link != nil && link.Type() == "veth"
+}
+
 // vethRxQueues returns the number of rx queues in use on dev and whether dev
 // is a veth. IFLA_NUM_RX_QUEUES is the allocated maximum (nr_cpu_ids for a
 // default veth); the queues in use are the rx-* entries in sysfs.
 func vethRxQueues(dev string) (int, bool) {
 	link, err := netlink.LinkByName(dev)
-	if err != nil || link.Type() != "veth" {
+	if err != nil || !isVeth(link) {
 		return 0, false
 	}
 	entries, err := os.ReadDir(filepath.Join("/sys/class/net", dev, "queues"))

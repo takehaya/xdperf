@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/takehaya/xdperf/pkg/probe"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"go.uber.org/zap"
@@ -486,6 +487,56 @@ func TestResolveTCPServerRespondFileChecks(t *testing.T) {
 			t.Fatalf("err=%q payload=%q", r.err, r.l.respPayload)
 		}
 	})
+}
+
+func TestTCPRespondTailroomWarning(t *testing.T) {
+	nic := &netlink.Device{}
+	veth := &netlink.Veth{}
+	driver := &netlink.Device{}
+	driver.Xdp = &netlink.LinkXdp{Attached: true, AttachMode: uint32(probe.XDPAttachModeDriver)}
+	skb := &netlink.Device{}
+	skb.Xdp = &netlink.LinkXdp{Attached: true, AttachMode: uint32(probe.XDPAttachModeSKB)}
+
+	for _, tc := range []struct {
+		name      string
+		respBytes uint16
+		mode      XDPMode
+		dev       netlink.Link
+		wantPath  string
+		wantLimit string
+	}{
+		{"disabled", 0, XDPModeGeneric, veth, "", ""},
+		{"below margin", 63, XDPModeGeneric, nic, "", ""},
+		{"at margin", 64, XDPModeNative, veth, "", ""},
+		{"just above margin", 65, XDPModeNative, veth, "veth", "1 B"},
+		{"native NIC", 521, XDPModeNative, nic, "", ""},
+		{"generic NIC", 521, XDPModeGeneric, nic, "generic XDP", "457 B"},
+		{"generic veth", 521, XDPModeGeneric, veth, "veth in generic XDP mode", "457 B"},
+		{"auto veth", 1000, XDPModeAuto, veth, "veth", "936 B"},
+		{"auto driver", 521, XDPModeAuto, driver, "", ""},
+		{"auto generic", 521, XDPModeAuto, skb, "generic XDP", "457 B"},
+		{"auto unknown", 521, XDPModeAuto, nic, "", ""},
+		{"auto lookup failed", 521, XDPModeAuto, nil, "", ""},
+		{"generic retry lookup failed", 521, XDPModeGeneric, nil, "generic XDP", "457 B"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tcpRespondTailroomWarning(tc.respBytes, tc.mode, tc.dev)
+			if tc.wantPath == "" {
+				if got != "" {
+					t.Errorf("unexpected warning: %s", got)
+				}
+				return
+			}
+			for _, want := range []string{
+				"--tcp-respond", tc.wantPath, "tailroom", "last request segment", "less than " + tc.wantLimit,
+				"build_errors", "no response", "Keep R", "native XDP on a physical NIC", "docs/cli.md",
+			} {
+				if !strings.Contains(got, want) {
+					t.Errorf("warning %q missing %q", got, want)
+				}
+			}
+		})
+	}
 }
 
 func TestResolveTCPServerRespondTunnelWarning(t *testing.T) {
