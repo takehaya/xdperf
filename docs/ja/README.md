@@ -9,7 +9,7 @@ XDPerf は XDP（eXpress Data Path）からパケットを送信するトラフ�
 WebAssembly プラグインで、UDP パケットの送信やトンネル経由の送信のほか、実際に TCP 接続を確立してデータを送信するフローも指定できます。
 
 [インストール](#インストール)
-[CLI リファレンス（英語）](../cli.md)
+[CLI リファレンス](cli.md)
 
 </div>
 
@@ -67,7 +67,7 @@ sudo xdperf run --device eth0 --duration 30s --pps 100k --parallelism 4
 sudo xdperf run --device eth0 --send=false --recv
 ```
 
-オプションの一覧は [CLI リファレンス（英語）](../cli.md) を参照してください。
+オプションの一覧は [CLI リファレンス](cli.md) を参照してください。
 プラグインの作り方は [プラグイン開発ガイド（英語）](../../plugins/README.md) を参照してください。
 
 <div class="docs-home">
@@ -76,7 +76,7 @@ sudo xdperf run --device eth0 --send=false --recv
 
 ### 使い方
 
-- [CLI リファレンス（英語）](../cli.md)
+- [CLI リファレンス](cli.md)
 - [TCP ストリームの送信](tcp_stream.md)
 - [パケットと TCP フローの混合送信](mixed_variants.md)
 - [OTLP によるメトリクスの送信](otlp_metrics.md)

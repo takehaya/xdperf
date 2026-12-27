@@ -2,7 +2,7 @@
 
 パケットだけを送信する場合（TCP フローを含まない実行）に、送信時刻をどう制御するかを説明する。
 測定手順は [測定ガイド](tx_schedule_measurement.md) に記載している。
-使い方については [CLI の `--pps`](../cli.md#--pps) と [プラグインの Departure times](../../plugins/README.md#departure-times) を参照する。
+使い方については [CLI の `--pps`](cli.md#--pps) と [プラグインの Departure times](../../plugins/README.md#departure-times) を参照する。
 
 ## 背景
 
