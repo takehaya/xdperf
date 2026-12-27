@@ -44,4 +44,36 @@
         switcher.append(item);
     }
     buttons.prepend(switcher);
+
+    // mdBook writes the labels of its menu bar, navigation and search box in
+    // English. Give the Japanese book Japanese ones.
+    if (docsBook.lang !== 'ja') {
+        return;
+    }
+    const JA_LABELS = {
+        'Toggle Table of Contents': '目次の表示を切り替える',
+        'Table of contents': '目次',
+        'Change theme': 'テーマを変える',
+        'Themes': 'テーマ',
+        'Search. (Shortkey: s)': '検索する（ショートカットキーは s）',
+        'Toggle Searchbar': '検索欄の表示を切り替える',
+        'Print this book': 'このドキュメントを印刷する',
+        'Git repository': 'GitHub のリポジトリ',
+        'Page navigation': 'ページの移動',
+        'Previous chapter': '前のページ',
+        'Next chapter': '次のページ',
+        'Copy to clipboard': 'クリップボードにコピーする',
+    };
+    for (const el of document.querySelectorAll('[title], [aria-label]')) {
+        for (const attr of ['title', 'aria-label']) {
+            const label = JA_LABELS[el.getAttribute(attr)];
+            if (label) {
+                el.setAttribute(attr, label);
+            }
+        }
+    }
+    const searchbar = document.getElementById('searchbar');
+    if (searchbar) {
+        searchbar.placeholder = 'このドキュメントを検索';
+    }
 })();

@@ -425,10 +425,11 @@ class TestOutlines(unittest.TestCase):
         self.assertEqual(books["ja"].title, "XDPerf ドキュメント")
         self.assertEqual(books["en"].title, "XDPerf documentation")
         pages = {lang: {p.repo_path: p for p in book.pages()} for lang, book in books.items()}
-        # The English CLI reference keeps its path in docs/ and is in both books.
-        for lang in outline.LANGS:
-            self.assertEqual(pages[lang]["docs/cli.md"].staged_path, "cli.md")
-            self.assertTrue(pages[lang]["docs/cli.md"].exists)
+        # The English CLI reference keeps its path in docs/; the Japanese one
+        # is in docs/ja/. Both are cli.md in their books.
+        for lang, path in (("en", "docs/cli.md"), ("ja", "docs/ja/cli.md")):
+            self.assertEqual(pages[lang][path].staged_path, "cli.md")
+            self.assertTrue(pages[lang][path].exists)
 
     def test_language_switch_and_root_page(self) -> None:
         books = {lang: outline.parse_outline(ROOT, lang) for lang in outline.LANGS}
@@ -439,7 +440,8 @@ class TestOutlines(unittest.TestCase):
             self.assertIn(build.html_path(chapter.staged_path), targets)
         self.assertEqual(targets["print.html"], "print.html")
         root = sitepages.root_page(["en", "ja"])
-        self.assertIn('location.replace("ja/"', root)
+        self.assertIn('const books = ["en", "ja"];', root)
+        self.assertIn('url=en/', root)
         self.assertIn('<html lang="en">', root)
 
     def test_front_pages_list_the_outline(self) -> None:
@@ -527,9 +529,18 @@ class TestStrictAndStubs(unittest.TestCase):
         self.assertTrue((site / "ja/imgs/chart.png").is_file())
         self.assertTrue((site / "ja/favicon.png").is_file())
         self.assertFalse((site / "ja/favicon.svg").exists())
-        self.assertIn('location.replace("ja/"', (site / "index.html").read_text(encoding="utf-8"))
-        # GitHub Pages serves the root 404.html at any path.
-        self.assertIn('<base href="/xdperf/ja/">', (site / "404.html").read_text(encoding="utf-8"))
+        self.assertIn('const books = ["en", "ja"];', (site / "index.html").read_text(encoding="utf-8"))
+        self.assertIn('url=en/', (site / "index.html").read_text(encoding="utf-8"))
+        # GitHub Pages serves the root 404.html at any path: the English one,
+        # which sends Japanese paths to the Japanese 404 page.
+        root_404 = (site / "404.html").read_text(encoding="utf-8")
+        self.assertIn('<base href="/xdperf/en/">', root_404)
+        self.assertIn("new URL('../ja/404.html', document.baseURI)", root_404)
+        ja_404 = (site / "ja/404.html").read_text(encoding="utf-8")
+        self.assertIn("<title>ページが見つかりません - ", ja_404)
+        self.assertIn("この URL のページはありません。", ja_404)
+        self.assertIn('" の検索結果は "', (site / "ja/searcher.js").read_text(encoding="utf-8"))
+        self.assertIn("search results for", (site / "en/searcher.js").read_text(encoding="utf-8"))
 
     @unittest.skipUnless(HAS_MDBOOK, "requires mdBook")
     def test_site_reports_broken_links_and_anchors(self) -> None:
@@ -577,7 +588,7 @@ class TestCommand(unittest.TestCase):
         result = self.run_build(root)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("site URL /xdperf/", result.stdout)
-        self.assertIn('<base href="/xdperf/ja/">', (root / "out/site/404.html").read_text(encoding="utf-8"))
+        self.assertIn('<base href="/xdperf/en/">', (root / "out/site/404.html").read_text(encoding="utf-8"))
 
         write(root, "docs/ja/guide.md", "# ガイド\n\n[gone](gone.md)\n")
         self.assertNotEqual(self.run_build(root).returncode, 0)

@@ -60,6 +60,23 @@ STRINGS = {
         "summary": "概要",
         "stub": "このページの日本語版はまだありません。[英語のページ]({other})をご覧ください。",
         "see": "日本語では [{title}]({see}) で同じ内容を説明しています。",
+        "not_found": "# ページが見つかりません\n\nこの URL のページはありません。目次か検索から、読みたいページを探してください。\n",
+        # mdBook writes some text of its built files in English: for each file
+        # of the book, pairs of that text and its replacement.
+        "built_text": {"404.html": [("<title>Page not found - ", "<title>ページが見つかりません - ")], "searcher.js": [
+            (
+                "return count + \" search result for '\" + searchterm + \"':\";",
+                "return searchterm + \" の検索結果は \" + count + \" 件です。\";",
+            ),
+            (
+                "return \"No search results for '\" + searchterm + \"'.\";",
+                "return searchterm + \" に一致するページはありません。\";",
+            ),
+            (
+                "return count + \" search results for '\" + searchterm + \"':\";",
+                "return searchterm + \" の検索結果は \" + count + \" 件です。\";",
+            ),
+        ]},
     },
     "en": {
         "figure": "Figure",
@@ -69,6 +86,8 @@ STRINGS = {
         "summary": "Summary",
         "stub": "This page is not available in English yet. Read the [Japanese page]({other}).",
         "see": "Until then, [{title}]({see}) covers the same subject in English.",
+        "not_found": "# Page not found\n\nThere is no page at this URL. Use the table of contents or search to find the page.\n",
+        "built_text": {},
     },
 }
 
@@ -509,6 +528,33 @@ def stub_markdown(
     return "\n".join(lines) + "\n"
 
 
+JA_LABEL_RE = re.compile(r"^\s+'([^']+)': '[^']+',$", re.M)
+
+
+def localize_built_text(book_dir: Path, built_text: dict[str, list[tuple[str, str]]], links: Links) -> None:
+    """Replace English text that mdBook writes into the built files of a book.
+    Text that is missing, say after an mdBook upgrade, is reported as a
+    problem, and so is an English label of lang-switch.js that no longer
+    appears in the page or book.js it is meant to replace."""
+    for name, replacements in built_text.items():
+        path = book_dir / name
+        text = path.read_text(encoding="utf-8")
+        for old, new in replacements:
+            if old not in text:
+                links.problems.append(f"{links.lang}: {name} has no text {old!r}")
+                continue
+            text = text.replace(old, new)
+        path.write_text(text, encoding="utf-8")
+    if links.lang != "ja":
+        return
+    # The first page has no previous chapter, so look at every page.
+    built = "".join(p.read_text(encoding="utf-8") for p in sorted(book_dir.rglob("*.html")))
+    built += (book_dir / "book.js").read_text(encoding="utf-8")
+    for label in JA_LABEL_RE.findall((WEBSITE_DIR / "lang-switch.js").read_text(encoding="utf-8")):
+        if label not in built:
+            links.problems.append(f"{links.lang}: mdBook no longer writes the label {label!r} that lang-switch.js translates")
+
+
 def build_book(
     src: Source,
     outline: Outline,
@@ -618,6 +664,8 @@ def build_book(
                 summary_lines.append(f"    - [{page.title}]({page.staged_path})")
     summary_lines.append("")
     (src_dir / "SUMMARY.md").write_text("\n".join(summary_lines), encoding="utf-8")
+    # mdBook renders src/404.md as the 404 page; its own text is English.
+    (src_dir / "404.md").write_text(strings["not_found"], encoding="utf-8")
 
     book_toml = f'''[book]
 title = "{outline.title}"
@@ -654,6 +702,7 @@ limit-results = 30
     sys.stderr.write(result.stderr)
     if result.returncode != 0:
         raise subprocess.CalledProcessError(result.returncode, result.args)
+    localize_built_text(book_dir, strings["built_text"], links)
     # mdBook only logs some errors, such as a failed {{#include}}.
     links.problems += [
         f"{lang}: mdBook: {line.strip()}" for line in result.stderr.splitlines() if "[ERROR]" in line
@@ -696,8 +745,14 @@ def build_site(src: Source, site_dir: Path, work_dir: Path, site_url: str) -> li
     for lang, staged in images.items():
         version_asset_urls(site_dir / lang, staged)
     sitepages.write_root_page(site_dir, list(outlines))
-    # GitHub Pages serves the root 404.html for every missing path.
-    shutil.copy2(site_dir / "ja" / "404.html", site_dir / "404.html")
+    # GitHub Pages serves the root 404.html for every missing path: the
+    # English one, which sends a missing Japanese path to the Japanese one.
+    english_404 = (site_dir / "en" / "404.html").read_text(encoding="utf-8")
+    to_japanese = (
+        "<script>if (/\\/ja\\//.test(location.pathname)) "
+        "location.replace(new URL('../ja/404.html', document.baseURI).href);</script>\n"
+    )
+    (site_dir / "404.html").write_text(english_404.replace("</head>", to_japanese + "</head>", 1), encoding="utf-8")
     (site_dir / "robots.txt").write_text("User-agent: *\nAllow: /\n", encoding="utf-8")
     (site_dir / ".nojekyll").write_text("", encoding="utf-8")
     return problems

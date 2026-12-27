@@ -11,7 +11,7 @@ In addition, XDPerf provides a flexible mechanism for transmitting arbitrary pac
 Furthermore, since XDPerf is implemented in Go, it runs as a single binary, making deployment simple and convenient.
 
 You can find the project explanation slides at [./docs/xdperf.pdf](https://github.com/takehaya/xdperf/tree/main/docs/xdperf.pdf).
-Guides and design notes, mostly in Japanese, are published at [profile.takemio.net/xdperf](https://profile.takemio.net/xdperf/).
+Guides and design notes, in English and Japanese, are published at [profile.takemio.net/xdperf](https://profile.takemio.net/xdperf/).
 
 ## Install
 
