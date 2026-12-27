@@ -1,6 +1,8 @@
 #ifndef XDP_MIXED_H
 #define XDP_MIXED_H
 
+#include "xdp_packet.h"
+
 // Separate tail-call graph keeps TCP and checksum verifier state independent.
 struct mixed_cfg {
     __u32 total_weight;
@@ -60,5 +62,13 @@ struct {
     __type(key, __u32);
     __type(value, __u32);
 } mixed_closed_map SEC(".maps");
+
+static __always_inline void return_budget(struct pkt_state *ps, __s64 *remaining)
+{
+    if (ps->budget) {
+        __sync_fetch_and_add(remaining, (__s64)ps->budget);
+        ps->budget = 0;
+    }
+}
 
 #endif
