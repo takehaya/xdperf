@@ -173,6 +173,7 @@ func TestXdpTxPacedLiveFrames(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	injectStrayFrame(t, ifindex[0])
 	start := ktime(t) + uint64(10*time.Millisecond)
 	startPaced(t, objs, BpfPaceCfg{StartNs: start, Limited: 1}, BpfPaceState{Remaining: packets, Count: uint32(len(gaps))})
 	tid := make(chan int, 1)
@@ -195,10 +196,23 @@ func TestXdpTxPacedLiveFrames(t *testing.T) {
 		}
 		done <- err
 	}()
+	var thread int
+	select {
+	case thread = <-tid:
+	case err := <-done:
+		t.Fatal(err)
+	}
+	// Interrupt the sender even when a check below fails. Otherwise the run
+	// keeps going and the test waits for the global timeout.
+	defer func() {
+		if err := interruptRun(thread, done); err != nil {
+			t.Errorf("sender: %v", err)
+		}
+	}()
 	buf := make([]byte, 2048)
 	due := start
 	for i := range packets {
-		if _, _, err := unix.Recvfrom(fd, buf, 0); err != nil {
+		if _, err := recvTestFrame(fd, buf); err != nil {
 			t.Fatalf("packet %d: %v", i, err)
 		}
 		if at := ktime(t); at < due {
@@ -206,20 +220,28 @@ func TestXdpTxPacedLiveFrames(t *testing.T) {
 		}
 		due += gaps[i%len(gaps)]
 	}
-	if n, _, err := unix.Recvfrom(fd, buf, 0); err == nil {
+	if n, err := recvTestFrame(fd, buf); err == nil {
 		t.Fatalf("received %d bytes beyond the packet limit", n)
 	}
-	thread := <-tid
+}
+
+// interruptRun signals the sender thread until its run returns.
+func interruptRun(thread int, done <-chan error) error {
 	for {
 		if err := unix.Tgkill(unix.Getpid(), thread, unix.SIGURG); err != nil {
-			t.Fatal(err)
+			// The thread may be gone because its run returned: prefer its error.
+			select {
+			case runErr := <-done:
+				if runErr != nil {
+					return runErr
+				}
+			case <-time.After(time.Second):
+			}
+			return err
 		}
 		select {
 		case err := <-done:
-			if err != nil {
-				t.Fatal(err)
-			}
-			return
+			return err
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
