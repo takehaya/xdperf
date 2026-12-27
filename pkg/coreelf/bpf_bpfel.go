@@ -316,7 +316,7 @@ type BpfTcpSrvFlow struct {
 	RespsSent    uint32
 	PeerMss      uint16
 	PeerWscale   uint8
-	RespPending  uint8
+	Pad          uint8
 	BytesRcvd    uint64
 	LastNs       uint64
 }
@@ -380,6 +380,7 @@ type BpfTcpSrvReply struct {
 	Key         BpfTcpSrvKey
 	_           [4]byte
 	NewFlow     BpfTcpSrvFlow
+	SavedStats  BpfTcpSrvStats
 	Scratch     [64]uint8
 }
 

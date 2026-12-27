@@ -1213,27 +1213,34 @@ func srvStats(t *testing.T, objs *BpfObjects) BpfTcpSrvStats {
 	}
 	var s BpfTcpSrvStats
 	for _, r := range recs {
-		s.Recycled += r.Recycled
-		s.RecycledEst += r.RecycledEst
-		s.ChallengeAcks += r.ChallengeAcks
-		s.BadLen += r.BadLen
+		s.SynRcvd += r.SynRcvd
+		s.SynackSent += r.SynackSent
+		s.Accepted += r.Accepted
+		s.DataSegs += r.DataSegs
 		s.BytesRcvd += r.BytesRcvd
-		s.Unexpected += r.Unexpected
-		s.BusyDrops += r.BusyDrops
-		s.PawsDrops += r.PawsDrops
-		s.TableFull += r.TableFull
-		s.Closed += r.Closed
-		s.ResetEst += r.ResetEst
+		s.AcksSent += r.AcksSent
+		s.DupAcksSent += r.DupAcksSent
+		s.OutOfOrder += r.OutOfOrder
 		s.FinRcvd += r.FinRcvd
 		s.FinSent += r.FinSent
-		s.DataSegs += r.DataSegs
-		s.AcksSent += r.AcksSent
+		s.Closed += r.Closed
 		s.RstRcvd += r.RstRcvd
+		s.Recycled += r.Recycled
+		s.TableFull += r.TableFull
+		s.Stray += r.Stray
+		s.Unexpected += r.Unexpected
+		s.BuildErrors += r.BuildErrors
+		s.RstSent += r.RstSent
+		s.ResetEst += r.ResetEst
+		s.RecycledEst += r.RecycledEst
+		s.BadLen += r.BadLen
+		s.ChallengeAcks += r.ChallengeAcks
+		s.BusyDrops += r.BusyDrops
+		s.PawsDrops += r.PawsDrops
 		s.ResponsesSent += r.ResponsesSent
 		s.BytesSent += r.BytesSent
 		s.RespTooLarge += r.RespTooLarge
 		s.RespRetransmits += r.RespRetransmits
-		s.BuildErrors += r.BuildErrors
 	}
 	return s
 }
@@ -2552,15 +2559,26 @@ func TestTcpServerRespondSingleSegmentAndLoss(t *testing.T) {
 			}
 
 			// Pipelined Round 2 request arriving while Response 1 is still unacknowledged (ack == iss+1)
-			// is accepted and held pending (at most one response unacknowledged at a time); once Response 1
-			// is acknowledged (ack == resp2Seq), Response 2 is emitted at resp2Seq.
+			// is NOT accepted (rcv_nxt stays 401) and resends Response 1 carrying ack=401; after the peer
+			// ACKs Response 1 (ack == resp2Seq), its retransmitted Request 2 is accepted and answered.
 			resp2Seq := iss + 1 + uint32(tc.rLen)
-			if ret, _ := srvRun(t, objs, toServer(tc.v6, 401, iss+1, tcpACK|tcpPSH, 300)); ret != xdpDrop {
-				t.Fatalf("pipelined req 2 while resp 1 unacked: ret %d, want XDP_DROP", ret)
+			ret, d = srvRun(t, objs, toServer(tc.v6, 401, iss+1, tcpACK|tcpPSH, 300))
+			if ret != xdpTx {
+				t.Fatalf("pipelined req 2 while resp 1 unacked: ret %d, want XDP_TX (resent resp 1 ack=401)", ret)
 			}
-			ret, d = srvRun(t, objs, toServer(tc.v6, 701, resp2Seq, tcpACK, 0))
+			if tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 401 || !bytes.Equal(d.tcp.Payload, want) {
+				t.Fatalf("pipelined req 2 while resp 1 unacked: flags %#x seq %d ack %d len %d, want resent resp 1 ack=401",
+					tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+			}
+			if f, ok := srvFlow(t, objs, tc.v6); !ok || f.RcvNxt != 401 || f.BytesRcvd != 300 || f.RespInFlight != uint16(tc.rLen) {
+				t.Fatalf("flow after unaccepted pipelined req 2: ok=%v %+v", ok, f)
+			}
+			if ret, _ = srvRun(t, objs, toServer(tc.v6, 701, resp2Seq, tcpACK, 0)); ret != xdpDrop {
+				t.Fatalf("ACK of resp 1: ret %d, want XDP_DROP", ret)
+			}
+			ret, d = srvRun(t, objs, toServer(tc.v6, 401, resp2Seq, tcpACK|tcpPSH, 300))
 			if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != resp2Seq || d.tcp.Ack != 701 || !bytes.Equal(d.tcp.Payload, want) {
-				t.Fatalf("ACK of resp 1 should emit pending resp 2: ret %d seq %d ack %d len %d", ret, d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+				t.Fatalf("retransmitted req 2 after ACK of resp 1: ret %d, want XDP_TX resp 2", ret)
 			}
 			// ACK of Response 2 clears resp_in_flight and drops quietly.
 			resp3Seq := resp2Seq + uint32(tc.rLen)
@@ -2570,7 +2588,7 @@ func TestTcpServerRespondSingleSegmentAndLoss(t *testing.T) {
 			if f, ok := srvFlow(t, objs, tc.v6); !ok || f.RespInFlight != 0 || f.RespsSent != 2 {
 				t.Fatalf("after pure ACK: ok=%v %+v", ok, f)
 			}
-			if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 1 || st.BytesSent != uint64(2*tc.rLen) || st.BytesRcvd != 600 {
+			if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 2 || st.BytesSent != uint64(2*tc.rLen) || st.BytesRcvd != 600 {
 				t.Fatalf("final stats: %+v", st)
 			}
 		})
@@ -3268,48 +3286,45 @@ func TestTcpServerRespondRound1Fixes(t *testing.T) {
 		}
 
 		// Pipelined 40B (< Q=100) with ack=iss+1 (Response 1 still unacked):
-		// accepted toward next Q; never send a bare ACK while Response 1 is unacknowledged,
-		// so answer with Response 1 again carrying ack=241 (counted in resp_retransmits).
+		// one request at a time, so bytes are NOT accepted (rcv_nxt stays 201, req_bytes stays 0),
+		// and Response 1 is resent carrying ack=201 (counted in resp_retransmits).
 		ret, d = srvRun(t, objs, toServer(false, 201, iss+1, tcpACK|tcpPSH, 40))
-		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 241 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("pipelined 40B: ret %d flags %#x seq %d ack %d payload %d, want resent resp 1 ack=241",
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 201 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("pipelined 40B: ret %d flags %#x seq %d ack %d payload %d, want resent resp 1 ack=201",
 				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
 		}
-		if f, ok := srvFlow(t, objs, false); !ok || f.RcvNxt != 241 || f.ReqBytes != 40 || f.SndUna != iss+1 || f.SndNxt != iss+81 || f.RespInFlight != 80 {
-			t.Fatalf("flow after pipelined 40B: ok=%v %+v", ok, f)
+		if f, ok := srvFlow(t, objs, false); !ok || f.RcvNxt != 201 || f.ReqBytes != 0 || f.BytesRcvd != 100 || f.SndUna != iss+1 || f.SndNxt != iss+81 || f.RespInFlight != 80 {
+			t.Fatalf("flow after unaccepted pipelined 40B: ok=%v %+v", ok, f)
 		}
 
-		// Pipelined 60B completing Request 2 (40+60 == 100 == Q), still with ack=iss+1:
-		// at most one response is unacknowledged at a time, so bytes are accepted and Request 2's
-		// response is held pending until Response 1 is acknowledged.
-		if ret, _ = srvRun(t, objs, toServer(false, 241, iss+1, tcpACK|tcpPSH, 60)); ret != xdpDrop {
-			t.Fatalf("pipelined 60B completing Q while resp 1 unacked: ret %d, want XDP_DROP", ret)
-		}
-		if f, ok := srvFlow(t, objs, false); !ok || f.RcvNxt != 301 || f.ReqBytes != 0 || f.SndUna != iss+1 || f.SndNxt != iss+81 || f.RespInFlight != 80 || f.RespsSent != 1 {
-			t.Fatalf("flow after pending resp 2: ok=%v %+v", ok, f)
+		// Pipelined 60B (241..301) arriving behind the unaccepted 201..241 is out of order (seq > rcv_nxt=201):
+		// answered with a pure duplicate ACK (no payload) at seq=iss+81, ack=201.
+		ret, d = srvRun(t, objs, toServer(false, 241, iss+1, tcpACK|tcpPSH, 60))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+81 || d.tcp.Ack != 201 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("pipelined OOO 60B: ret %d flags %#x seq %d ack %d len %d, want pure dup-ACK ack=201",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
 		}
 
-		// Pure ACK of Response 1 (ack=iss+81) advances SndUna to iss+81 and clocks out Response 2 ([iss+81, iss+161), ack=301).
-		ret, d = srvRun(t, objs, toServer(false, 301, iss+81, tcpACK, 0))
+		// Peer receives Response 1 and sends pure ACK (seq=301, ack=iss+81) -> clears RespInFlight.
+		if ret, _ = srvRun(t, objs, toServer(false, 301, iss+81, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("ACK of resp 1: ret %d, want XDP_DROP", ret)
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.RcvNxt != 201 || f.SndUna != iss+81 || f.RespInFlight != 0 || f.RespsSent != 1 {
+			t.Fatalf("after ACK of resp 1: ok=%v %+v", ok, f)
+		}
+
+		// Peer's RTO retransmits the unacknowledged 201..301 (with ack=iss+81) -> accepted and answered with Response 2.
+		ret, d = srvRun(t, objs, toServer(false, 201, iss+81, tcpACK|tcpPSH, 100))
 		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 301 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("ACK of resp 1 should emit pending resp 2: ret %d flags %#x seq %d ack %d len %d",
+			t.Fatalf("retransmitted req 2: ret %d flags %#x seq %d ack %d len %d",
 				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
-		}
-		if f, ok := srvFlow(t, objs, false); !ok || f.SndUna != iss+81 || f.SndNxt != iss+161 || f.RespInFlight != 80 || f.RespsSent != 2 {
-			t.Fatalf("after emitting resp 2: ok=%v %+v", ok, f)
-		}
-
-		// Duplicate ACK at iss+81 resends Response 2 ([iss+81, iss+161)).
-		ret, d = srvRun(t, objs, toServer(false, 301, iss+81, tcpACK, 0))
-		if ret != xdpTx || d.tcp.Seq != iss+81 || d.tcp.Ack != 301 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("dup-ACK for resp 2: ret %d seq %d ack %d", ret, d.tcp.Seq, d.tcp.Ack)
 		}
 
 		// Pure ACK of Response 2 (ack=iss+161) clears RespInFlight.
 		if ret, _ := srvRun(t, objs, toServer(false, 301, iss+161, tcpACK, 0)); ret != xdpDrop {
 			t.Fatalf("ACK of resp 2: ret %d, want XDP_DROP", ret)
 		}
-		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 2 || st.BytesSent != 160 || st.BytesRcvd != 200 {
+		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 1 || st.OutOfOrder != 1 || st.DupAcksSent != 1 || st.BytesSent != 160 || st.BytesRcvd != 200 {
 			t.Fatalf("pipelined stats: %+v", st)
 		}
 	})
@@ -3597,80 +3612,55 @@ func TestTcpServerRespondRound2Fixes(t *testing.T) {
 		}
 	})
 
-	t.Run("pipelined_requests_no_loss", func(t *testing.T) {
-		objs := sharedTCPServerObjs(t)
-		want := deterministicPayload(80)
-		setupServerRespond(t, objs, false, false, 100, want, 0)
-		iss := handshake(t, objs, false)
-
-		// Request 1 (101..201) -> Response 1 [S+1, S+81) ack=201.
-		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 100))
-		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 201 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("resp 1: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
-		}
-
-		// Pipelined Request 2 (201..301, ack=S+1) arrives while Response 1 is unacknowledged:
-		// bytes accepted, held pending, nothing sent/duplicated on the wire.
-		if ret, _ = srvRun(t, objs, toServer(false, 201, iss+1, tcpACK|tcpPSH, 100)); ret != xdpDrop {
-			t.Fatalf("pipelined req 2 while resp 1 in flight: ret %d, want XDP_DROP", ret)
-		}
-		if f, ok := srvFlow(t, objs, false); !ok || f.RcvNxt != 301 || f.SndUna != iss+1 || f.SndNxt != iss+81 || f.RespInFlight != 80 || f.RespPending != 1 || f.RespsSent != 1 {
-			t.Fatalf("flow after pipelined req 2: ok=%v %+v", ok, f)
-		}
-
-		// Peer ACKs Response 1 (seq=301, ack=S+81) -> Response 2 [S+81, S+161) ack=301 is sent.
-		ret, d = srvRun(t, objs, toServer(false, 301, iss+81, tcpACK, 0))
-		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 301 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("ACK of resp 1 should send resp 2: ret %d flags %#x seq %d ack %d len %d",
-				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
-		}
-
-		// Peer ACKs Response 2 (seq=301, ack=S+161) -> idle, 2 responses sent, 0 retransmissions.
-		if ret, _ = srvRun(t, objs, toServer(false, 301, iss+161, tcpACK, 0)); ret != xdpDrop {
-			t.Fatalf("ACK of resp 2: ret %d, want XDP_DROP", ret)
-		}
-		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 0 || st.BytesSent != 160 || st.BytesRcvd != 200 {
-			t.Fatalf("no-loss pipelined stats: %+v", st)
-		}
-	})
-
 	t.Run("pipelined_requests_principal2_seq_a_both_lost", func(t *testing.T) {
 		objs := sharedTCPServerObjs(t)
 		want := deterministicPayload(80)
 		setupServerRespond(t, objs, false, false, 100, want, 0)
 		iss := handshake(t, objs, false)
 
-		// Request 1 (101..201) -> Response 1 [S+1, S+81) ack=201 (lost).
+		// 1. Request 1 (101..201) -> Response 1 [S+1, S+81) ack=201 (lost).
 		if ret, _ := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 100)); ret != xdpTx {
 			t.Fatalf("req 1: ret %d", ret)
 		}
-		// Pipelined Request 2 (201..301, ack=S+1) -> queued pending while Response 1 is unacked.
-		if ret, _ := srvRun(t, objs, toServer(false, 201, iss+1, tcpACK|tcpPSH, 100)); ret != xdpDrop {
-			t.Fatalf("req 2: ret %d, want XDP_DROP", ret)
+		// 2. Pipelined Request 2 (201..301, ack=S+1) while Response 1 is unacknowledged:
+		// not accepted (rcv_nxt stays 201), resends Response 1 [S+1, S+81) ack=201 (suppose also lost).
+		ret, d := srvRun(t, objs, toServer(false, 201, iss+1, tcpACK|tcpPSH, 100))
+		if ret != xdpTx {
+			t.Fatalf("req 2 while resp 1 unacked: ret %d, want XDP_TX (resent resp 1 ack=201)", ret)
+		}
+		if tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 201 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("req 2 while resp 1 unacked: flags %#x seq %d ack %d", tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
 		}
 
-		// Peer RTO resends Request 1 (101..201, ack=S+1): resends Response 1 [S+1, S+81) ack=301.
-		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 100))
-		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 301 || !bytes.Equal(d.tcp.Payload, want) {
+		// 3. Peer RTO resends Request 1 (101..201, ack=S+1): resends Response 1 [S+1, S+81) ack=201 (arrives at peer).
+		ret, d = srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 100))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 201 || !bytes.Equal(d.tcp.Payload, want) {
 			t.Fatalf("RTO req 1 resend: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
 		}
 
-		// Peer takes Response 1 and sends ACK S+81 (seq=301, ack=S+81): must emit pending Response 2 [S+81, S+161) ack=301.
-		ret, d = srvRun(t, objs, toServer(false, 301, iss+81, tcpACK, 0))
+		// 4. Peer receives Response 1 (ack=201) and sends ACK S+81 (seq=301, ack=S+81) -> clears RespInFlight;
+		// Request 2 (201..301) is still unacknowledged at the peer.
+		if ret, _ = srvRun(t, objs, toServer(false, 301, iss+81, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("seq A ACK S+81: ret %d, want XDP_DROP", ret)
+		}
+
+		// 5. Peer RTO retransmits Request 2 (201..301, ack=S+81) -> accepted, emits Response 2 [S+81, S+161) ack=301 (lost).
+		ret, d = srvRun(t, objs, toServer(false, 201, iss+81, tcpACK|tcpPSH, 100))
 		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 301 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("seq A ACK S+81 failed to emit resp 2: ret %d flags %#x seq %d ack %d len %d",
+			t.Fatalf("seq A RTO req 2 -> resp 2: ret %d flags %#x seq %d ack %d len %d",
 				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
 		}
 
-		// If Response 2 was also lost and peer sends a dup-ACK / keepalive at S+81, Response 2 is resent.
-		ret, d = srvRun(t, objs, toServer(false, 301, iss+81, tcpACK, 0))
+		// 6. Because Response 2 was lost, Request 2 (201..301) is still unacknowledged at the peer:
+		// peer's next RTO retransmits Request 2 (201..301, ack=S+81) -> resends Response 2 [S+81, S+161) ack=301.
+		ret, d = srvRun(t, objs, toServer(false, 201, iss+81, tcpACK|tcpPSH, 100))
 		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 301 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("seq A dup-ACK resend of resp 2: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+			t.Fatalf("seq A RTO req 2 resend of resp 2: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
 		}
 		if ret, _ = srvRun(t, objs, toServer(false, 301, iss+161, tcpACK, 0)); ret != xdpDrop {
 			t.Fatalf("seq A final ACK: ret %d", ret)
 		}
-		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 2 || st.BytesSent != 160 {
+		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 3 || st.BytesSent != 160 || st.BytesRcvd != 200 {
 			t.Fatalf("seq A stats: %+v", st)
 		}
 	})
@@ -3678,19 +3668,24 @@ func TestTcpServerRespondRound2Fixes(t *testing.T) {
 	t.Run("pipelined_requests_principal2_seq_b_resp2_and_ack1_lost", func(t *testing.T) {
 		want := deterministicPayload(80)
 
-		// Subcase B1: Response 1 arrives at peer, Request 2 (201..301, ack=S+1) was pipelined,
-		// and peer's pure ACK of Response 1 (seq=301, ack=S+81) is lost before reaching responder.
-		// Peer RTO retransmits Request 2 (201..301, ack=S+81): must emit Response 2 [S+81, S+161) ack=301.
+		// Subcase B1: Response 1 arrives at peer, Request 2 (201..301, ack=S+1) was pipelined while
+		// Response 1 was unacked (not accepted, resent Response 1 with ack=201), and peer's pure ACK
+		// of Response 1 (seq=301, ack=S+81) is lost. Peer RTO retransmits Request 2 (201..301, ack=S+81):
+		// responder processes ack=S+81 first, accepts 201..301, and emits Response 2 [S+81, S+161) ack=301.
 		objs := sharedTCPServerObjs(t)
 		setupServerRespond(t, objs, false, false, 100, want, 0)
 		iss := handshake(t, objs, false)
 		if ret, _ := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 100)); ret != xdpTx {
 			t.Fatalf("B1 req 1: ret %d", ret)
 		}
-		if ret, _ := srvRun(t, objs, toServer(false, 201, iss+1, tcpACK|tcpPSH, 100)); ret != xdpDrop {
-			t.Fatalf("B1 req 2: ret %d, want XDP_DROP", ret)
+		ret, d := srvRun(t, objs, toServer(false, 201, iss+1, tcpACK|tcpPSH, 100))
+		if ret != xdpTx {
+			t.Fatalf("B1 pipelined req 2: ret %d, want XDP_TX (resent resp 1 ack=201)", ret)
 		}
-		ret, d := srvRun(t, objs, toServer(false, 201, iss+81, tcpACK|tcpPSH, 100))
+		if d.tcp.Seq != iss+1 || d.tcp.Ack != 201 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("B1 pipelined req 2: seq %d ack %d", d.tcp.Seq, d.tcp.Ack)
+		}
+		ret, d = srvRun(t, objs, toServer(false, 201, iss+81, tcpACK|tcpPSH, 100))
 		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 301 || !bytes.Equal(d.tcp.Payload, want) {
 			t.Fatalf("B1 RTO req 2 with ack=S+81: ret %d flags %#x seq %d ack %d len %d, want resp 2",
 				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
@@ -3698,28 +3693,31 @@ func TestTcpServerRespondRound2Fixes(t *testing.T) {
 		if ret, _ = srvRun(t, objs, toServer(false, 301, iss+161, tcpACK, 0)); ret != xdpDrop {
 			t.Fatalf("B1 ACK resp 2: ret %d", ret)
 		}
-		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 0 || st.BytesRcvd != 200 {
+		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 1 || st.BytesRcvd != 200 {
 			t.Fatalf("B1 stats: %+v", st)
 		}
 
-		// Subcase B2: Peer's pure ACK S+81 reached responder and clocked out Response 2 [S+81, S+161) ack=301,
-		// and Response 2 was LOST. Because Request 2 was not pre-acknowledged, peer's RTO retransmits
-		// 201..301 with ack=S+81 -> responder resends Response 2 [S+81, S+161) ack=301.
+		// Subcase B2: Peer's pure ACK S+81 arrives, peer RTO retransmits unacknowledged Request 2
+		// (201..301, ack=S+81) which emits Response 2 [S+81, S+161) ack=301, and Response 2 is LOST.
+		// Peer's next RTO retransmits 201..301 with ack=S+81 -> responder resends Response 2.
 		objs = sharedTCPServerObjs(t)
 		setupServerRespond(t, objs, false, false, 100, want, 0)
 		iss = handshake(t, objs, false)
 		if ret, _ = srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 100)); ret != xdpTx {
 			t.Fatalf("B2 req 1: ret %d", ret)
 		}
-		if ret, _ = srvRun(t, objs, toServer(false, 201, iss+1, tcpACK|tcpPSH, 100)); ret != xdpDrop {
-			t.Fatalf("B2 req 2: ret %d, want XDP_DROP", ret)
+		if ret, d = srvRun(t, objs, toServer(false, 201, iss+1, tcpACK|tcpPSH, 100)); ret != xdpTx || d.tcp.Ack != 201 {
+			t.Fatalf("B2 pipelined req 2: ret %d ack %d", ret, d.tcp.Ack)
 		}
-		// Pure ACK S+81 emits Response 2 (which is then lost in flight).
-		ret, d = srvRun(t, objs, toServer(false, 301, iss+81, tcpACK, 0))
+		if ret, _ = srvRun(t, objs, toServer(false, 301, iss+81, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("B2 pure ACK S+81: ret %d, want XDP_DROP", ret)
+		}
+		// Peer RTO retransmits unacknowledged 201..301 -> emits Response 2 (lost on wire).
+		ret, d = srvRun(t, objs, toServer(false, 201, iss+81, tcpACK|tcpPSH, 100))
 		if ret != xdpTx || d.tcp.Seq != iss+81 || d.tcp.Ack != 301 || !bytes.Equal(d.tcp.Payload, want) {
 			t.Fatalf("B2 initial resp 2: ret %d seq %d ack %d", ret, d.tcp.Seq, d.tcp.Ack)
 		}
-		// Peer RTO retransmits 201..301 with ack=S+81 -> resends Response 2.
+		// Peer's next RTO retransmits 201..301 with ack=S+81 -> resends Response 2.
 		ret, d = srvRun(t, objs, toServer(false, 201, iss+81, tcpACK|tcpPSH, 100))
 		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 301 || !bytes.Equal(d.tcp.Payload, want) {
 			t.Fatalf("B2 RTO req 2 resend of resp 2: ret %d flags %#x seq %d ack %d len %d",
@@ -3728,7 +3726,7 @@ func TestTcpServerRespondRound2Fixes(t *testing.T) {
 		if ret, _ = srvRun(t, objs, toServer(false, 301, iss+161, tcpACK, 0)); ret != xdpDrop {
 			t.Fatalf("B2 final ACK: ret %d", ret)
 		}
-		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 1 || st.BytesRcvd != 200 {
+		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 2 || st.BytesRcvd != 200 {
 			t.Fatalf("B2 stats: %+v", st)
 		}
 	})
@@ -3745,20 +3743,25 @@ func TestTcpServerRespondRound2Fixes(t *testing.T) {
 		}
 
 		// Peer sends 40B (< Q=100) at 201..241 with ack=S+1 while Response 1 is unacknowledged:
-		// must NOT answer with a bare ACK 241 (which would leave the peer with nothing to retransmit);
-		// must answer with Response 1 again carrying ack=241 and count resp_retransmits=1.
+		// under rule 1, new data is NOT accepted (rcv_nxt stays 201, req_bytes stays 0), and
+		// Response 1 is resent carrying ack=201 (resp_retransmits=1).
 		ret, d := srvRun(t, objs, toServer(false, 201, iss+1, tcpACK|tcpPSH, 40))
-		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 241 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("40B < Q while resp in flight: ret %d flags %#x seq %d ack %d len %d, want resent resp 1 ack=241",
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 201 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("40B < Q while resp in flight: ret %d flags %#x seq %d ack %d len %d, want resent resp 1 ack=201",
 				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
 		}
-		if st := srvStats(t, objs); st.ResponsesSent != 1 || st.RespRetransmits != 1 || st.BytesRcvd != 140 {
+		if st := srvStats(t, objs); st.ResponsesSent != 1 || st.RespRetransmits != 1 || st.BytesRcvd != 100 {
 			t.Fatalf("stats after 40B resend: %+v", st)
 		}
 
-		// Peer receives Response 1 and ACKs S+81 -> idle with ReqBytes=40 preserved.
+		// Peer receives Response 1 and ACKs S+81 -> idle with rcv_nxt=201.
 		if ret, _ = srvRun(t, objs, toServer(false, 241, iss+81, tcpACK, 0)); ret != xdpDrop {
 			t.Fatalf("ACK S+81: ret %d", ret)
+		}
+		// Peer RTO retransmits unacknowledged 40B (201..241, ack=S+81) -> accepted (ReqBytes=40, bare ACK 241).
+		ret, d = srvRun(t, objs, toServer(false, 201, iss+81, tcpACK|tcpPSH, 40))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+81 || d.tcp.Ack != 241 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("retransmitted 40B: ret %d flags %#x seq %d ack %d len %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
 		}
 		// Remaining 60B (241..301) completes Q=100 -> emits Response 2 [S+81, S+161) ack=301.
 		ret, d = srvRun(t, objs, toServer(false, 241, iss+81, tcpACK|tcpPSH, 60))
@@ -3778,23 +3781,26 @@ func TestTcpServerRespondRound2Fixes(t *testing.T) {
 			t.Fatalf("req 1: ret %d", ret)
 		}
 
-		// Peer sends 40B more data (165..205, ack=S+1) in FIN_WAIT before receiving resp+FIN:
-		// must accept data (rcv_nxt=205) and answer with FIN|ACK at seq=S+81, ack=205 (not bare ACK S+82).
+		// Peer sends 40B more data (165..205, ack=S+1) in FIN_WAIT while response+FIN is still unacknowledged:
+		// under rule 1, new data is not accepted (rcv_nxt stays 165) and [S+1, S+81)+FIN is resent with ack=165.
 		ret, d := srvRun(t, objs, toServer(false, 165, iss+1, tcpACK|tcpPSH, 40))
-		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK || d.tcp.Seq != iss+81 || d.tcp.Ack != 205 || len(d.tcp.Payload) != 0 {
-			t.Fatalf("data in FIN_WAIT while resp+FIN unacked: ret %d flags %#x seq %d ack %d len %d, want FIN|ACK seq=%d ack=205",
-				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload), iss+81)
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("data in FIN_WAIT while resp+FIN unacked: ret %d flags %#x seq %d ack %d len %d, want resent resp+FIN ack=165",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.RcvNxt != 165 || f.BytesRcvd != 64 || f.RespInFlight != 80 {
+			t.Fatalf("flow after unaccepted FIN_WAIT data: ok=%v %+v", ok, f)
 		}
 
-		// Peer sees out-of-order FIN at seq=S+81 > S+1 and sends duplicate ACK (seq=205, ack=S+1) ->
-		// responder resends [S+1, S+81)+FIN carrying ack=205.
-		ret, d = srvRun(t, objs, toServer(false, 205, iss+1, tcpACK, 0))
-		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 205 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("dup-ACK after FIN_WAIT data: ret %d flags %#x seq %d ack %d len %d",
+		// Peer receives [S+1, S+81)+FIN and retransmits its unacknowledged 40B (165..205, ack=S+82) ->
+		// accepted in FIN_WAIT (rcv_nxt=205, no new response after FIN) and answered with ACK 205.
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+82, tcpACK|tcpPSH, 40))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+82 || d.tcp.Ack != 205 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("retransmitted 40B in FIN_WAIT: ret %d flags %#x seq %d ack %d len %d",
 				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
 		}
 
-		// Peer ACKs our response+FIN and sends its own FIN (seq=205, ack=S+82) -> TS_TIME_WAIT, closed=1.
+		// Peer sends its own FIN (seq=205, ack=S+82) -> TS_TIME_WAIT, closed=1.
 		ret, d = srvRun(t, objs, toServer(false, 205, iss+82, tcpFIN|tcpACK, 0))
 		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+82 || d.tcp.Ack != 206 {
 			t.Fatalf("peer FIN after recovery: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
@@ -3897,100 +3903,6 @@ func TestTcpServerRespondRound2Fixes(t *testing.T) {
 			t.Fatalf("retransmitted 32B+FIN: ret %d flags %#x seq %d ack %d len %d",
 				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
 		}
-
-		// 3. Pending response clocked out by ACK when build fails: snd_una, resp_in_flight, and
-		// resp_pending all roll back so a retransmitted ACK retries and sends Response 2.
-		objs = sharedTCPServerObjs(t)
-		setupServerRespond(t, objs, false, false, 64, want, 0)
-		if err := objs.TcpSrvCfgMap.Lookup(&zero, &cfg); err != nil {
-			t.Fatal(err)
-		}
-		cfg.Mtu = 9000
-		cfg.Mss = 2500
-		if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
-			t.Fatal(err)
-		}
-		iss, _ = handshakeWithOpts(t, objs, false, []layers.TCPOption{mssOpt(2500)}, nil)
-		if ret, _ = srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64)); ret != xdpTx {
-			t.Fatalf("req 1: ret %d", ret)
-		}
-		if ret, _ = srvRun(t, objs, toServer(false, 165, iss+1, tcpACK|tcpPSH, 64)); ret != xdpDrop {
-			t.Fatalf("req 2 pending: ret %d", ret)
-		}
-		beforePending, ok := srvFlow(t, objs, false)
-		if !ok || beforePending.RespPending != 1 || beforePending.RespInFlight != 80 || beforePending.SndUna != iss+1 {
-			t.Fatalf("flow before clocking ACK: ok=%v %+v", ok, beforePending)
-		}
-		cfg.RespBytes = 2049
-		if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
-			t.Fatal(err)
-		}
-		if ret, _ = srvRun(t, objs, toServer(false, 229, iss+81, tcpACK, 0)); ret != xdpDrop {
-			t.Fatalf("failed pending resp build: ret %d, want XDP_DROP", ret)
-		}
-		afterPendingFail, ok := srvFlow(t, objs, false)
-		if !ok || afterPendingFail != beforePending {
-			t.Fatalf("failed pending build mutated flow:\ngot  %+v\nwant %+v", afterPendingFail, beforePending)
-		}
-		cfg.RespBytes = uint16(len(want))
-		if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
-			t.Fatal(err)
-		}
-		ret, d = srvRun(t, objs, toServer(false, 229, iss+81, tcpACK, 0))
-		if ret != xdpTx || d.tcp.Seq != iss+81 || d.tcp.Ack != 229 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("retried ACK after pending build failure: ret %d seq %d ack %d len %d",
-				ret, d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
-		}
-	})
-
-	t.Run("close_after_with_pending_responses_fin_on_nth_sent", func(t *testing.T) {
-		objs := sharedTCPServerObjs(t)
-		want := deterministicPayload(80)
-		// --tcp-close-after 2: FIN must ride on the 2nd SENT response.
-		setupServerRespond(t, objs, false, false, 64, want, 2)
-		iss := handshake(t, objs, false)
-
-		// Request 1 (101..165) -> 1st sent response [S+1, S+81) ack=165 (NO FIN).
-		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))
-		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("1st resp: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
-		}
-
-		// Pipelined Request 2 (165..229, ack=S+1) and Request 3 (229..293, ack=S+1) arrive while
-		// Response 1 is still unacknowledged: both queued pending, flow stays ESTABLISHED (FinSent=0).
-		if ret, _ = srvRun(t, objs, toServer(false, 165, iss+1, tcpACK|tcpPSH, 64)); ret != xdpDrop {
-			t.Fatalf("pipelined req 2: ret %d, want XDP_DROP", ret)
-		}
-		if ret, _ = srvRun(t, objs, toServer(false, 229, iss+1, tcpACK|tcpPSH, 64)); ret != xdpDrop {
-			t.Fatalf("pipelined req 3: ret %d, want XDP_DROP", ret)
-		}
-		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsEstablished || f.FinSent != 0 || f.RespsSent != 1 || f.RespPending != 2 {
-			t.Fatalf("flow while 2 responses pending: ok=%v %+v", ok, f)
-		}
-
-		// Duplicate ACK at S+1 resends 1st response [S+1, S+81) STILL WITHOUT FIN.
-		ret, d = srvRun(t, objs, toServer(false, 293, iss+1, tcpACK, 0))
-		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 293 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("resend of 1st resp: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
-		}
-
-		// Peer ACKs 1st response (seq=293, ack=S+81) -> emits 2nd response [S+81, S+161) WITH FIN!
-		ret, d = srvRun(t, objs, toServer(false, 293, iss+81, tcpACK, 0))
-		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 293 || !bytes.Equal(d.tcp.Payload, want) {
-			t.Fatalf("2nd sent resp should carry FIN: ret %d flags %#x seq %d ack %d len %d",
-				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
-		}
-		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsFinWait || f.FinSent != 1 || f.RespsSent != 2 || f.RespPending != 0 || f.SndNxt != iss+162 {
-			t.Fatalf("flow after 2nd sent resp+FIN: ok=%v %+v", ok, f)
-		}
-
-		// Peer ACKs 2nd response + FIN (seq=293, ack=S+162) -> no 3rd response after our FIN!
-		if ret, _ = srvRun(t, objs, toServer(false, 293, iss+162, tcpACK, 0)); ret != xdpDrop {
-			t.Fatalf("ACK of 2nd resp+FIN: ret %d, want XDP_DROP", ret)
-		}
-		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.FinSent != 1 {
-			t.Fatalf("close-after-2 stats: %+v", st)
-		}
 	})
 
 	t.Run("malformed_mss_opt_len_ignored_respond_off_and_on", func(t *testing.T) {
@@ -4065,6 +3977,418 @@ func TestTcpServerRespondRound2Fixes(t *testing.T) {
 			if st := srvStats(t, objs); st.BadLen != 0 || st.ResponsesSent != 1 {
 				t.Fatalf("v6=%v stats: %+v", tc.v6, st)
 			}
+		}
+	})
+}
+
+func TestTcpServerRespondRound3Fixes(t *testing.T) {
+	t.Run("pipelined_request_while_resp_in_flight_resent_then_accepted", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		want := deterministicPayload(80)
+		setupServerRespond(t, objs, false, false, 100, want, 0)
+		iss := handshake(t, objs, false)
+
+		// 1. Request 1 (101..201) -> Response 1 [S+1, S+81) ack=201.
+		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 100))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 201 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("resp 1: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+
+		// 2. Pipelined Request 2 (201..301, ack=S+1) arrives while Response 1 is unacknowledged:
+		// NOT accepted (rcv_nxt stays 201, bytes_rcvd stays 100, req_bytes stays 0), and Response 1
+		// is resent with ack=201 (counted in resp_retransmits).
+		ret, d = srvRun(t, objs, toServer(false, 201, iss+1, tcpACK|tcpPSH, 100))
+		if ret != xdpTx {
+			t.Fatalf("pipelined req 2 while resp 1 in flight: ret %d, want XDP_TX (resent resp 1 ack=201)", ret)
+		}
+		if tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 201 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("pipelined req 2 while resp 1 in flight: flags %#x seq %d ack %d len %d, want resent resp 1 ack=201",
+				tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.RcvNxt != 201 || f.BytesRcvd != 100 || f.ReqBytes != 0 || f.SndUna != iss+1 || f.SndNxt != iss+81 || f.RespInFlight != 80 || f.RespsSent != 1 {
+			t.Fatalf("flow after unaccepted pipelined req 2: ok=%v %+v", ok, f)
+		}
+		if st := srvStats(t, objs); st.ResponsesSent != 1 || st.RespRetransmits != 1 || st.BytesRcvd != 100 || st.DataSegs != 1 {
+			t.Fatalf("stats after unaccepted pipelined req 2: %+v", st)
+		}
+
+		// 3. Peer ACKs Response 1 (seq=301, ack=S+81) -> clears RespInFlight, rcv_nxt remains 201.
+		if ret, _ = srvRun(t, objs, toServer(false, 301, iss+81, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("ACK of resp 1: ret %d, want XDP_DROP", ret)
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.RcvNxt != 201 || f.RespInFlight != 0 || f.SndUna != iss+81 {
+			t.Fatalf("flow after ACK of resp 1: ok=%v %+v", ok, f)
+		}
+
+		// 4. Peer's RTO retransmits Request 2 (201..301, ack=S+81) -> accepted and answered with Response 2 [S+81, S+161) ack=301.
+		ret, d = srvRun(t, objs, toServer(false, 201, iss+81, tcpACK|tcpPSH, 100))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 301 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("retransmitted req 2: ret %d flags %#x seq %d ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if ret, _ = srvRun(t, objs, toServer(false, 301, iss+161, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("ACK of resp 2: ret %d, want XDP_DROP", ret)
+		}
+		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.RespRetransmits != 1 || st.BytesSent != 160 || st.BytesRcvd != 200 || st.DataSegs != 2 {
+			t.Fatalf("final stats: %+v", st)
+		}
+	})
+
+	t.Run("principal_round3_three_requests_lost_ack_no_stall", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		want := deterministicPayload(80)
+		setupServerRespond(t, objs, false, false, 64, want, 0)
+		iss := handshake(t, objs, false)
+
+		// 1. Req 1 (101..165, ack=S+1) -> Resp 1 [S+1, S+81) ack=165.
+		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("step 1 resp 1: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+
+		// 2. Pipelined Req 2 (165..229, ack=S+1) while Resp 1 in flight -> not accepted, resends Resp 1 [S+1, S+81) ack=165.
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx {
+			t.Fatalf("step 2 pipelined req 2: ret %d, want XDP_TX (resent resp 1 ack=165)", ret)
+		}
+		if tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("step 2 pipelined req 2: flags %#x seq %d ack %d", tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+
+		// 3. Pipelined Req 3 (229..293, ack=S+1) behind unaccepted Req 2 -> OOO (229 > 165), pure dup-ACK (seq=S+81, ack=165, len=0).
+		ret, d = srvRun(t, objs, toServer(false, 229, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+81 || d.tcp.Ack != 165 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("step 3 pipelined req 3 OOO: ret %d flags %#x seq %d ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+
+		// 4. Peer receives Resp 1 (ack=165) and sends pure ACK of Resp 1 (seq=293, ack=S+81) -> clears RespInFlight.
+		if ret, _ = srvRun(t, objs, toServer(false, 293, iss+81, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("step 4 pure ACK S+81: ret %d, want XDP_DROP", ret)
+		}
+
+		// 5. Peer RTO retransmits Req 2 (165..229, ack=S+81) -> accepted, emits Resp 2 [S+81, S+161) ack=229
+		// (leaving Req 3 229..293 unacknowledged at the peer).
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+81, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 229 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("step 5 RTO req 2 -> resp 2: ret %d flags %#x seq %d ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+
+		// 6. Peer receives Resp 2 (ack=229), sends pure ACK (seq=293, ack=S+161), and THAT PURE ACK IS LOST!
+		// Because Req 3 (229..293) is still unacknowledged at the peer (peer SND.UNA == 229), peer's RTO
+		// fires and retransmits Req 3 (229..293, ack=S+161): responder processes ack=S+161 first, accepts
+		// Req 3, and emits Resp 3 [S+161, S+241) ack=293 (suppose Resp 3 is ALSO lost once on the wire).
+		ret, d = srvRun(t, objs, toServer(false, 229, iss+161, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+161 || d.tcp.Ack != 293 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("step 6 RTO req 3 after lost ACK S+161 -> resp 3: ret %d flags %#x seq %d ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+
+		// 7. If Resp 3 was also lost, Req 3 (229..293) is still unacknowledged at the peer, so peer's next
+		// RTO retransmits Req 3 (229..293, ack=S+161) -> resends Resp 3 [S+161, S+241) ack=293.
+		ret, d = srvRun(t, objs, toServer(false, 229, iss+161, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+161 || d.tcp.Ack != 293 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("step 7 RTO req 3 resend of resp 3: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+
+		// 8. Peer receives Resp 3 and sends pure ACK (seq=293, ack=S+241) -> all 3 responses acknowledged, idle.
+		if ret, _ = srvRun(t, objs, toServer(false, 293, iss+241, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("step 8 final ACK S+241: ret %d, want XDP_DROP", ret)
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsEstablished || f.RespInFlight != 0 || f.RespsSent != 3 || f.SndUna != iss+241 || f.RcvNxt != 293 {
+			t.Fatalf("final flow: ok=%v %+v", ok, f)
+		}
+		if st := srvStats(t, objs); st.ResponsesSent != 3 || st.RespRetransmits != 2 || st.BytesSent != 240 || st.BytesRcvd != 192 {
+			t.Fatalf("final 3-request pipeline stats: %+v", st)
+		}
+	})
+
+	t.Run("pipelined_request_then_half_close_fin", func(t *testing.T) {
+		want := deterministicPayload(80)
+
+		// 1. Two pipelined requests followed by a separate half-close FIN (nc -N / shutdown(SHUT_WR)):
+		// every completed request gets its response, then our FIN.
+		objs := sharedTCPServerObjs(t)
+		setupServerRespond(t, objs, false, false, 64, want, 0)
+		iss := handshake(t, objs, false)
+
+		// Req 1 (101..165) -> Resp 1 [S+1, S+81) ack=165.
+		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("sep-FIN req 1: ret %d seq %d ack %d", ret, d.tcp.Seq, d.tcp.Ack)
+		}
+		// Pipelined Req 2 (165..229, ack=S+1) -> not accepted, resends Resp 1 ack=165.
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx {
+			t.Fatalf("sep-FIN pipelined req 2: ret %d, want XDP_TX (resent resp 1 ack=165)", ret)
+		}
+		if d.tcp.Seq != iss+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("sep-FIN pipelined req 2: seq %d ack %d", d.tcp.Seq, d.tcp.Ack)
+		}
+		// Separate half-close FIN (seq=229, ack=S+1) -> OOO (229 > rcv_nxt=165), pure dup-ACK ack=165, stays ESTABLISHED.
+		ret, d = srvRun(t, objs, toServer(false, 229, iss+1, tcpFIN|tcpACK, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+81 || d.tcp.Ack != 165 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("sep-FIN early FIN: ret %d flags %#x seq %d ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsEstablished || f.RcvNxt != 165 {
+			t.Fatalf("sep-FIN flow after early FIN: ok=%v %+v", ok, f)
+		}
+		// Peer receives Resp 1, RTO retransmits Req 2 (165..229, ack=S+81) -> Resp 2 [S+81, S+161) ack=229.
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+81, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 229 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("sep-FIN RTO req 2 -> resp 2: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+		// Peer retransmits its unacknowledged FIN (seq=229, ack=S+81, crossing Resp 2) -> LAST_ACK, our FIN at S+161 ack=230.
+		ret, d = srvRun(t, objs, toServer(false, 229, iss+81, tcpFIN|tcpACK, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK || d.tcp.Seq != iss+161 || d.tcp.Ack != 230 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("sep-FIN peer FIN -> our FIN: ret %d flags %#x seq %d ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		// Final ACK covering Resp 2 + our FIN (seq=230, ack=S+162) closes cleanly.
+		if ret, _ = srvRun(t, objs, toServer(false, 230, iss+162, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("sep-FIN final ACK: ret %d, want XDP_DROP", ret)
+		}
+		if st := srvStats(t, objs); st.Closed != 1 || st.ResponsesSent != 2 || st.BytesSent != 160 || st.BytesRcvd != 128 {
+			t.Fatalf("sep-FIN stats: %+v", st)
+		}
+
+		// 2. Pipelined Req 2 + FIN in one segment while Resp 1 is unacknowledged:
+		// under rule 2, a FIN with new data while a response is unacked is not accepted;
+		// once peer ACKs Resp 1 and retransmits Req 2 + FIN, Resp 2 + our FIN are sent.
+		objs = sharedTCPServerObjs(t)
+		setupServerRespond(t, objs, false, false, 64, want, 0)
+		iss = handshake(t, objs, false)
+		if ret, _ = srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64)); ret != xdpTx {
+			t.Fatalf("coalesced-FIN req 1: ret %d", ret)
+		}
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+1, tcpFIN|tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("coalesced-FIN pipelined req2+FIN while resp1 unacked: ret %d flags %#x seq %d ack %d len %d, want resent resp 1 ack=165",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsEstablished || f.RcvNxt != 165 || f.FinSent != 0 {
+			t.Fatalf("coalesced-FIN flow after unaccepted req2+FIN: ok=%v %+v", ok, f)
+		}
+		// Peer receives Resp 1 and RTO retransmits Req 2 + FIN (165..229+FIN, ack=S+81) -> Resp 2 + our FIN (seq=S+81, ack=230).
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+81, tcpFIN|tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 230 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("coalesced-FIN RTO req2+FIN: ret %d flags %#x seq %d ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if ret, _ = srvRun(t, objs, toServer(false, 230, iss+162, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("coalesced-FIN final ACK: ret %d, want XDP_DROP", ret)
+		}
+		if st := srvStats(t, objs); st.Closed != 1 || st.ResponsesSent != 2 || st.BytesSent != 160 || st.BytesRcvd != 128 {
+			t.Fatalf("coalesced-FIN stats: %+v", st)
+		}
+
+		// 3. --tcp-close-after 2 with 3 pipelined requests: FIN rides on the 2nd sent response.
+		objs = sharedTCPServerObjs(t)
+		setupServerRespond(t, objs, false, false, 64, want, 2)
+		iss = handshake(t, objs, false)
+		ret, d = srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 {
+			t.Fatalf("close-after-2 req 1: ret %d flags %#x", ret, tcpFlags(d.tcp))
+		}
+		// Pipelined Req 2 resends Resp 1 STILL WITHOUT FIN; pipelined Req 3 draws OOO dup-ACK.
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 {
+			t.Fatalf("close-after-2 pipelined req 2: ret %d flags %#x", ret, tcpFlags(d.tcp))
+		}
+		ret, d = srvRun(t, objs, toServer(false, 229, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || len(d.tcp.Payload) != 0 || d.tcp.Ack != 165 {
+			t.Fatalf("close-after-2 pipelined req 3: ret %d flags %#x len %d", ret, tcpFlags(d.tcp), len(d.tcp.Payload))
+		}
+		// RTO Req 2 with ack=S+81 emits 2nd response WITH FIN -> TS_FIN_WAIT.
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+81, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 229 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("close-after-2 2nd resp+FIN: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+		// RTO Req 3 with ack=S+162 in FIN_WAIT is accepted with bare ACK (no 3rd response).
+		ret, d = srvRun(t, objs, toServer(false, 229, iss+162, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Ack != 293 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("close-after-2 req 3 in FIN_WAIT: ret %d flags %#x ack %d len %d", ret, tcpFlags(d.tcp), d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if st := srvStats(t, objs); st.ResponsesSent != 2 || st.FinSent != 1 {
+			t.Fatalf("close-after-2 stats: %+v", st)
+		}
+	})
+
+	t.Run("out_of_order_data_while_resp_in_flight_pure_dupack", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		want := deterministicPayload(80)
+		setupServerRespond(t, objs, false, false, 64, want, 0)
+		iss := handshake(t, objs, false)
+
+		// Req 1 (101..165) -> Resp 1 [S+1, S+81) ack=165 (in flight).
+		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("resp 1: ret %d seq %d ack %d", ret, d.tcp.Seq, d.tcp.Ack)
+		}
+
+		// Peer's 165..229 was lost in the network; three subsequent segments (229..293, 293..357, 357..421)
+		// arrive while Resp 1 is unacknowledged. Each must draw a pure duplicate ACK (no payload) at
+		// seq=S+81, ack=165 so Linux counts 3 duplicate ACKs and fast-retransmits 165..229.
+		for i, seq := range []uint32{229, 293, 357} {
+			ret, d = srvRun(t, objs, toServer(false, seq, iss+1, tcpACK|tcpPSH, 64))
+			if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+81 || d.tcp.Ack != 165 || len(d.tcp.Payload) != 0 {
+				t.Fatalf("OOO seg %d (seq=%d): ret %d flags %#x seq %d ack %d len %d, want pure dup-ACK seq=%d ack=165",
+					i+1, seq, ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload), iss+81)
+			}
+		}
+		if st := srvStats(t, objs); st.OutOfOrder != 3 || st.DupAcksSent != 3 || st.RespRetransmits != 0 || st.BytesRcvd != 64 {
+			t.Fatalf("stats after 3 OOO segments: %+v", st)
+		}
+
+		// Peer fast-retransmits 165..229 (now carrying ack=S+81) -> accepted, emits Resp 2 [S+81, S+161) ack=229.
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+81, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+81 || d.tcp.Ack != 229 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("fast-retransmitted 165..229: ret %d flags %#x seq %d ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+	})
+
+	t.Run("build_failure_on_handshake_completing_segment_counts_accepted_once", func(t *testing.T) {
+		want := deterministicPayload(80)
+		zero := uint32(0)
+
+		// 1. Handshake-completing ACK + FIN (SYN_RCVD -> LAST_ACK, no response triggered):
+		// when reply build fails, accepted (and every other counter except build_errors) must NOT
+		// advance, flow stays SYN_RCVD, and the peer's retransmitted ACK + FIN counts accepted=1.
+		objs := sharedTCPServerObjs(t)
+		setupServerRespond(t, objs, true, false, 64, want, 0)
+		ret, d := srvRun(t, objs, toServer(true, 100, 0, tcpSYN, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpSYN|tcpACK {
+			t.Fatalf("SYN: ret %d", ret)
+		}
+		iss := d.tcp.Seq
+		beforeSynRcvd, ok := srvFlow(t, objs, true)
+		if !ok || beforeSynRcvd.State != tsSynRcvd {
+			t.Fatalf("expected SYN_RCVD flow: ok=%v %+v", ok, beforeSynRcvd)
+		}
+		beforeStats := srvStats(t, objs)
+
+		var cfg BpfTcpSrvCfg
+		if err := objs.TcpSrvCfgMap.Lookup(&zero, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		// IpVersion=7 parses via IPv6 bare path, then fails deterministically in tcp_srv_reply_inner.
+		cfg.IpVersion = 7
+		if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if ret, _ = srvRun(t, objs, toServer(true, 101, iss+1, tcpFIN|tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("failed handshake ACK+FIN build: ret %d, want XDP_DROP", ret)
+		}
+		afterFail, ok := srvFlow(t, objs, true)
+		if !ok || afterFail != beforeSynRcvd {
+			t.Fatalf("failed handshake ACK+FIN mutated flow:\ngot  %+v\nwant %+v", afterFail, beforeSynRcvd)
+		}
+		wantAfterFailStats := beforeStats
+		wantAfterFailStats.BuildErrors = 1
+		if gotStats := srvStats(t, objs); gotStats != wantAfterFailStats {
+			t.Fatalf("failed handshake ACK+FIN changed counters other than build_errors:\ngot  %+v\nwant %+v", gotStats, wantAfterFailStats)
+		}
+
+		// Peer retransmits handshake-completing ACK + FIN once build succeeds -> accepted=1 (not 2!).
+		cfg.IpVersion = 6
+		if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		ret, d = srvRun(t, objs, toServer(true, 101, iss+1, tcpFIN|tcpACK, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK || d.tcp.Seq != iss+1 || d.tcp.Ack != 102 {
+			t.Fatalf("retransmitted handshake ACK+FIN: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+		if st := srvStats(t, objs); st.Accepted != 1 || st.FinRcvd != 1 || st.FinSent != 1 || st.BuildErrors != 1 {
+			t.Fatalf("stats after retransmitted handshake ACK+FIN: %+v", st)
+		}
+
+		// 2. Handshake-completing ACK + 64B request with --tcp-close-after 1 (SYN_RCVD -> FIN_WAIT):
+		// build failure rolls back SYN_RCVD and all counters except build_errors; retry counts accepted=1.
+		objs = sharedTCPServerObjs(t)
+		setupServerRespond(t, objs, false, false, 64, want, 1)
+		if err := objs.TcpSrvCfgMap.Lookup(&zero, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		cfg.Mtu = 9000
+		cfg.Mss = 2500
+		cfg.RespBytes = 2049
+		if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		syn4 := toServer(false, 100, 0, tcpSYN, 0)
+		syn4.opts = []layers.TCPOption{mssOpt(2500)}
+		ret, d = srvRun(t, objs, syn4)
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpSYN|tcpACK {
+			t.Fatalf("SYN4: ret %d", ret)
+		}
+		iss4 := d.tcp.Seq
+		beforeSyn4, ok := srvFlow(t, objs, false)
+		if !ok || beforeSyn4.State != tsSynRcvd {
+			t.Fatalf("expected SYN_RCVD flow: ok=%v %+v", ok, beforeSyn4)
+		}
+		beforeStats4 := srvStats(t, objs)
+
+		if ret, _ = srvRun(t, objs, toServer(false, 101, iss4+1, tcpACK|tcpPSH, 64)); ret != xdpDrop {
+			t.Fatalf("failed handshake ACK+64B build: ret %d, want XDP_DROP", ret)
+		}
+		afterFail4, ok := srvFlow(t, objs, false)
+		if !ok || afterFail4 != beforeSyn4 {
+			t.Fatalf("failed handshake ACK+64B mutated flow:\ngot  %+v\nwant %+v", afterFail4, beforeSyn4)
+		}
+		wantStats4 := beforeStats4
+		wantStats4.BuildErrors = 1
+		if gotStats := srvStats(t, objs); gotStats != wantStats4 {
+			t.Fatalf("failed handshake ACK+64B changed counters:\ngot  %+v\nwant %+v", gotStats, wantStats4)
+		}
+
+		cfg.RespBytes = uint16(len(want))
+		if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		ret, d = srvRun(t, objs, toServer(false, 101, iss4+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != iss4+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("retransmitted handshake ACK+64B: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+		if st := srvStats(t, objs); st.Accepted != 1 || st.ResponsesSent != 1 || st.FinSent != 1 || st.BuildErrors != 1 {
+			t.Fatalf("stats after retransmitted handshake ACK+64B: %+v", st)
+		}
+
+		// 3. Build failure on OOO, PAWS reject, and ack > snd_nxt replies also changes no counter
+		// except build_errors.
+		objs = sharedTCPServerObjs(t)
+		setupServerRespond(t, objs, true, false, 64, want, 0)
+		iss6, synTS6 := handshakeWithOpts(t, objs, true, []layers.TCPOption{tsOpt(1000, 0)}, nil)
+		if err := objs.TcpSrvCfgMap.Lookup(&zero, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		cfg.IpVersion = 7
+		if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		baseStats6 := srvStats(t, objs)
+		baseFlow6, _ := srvFlow(t, objs, true)
+
+		ooo6 := toServer(true, 200, iss6+1, tcpACK|tcpPSH, 32)
+		ooo6.opts = []layers.TCPOption{tsOpt(1020, synTS6)}
+		paws6 := toServer(true, 101, iss6+1, tcpACK|tcpPSH, 32)
+		paws6.opts = []layers.TCPOption{tsOpt(500, synTS6)}
+		beyond6 := toServer(true, 101, iss6+99, tcpACK, 0)
+		beyond6.opts = []layers.TCPOption{tsOpt(1020, synTS6)}
+		for i, badReplySeg := range []seg{ooo6, paws6, beyond6} {
+			if ret, _ = srvRun(t, objs, badReplySeg); ret != xdpDrop {
+				t.Fatalf("subcase %d failed build: ret %d, want XDP_DROP", i, ret)
+			}
+		}
+		wantStats6 := baseStats6
+		wantStats6.BuildErrors = 3
+		if gotStats := srvStats(t, objs); gotStats != wantStats6 {
+			t.Fatalf("failed OOO/PAWS/ack-beyond builds changed counters:\ngot  %+v\nwant %+v", gotStats, wantStats6)
+		}
+		if gotFlow, ok := srvFlow(t, objs, true); !ok || gotFlow != baseFlow6 {
+			t.Fatalf("failed OOO/PAWS/ack-beyond builds mutated flow:\ngot  %+v\nwant %+v", gotFlow, baseFlow6)
 		}
 	})
 }
