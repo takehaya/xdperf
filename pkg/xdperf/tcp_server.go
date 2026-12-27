@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -29,6 +30,7 @@ const (
 	tcpSrvFinWait     uint8 = 4
 	tcpSrvTimeWait    uint8 = 5
 	tcpSrvMaxResp     int   = 2048
+	tcpTSOptLen       int   = 12 // NOP(2) + RFC 7323 Timestamps(10), mirrors TCP_TS_OPT_LEN
 )
 
 // tcpServerSweep holds what the control-plane sweeper removed from the flow
@@ -61,17 +63,18 @@ type tcpListen struct {
 }
 
 func parseTCPRespondSize(v string) (uint64, error) {
-	if v == "" {
+	s := strings.ToLower(v)
+	if s == "" {
 		return 0, fmt.Errorf("empty size")
 	}
-	mult, num := uint64(1), v
+	mult, num := uint64(1), s
 	switch {
-	case strings.HasSuffix(v, "k"):
-		mult, num = 1000, strings.TrimSuffix(v, "k")
-	case strings.HasSuffix(v, "m"):
-		mult, num = 1000*1000, strings.TrimSuffix(v, "m")
-	case strings.HasSuffix(v, "g"):
-		mult, num = 1000*1000*1000, strings.TrimSuffix(v, "g")
+	case strings.HasSuffix(s, "k"):
+		mult, num = 1000, strings.TrimSuffix(s, "k")
+	case strings.HasSuffix(s, "m"):
+		mult, num = 1000*1000, strings.TrimSuffix(s, "m")
+	case strings.HasSuffix(s, "g"):
+		mult, num = 1000*1000*1000, strings.TrimSuffix(s, "g")
 	}
 	n, err := strconv.ParseUint(num, 10, 64)
 	if err != nil || n == 0 || n > ^uint64(0)/mult {
@@ -83,8 +86,8 @@ func parseTCPRespondSize(v string) (uint64, error) {
 // ParseTCPRespond validates --tcp-respond Q:R, --tcp-close-after N, and
 // --tcp-respond-file PATH. Returns reqBytes=0, respBytes=0 when spec is empty.
 func ParseTCPRespond(spec string, closeAfter int, filePath string) (uint32, uint16, error) {
-	if closeAfter < 0 {
-		return 0, 0, fmt.Errorf("--tcp-close-after must be non-negative")
+	if closeAfter < 0 || uint64(closeAfter) > math.MaxUint32 {
+		return 0, 0, fmt.Errorf("--tcp-close-after must be in 0..%d", uint32(math.MaxUint32))
 	}
 	if spec == "" {
 		if closeAfter > 0 {
@@ -229,8 +232,23 @@ func (x *Xdperf) resolveTCPListen() (*tcpListen, error) {
 	return l, nil
 }
 
-// resolveTCPServerRespond validates --tcp-respond against the resolved MSS and
-// loads any --tcp-respond-file payload into l.
+func (x *Xdperf) effectiveTCPServerMSS(l *tcpListen) int {
+	eff := int(l.mss)
+	if x.Device != nil && x.Device.MTU > 0 {
+		ipLen := 20
+		if l.ipVersion == 6 {
+			ipLen = 40
+		}
+		if maxMSS := x.Device.MTU - tcpHeaderLen - ipLen; maxMSS < eff {
+			eff = maxMSS
+		}
+	}
+	return eff
+}
+
+// resolveTCPServerRespond validates --tcp-respond against the resolved MSS
+// (reserving 12 bytes for RFC 7323 Timestamps) and loads any
+// --tcp-respond-file payload into l.
 func (x *Xdperf) resolveTCPServerRespond(l *tcpListen) error {
 	reqBytes, respBytes, err := ParseTCPRespond(x.cfg.TCPRespond, x.cfg.TCPCloseAfter, x.cfg.TCPRespondFile)
 	if err != nil {
@@ -239,8 +257,13 @@ func (x *Xdperf) resolveTCPServerRespond(l *tcpListen) error {
 	if respBytes == 0 {
 		return nil
 	}
-	if respBytes > l.mss {
-		return fmt.Errorf("--tcp-respond response size %d exceeds effective MSS %d (single-segment responder limit; use xdperf-sink -respond for multi-segment responses)", respBytes, l.mss)
+	effMSS := x.effectiveTCPServerMSS(l)
+	if int(respBytes) > effMSS {
+		return fmt.Errorf("--tcp-respond response size %d exceeds effective MSS %d (single-segment responder limit; use xdperf-sink -respond for multi-segment responses)", respBytes, effMSS)
+	}
+	maxWithTS := max(effMSS-tcpTSOptLen, 0)
+	if int(respBytes) > maxWithTS {
+		return fmt.Errorf("--tcp-respond response size %d exceeds %d (effective MSS %d minus %d bytes for RFC 7323 Timestamps, which any peer may negotiate)", respBytes, maxWithTS, effMSS, tcpTSOptLen)
 	}
 	l.reqBytes = reqBytes
 	l.respBytes = respBytes

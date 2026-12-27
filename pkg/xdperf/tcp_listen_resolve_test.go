@@ -1,11 +1,14 @@
 package xdperf
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -275,4 +278,137 @@ func setupListenTopology(t *testing.T) {
 	add(vlan("tl0.7a", tl0, 7, netlink.VLAN_PROTOCOL_8021AD), "203.0.113.1/24")
 	add(vlan("tl0.8", tl0, 8, netlink.VLAN_PROTOCOL_8021Q), "198.18.0.1/24")
 	add(vlan("other0.7", other0, 7, netlink.VLAN_PROTOCOL_8021Q), "198.18.2.1/24")
+}
+
+func TestResolveTCPServerRespond(t *testing.T) {
+	dir := t.TempDir()
+	validPayload := []byte("HTTP/1.0 200 OK\r\nContent-Length: 18\r\n\r\nhello from xdperf\n")
+	validFile := filepath.Join(dir, "valid.bin")
+	if err := os.WriteFile(validFile, validPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	shortFile := filepath.Join(dir, "short.bin")
+	if err := os.WriteFile(shortFile, validPayload[:len(validPayload)-1], 0600); err != nil {
+		t.Fatal(err)
+	}
+	longFile := filepath.Join(dir, "long.bin")
+	if err := os.WriteFile(longFile, append(append([]byte(nil), validPayload...), '!'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missingFile := filepath.Join(dir, "missing.bin")
+
+	cases := []struct {
+		name        string
+		mtu         int
+		cfg         Config
+		wantErrSub  string
+		wantQ       uint32
+		wantR       uint16
+		wantClose   uint32
+		wantPayload []byte
+	}{
+		{
+			name:       "R exceeds MSS",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPRespond: "64:1449"},
+			wantErrSub: "exceeds effective MSS 1448",
+		},
+		{
+			name:       "R too large with Timestamps on default MSS",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPRespond: "64:1440"},
+			wantErrSub: "Timestamps",
+		},
+		{
+			name:       "R too large with Timestamps on explicit MSS",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPMSS: 1460, TCPRespond: "64:1450"},
+			wantErrSub: "Timestamps",
+		},
+		{
+			name:       "R too large with Timestamps when explicit MSS exceeds MTU",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPMSS: 2000, TCPRespond: "64:1450"},
+			wantErrSub: "Timestamps",
+		},
+		{
+			name:      "R fits default MSS minus 12B Timestamps",
+			mtu:       1500,
+			cfg:       Config{TCPListen: ":5201", TCPRespond: "64:1436"},
+			wantQ:     64,
+			wantR:     1436,
+			wantClose: 0,
+		},
+		{
+			name:       "v6 R too large with Timestamps",
+			mtu:        1500,
+			cfg:        Config{TCPListen: "[::]:5201", TCPRespond: "64:1420"},
+			wantErrSub: "Timestamps",
+		},
+		{
+			name:      "v6 R fits default MSS minus 12B Timestamps",
+			mtu:       1500,
+			cfg:       Config{TCPListen: "[::]:5201", TCPRespond: "64:1416"},
+			wantQ:     64,
+			wantR:     1416,
+			wantClose: 0,
+		},
+		{
+			name:      "R=2048 fits jumbo MTU with Timestamps",
+			mtu:       9000,
+			cfg:       Config{TCPListen: ":5201", TCPMSS: 2060, TCPRespond: "1K:2048", TCPCloseAfter: 3},
+			wantQ:     1000,
+			wantR:     2048,
+			wantClose: 3,
+		},
+		{
+			name:       "missing file",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPRespond: fmt.Sprintf("64:%d", len(validPayload)), TCPRespondFile: missingFile},
+			wantErrSub: "read --tcp-respond-file",
+		},
+		{
+			name:       "file shorter than R",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPRespond: fmt.Sprintf("64:%d", len(validPayload)), TCPRespondFile: shortFile},
+			wantErrSub: "want exact R=",
+		},
+		{
+			name:       "file longer than R",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPRespond: fmt.Sprintf("64:%d", len(validPayload)), TCPRespondFile: longFile},
+			wantErrSub: "want exact R=",
+		},
+		{
+			name:        "valid file",
+			mtu:         1500,
+			cfg:         Config{TCPListen: ":5201", TCPRespond: fmt.Sprintf("64:%d", len(validPayload)), TCPCloseAfter: 1, TCPRespondFile: validFile},
+			wantQ:       64,
+			wantR:       uint16(len(validPayload)),
+			wantClose:   1,
+			wantPayload: validPayload,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := resolveListenForTest(t, noSuchLink, tc.mtu, tc.cfg)
+			if tc.wantErrSub != "" {
+				if r.err == "" || !strings.Contains(r.err, tc.wantErrSub) {
+					t.Fatalf("error = %q, want substring %q", r.err, tc.wantErrSub)
+				}
+				return
+			}
+			if r.err != "" {
+				t.Fatalf("unexpected error: %s", r.err)
+			}
+			if r.l.reqBytes != tc.wantQ || r.l.respBytes != tc.wantR || r.l.closeAfter != tc.wantClose {
+				t.Fatalf("got Q=%d R=%d close=%d, want Q=%d R=%d close=%d",
+					r.l.reqBytes, r.l.respBytes, r.l.closeAfter, tc.wantQ, tc.wantR, tc.wantClose)
+			}
+			if !bytes.Equal(r.l.respPayload, tc.wantPayload) {
+				t.Fatalf("payload = %q, want %q", r.l.respPayload, tc.wantPayload)
+			}
+		})
+	}
 }

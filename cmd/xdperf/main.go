@@ -243,7 +243,7 @@ func newApp(version string) *cli.App {
 		cli.StringFlag{
 			Name:   "tcp-respond",
 			EnvVar: "XDPERF_TCP_RESPOND",
-			Usage:  "TCP responder: single-segment response mode Q:R (send R bytes after every Q request bytes, 1 <= R <= min(effective_mss, 2048))",
+			Usage:  "TCP responder: single-segment response mode Q:R (send R bytes after every Q request bytes, 1 <= R <= min(effective_mss-12, 2048))",
 		},
 		cli.IntFlag{
 			Name:   "tcp-close-after",

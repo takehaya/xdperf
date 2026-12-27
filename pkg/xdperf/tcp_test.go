@@ -2,6 +2,7 @@ package xdperf
 
 import (
 	"encoding/binary"
+	"math"
 	"net"
 	"testing"
 	"time"
@@ -258,6 +259,7 @@ func TestParseTCPListenSpec(t *testing.T) {
 
 func TestParseTCPRespond(t *testing.T) {
 	cases := []struct {
+		name       string
 		spec       string
 		closeAfter int
 		file       string
@@ -265,25 +267,33 @@ func TestParseTCPRespond(t *testing.T) {
 		wantR      uint16
 		wantErr    bool
 	}{
-		{"", 0, "", 0, 0, false},
-		{"64:256", 0, "", 64, 256, false},
-		{"1k:2048", 2, "resp.bin", 1000, 2048, false},
-		{"1:1", 1, "", 1, 1, false},
-		{"1m:137", 0, "", 1000000, 137, false},
-		{"", 1, "", 0, 0, true},
-		{"", -1, "", 0, 0, true},
-		{"", 0, "resp.bin", 0, 0, true},
-		{"64:256", -1, "", 0, 0, true},
-		{"64", 0, "", 0, 0, true},
-		{":256", 0, "", 0, 0, true},
-		{"64:", 0, "", 0, 0, true},
-		{"0:256", 0, "", 0, 0, true},
-		{"64:0", 0, "", 0, 0, true},
-		{"64:2049", 0, "", 0, 0, true},
-		{"abc:256", 0, "", 0, 0, true},
+		{"empty", "", 0, "", 0, 0, false},
+		{"plain", "64:256", 0, "", 64, 256, false},
+		{"lower_k", "1k:2048", 2, "resp.bin", 1000, 2048, false},
+		{"one_one", "1:1", 1, "", 1, 1, false},
+		{"lower_m", "1m:137", 0, "", 1000000, 137, false},
+		{"lower_g", "4g:64", 0, "", 4000000000, 64, false},
+		{"upper_K", "1K:2K", 0, "", 1000, 2000, false},
+		{"upper_M", "2M:1K", 0, "", 2000000, 1000, false},
+		{"upper_G", "1G:64", 0, "", 1000000000, 64, false},
+		{"max_close_after", "64:256", math.MaxUint32, "", 64, 256, false},
+		{"close_after_overflow", "64:256", math.MaxUint32 + 1, "", 0, 0, true},
+		{"close_after_without_respond", "", 1, "", 0, 0, true},
+		{"neg_close_after_empty", "", -1, "", 0, 0, true},
+		{"file_without_respond", "", 0, "resp.bin", 0, 0, true},
+		{"neg_close_after", "64:256", -1, "", 0, 0, true},
+		{"no_colon", "64", 0, "", 0, 0, true},
+		{"extra_colon", "1:2:3", 0, "", 0, 0, true},
+		{"empty_q", ":256", 0, "", 0, 0, true},
+		{"empty_r", "64:", 0, "", 0, 0, true},
+		{"zero_q", "0:256", 0, "", 0, 0, true},
+		{"zero_r", "64:0", 0, "", 0, 0, true},
+		{"q_overflow_u32", "5g:64", 0, "", 0, 0, true},
+		{"r_over_2048", "64:2049", 0, "", 0, 0, true},
+		{"bad_q", "abc:256", 0, "", 0, 0, true},
 	}
 	for _, tc := range cases {
-		t.Run(tc.spec, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			q, r, err := ParseTCPRespond(tc.spec, tc.closeAfter, tc.file)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("ParseTCPRespond(%q, %d, %q) err = %v, wantErr %v", tc.spec, tc.closeAfter, tc.file, err, tc.wantErr)

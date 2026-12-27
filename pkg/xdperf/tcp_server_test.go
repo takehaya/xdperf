@@ -1,6 +1,8 @@
 package xdperf
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"reflect"
 	"testing"
@@ -142,5 +144,101 @@ func TestSweepTCPServerFlows(t *testing.T) {
 	if exists(2) || !exists(4) || exists(5) || exists(8) || sw.closedImplicit.Load() != 4 {
 		t.Fatalf("shutdown sweep: 2=%v 4=%v 5=%v 8=%v closed_implicit %d",
 			exists(2), exists(4), exists(5), exists(8), sw.closedImplicit.Load())
+	}
+}
+
+func TestInitTCPServerRespMap(t *testing.T) {
+	spec, err := coreelf.LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ms := spec.Maps["tcp_srv_resp_map"].Copy()
+	m, err := ebpf.NewMap(ms)
+	if err != nil {
+		t.Fatalf("create tcp_srv_resp_map: %v", err)
+	}
+	defer m.Close()
+
+	x := &Xdperf{bpfobjs: &coreelf.BpfObjects{BpfMaps: coreelf.BpfMaps{TcpSrvRespMap: m}}}
+
+	// Independent RFC 1071 16-bit one's-complement checksum over header + payload.
+	independentChecksum := func(hdr, payload []byte) uint16 {
+		buf := make([]byte, 0, len(hdr)+len(payload))
+		buf = append(buf, hdr...)
+		buf = append(buf, payload...)
+		var sum uint32
+		for i := 0; i+1 < len(buf); i += 2 {
+			sum += uint32(binary.BigEndian.Uint16(buf[i : i+2]))
+		}
+		if len(buf)%2 == 1 {
+			sum += uint32(buf[len(buf)-1]) << 8
+		}
+		for sum>>16 != 0 {
+			sum = (sum & 0xffff) + (sum >> 16)
+		}
+		return ^uint16(sum)
+	}
+
+	payload := make([]byte, tcpSrvMaxResp)
+	for i := range payload {
+		payload[i] = byte((i*37 + (i>>8)*13 + 0xa5) & 0xff)
+	}
+	if err := x.initTCPServerRespMap(&tcpListen{respBytes: uint16(tcpSrvMaxResp), respPayload: payload}); err != nil {
+		t.Fatalf("initTCPServerRespMap: %v", err)
+	}
+
+	zero := uint32(0)
+	var got coreelf.BpfTcpSrvResp
+	if err := m.Lookup(&zero, &got); err != nil {
+		t.Fatalf("lookup tcp_srv_resp_map: %v", err)
+	}
+	if !bytes.Equal(got.Data[:tcpSrvMaxResp], payload) {
+		t.Fatal("stored payload data mismatch")
+	}
+	for i := tcpSrvMaxResp; i < len(got.Data); i++ {
+		if got.Data[i] != 0 {
+			t.Fatalf("trailing padding byte %d = %#x, want 0", i, got.Data[i])
+		}
+	}
+
+	// Synthetic even-length pseudo + TCP header (32B) with non-trivial carries.
+	hdr := []byte{
+		192, 0, 2, 1, 192, 0, 2, 2, 0, 6, 0x05, 0xa0,
+		0x14, 0x51, 0x9c, 0x40, 0xde, 0xad, 0xbe, 0xef,
+		0x12, 0x34, 0x56, 0x78, 0x80, 0x18, 0xff, 0xff,
+		0x00, 0x00, 0x00, 0x00,
+	}
+	var hdrSum uint32
+	for i := 0; i < len(hdr); i += 2 {
+		hdrSum += uint32(binary.BigEndian.Uint16(hdr[i : i+2]))
+	}
+	for n := 0; n <= tcpSrvMaxResp; n++ {
+		total := hdrSum + got.CsumPrefix[n]
+		for total>>16 != 0 {
+			total = (total & 0xffff) + (total >> 16)
+		}
+		gotCsum := ^uint16(total)
+		wantCsum := independentChecksum(hdr, payload[:n])
+		if gotCsum != wantCsum {
+			t.Fatalf("csum_prefix[%d] = %#x -> folded %#04x, want %#04x", n, got.CsumPrefix[n], gotCsum, wantCsum)
+		}
+	}
+
+	// Default zero payload (no --tcp-respond-file) must overwrite previous map contents with zeroes.
+	if err := x.initTCPServerRespMap(&tcpListen{respBytes: 128}); err != nil {
+		t.Fatalf("initTCPServerRespMap zero payload: %v", err)
+	}
+	if err := m.Lookup(&zero, &got); err != nil {
+		t.Fatalf("lookup zero payload: %v", err)
+	}
+	for i, b := range got.Data {
+		if b != 0 {
+			t.Fatalf("zero payload data[%d] = %#x, want 0", i, b)
+		}
+	}
+	for i := 0; i <= 128; i++ {
+		if got.CsumPrefix[i] != 0 {
+			t.Fatalf("zero payload csum_prefix[%d] = %#x, want 0", i, got.CsumPrefix[i])
+		}
 	}
 }

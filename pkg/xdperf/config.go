@@ -70,7 +70,7 @@ type Config struct {
 	TCPMaxConns    int    // flow table size (LRU)
 	TCPAckEvery    int    // ACK every N in-order data segments
 	TCPTunnel      bool   // parse and reply inside symmetric outer tunnels
-	TCPRespond     string // "Q:R" single-segment response mode (1 <= R <= min(effective_mss, 2048))
+	TCPRespond     string // "Q:R" single-segment response mode (1 <= R <= min(effective_mss-12, 2048))
 	TCPCloseAfter  int    // piggyback FIN on N-th response (requires TCPRespond)
 	TCPRespondFile string // file with exact R bytes to send as response payload (requires TCPRespond)
 	// TCPSweepAfter retires LAST_ACK / SYN_RCVD entries idle for this long;
