@@ -170,7 +170,7 @@ func (x *Xdperf) initPacingMaps() error {
 		return fmt.Errorf("failed to get possible CPU: %w", err)
 	}
 	entries := len(x.pacing.gapsPS[0]) // equal for all workers
-	if err := coreelf.LoadPacedProgram(x.bpfobjs, x.bpfSpec, uint32(entries)); err != nil {
+	if err := coreelf.LoadPacedProgram(x.bpfobjs, x.bpfSpec, uint32(entries), x.cfg.DebugMode > 0); err != nil {
 		return err
 	}
 	row := make([]uint64, numCPUs)

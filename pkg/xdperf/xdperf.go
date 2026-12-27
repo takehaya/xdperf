@@ -353,7 +353,7 @@ func (x *Xdperf) StartClient(ctx context.Context) error {
 		if resp.Schedule != nil {
 			return fmt.Errorf("a schedule cannot be combined with TCP flow variants")
 		}
-		if err := coreelf.LoadMixedProgramsWithFeatures(x.bpfobjs, x.bpfSpec, x.mixed.features); err != nil {
+		if err := coreelf.LoadMixedProgramsWithFeatures(x.bpfobjs, x.bpfSpec, x.mixed.features, x.cfg.DebugMode > 0); err != nil {
 			return err
 		}
 		if x.otlpMeter != nil {
