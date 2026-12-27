@@ -254,9 +254,9 @@ func TestNewXdperfErrorsBeforeLoad(t *testing.T) {
 			want: "device lo does not support native XDP / ndo_xdp_xmit required for live-frame TX",
 		},
 		{
-			name: "plugin file missing",
-			cfg:  Config{Sender: true, Device: dev.Name, PluginPath: emptyDir, PluginName: "simpleudp.go", PluginLanguage: "go"},
-			want: fmt.Sprintf("failed load plugin: failed to read plugin file: open %s/simpleudp.go.wasm: no such file or directory", emptyDir),
+			name:   "plugin file missing",
+			cfg:    Config{Sender: true, Device: dev.Name, PluginPath: emptyDir, PluginName: "simpleudp.go", PluginLanguage: "go"},
+			want:   fmt.Sprintf("failed load plugin: failed to read plugin file: open %s/simpleudp.go.wasm: no such file or directory", emptyDir),
 			noLogs: []string{"xdperf wasm plugin loader initialized"},
 		},
 		{
@@ -304,7 +304,7 @@ func TestNewXdperfReceiver(t *testing.T) {
 	needCPUs(t, 0, 1)
 	dev, peer := vethPair(t, fmt.Sprintf("xdpn%d", os.Getpid()))
 	before := bpfFDs(t)
-	// TCPFlowReport sizes the ring buffer only for a sender; TCPServer sizes
+	// Only streaming reports need the large ring buffer; TCPServer sizes
 	// the responder's flow table and loads its program; swap_resp needs both
 	// Receiver and SwapResp. The CPU list overrides Parallelism.
 	xd, logs, err := newXdperfLogged(t, Config{
@@ -364,7 +364,7 @@ func TestNewXdperfSender(t *testing.T) {
 	// One worker gets all 1000 packets, plus the spare entry.
 	checkMapSizes(t, xd, map[string]uint32{
 		"diff_map": 1001, "tcp_srv_flow_map": 1, "tcp_flow_map": 1, "tcp_slot_map": 1,
-		"tcp_src_ip_map": 1, "tcp_rx_ip_map": 1, "tcp_flow_rb": 16 << 20,
+		"tcp_src_ip_map": 1, "tcp_rx_ip_map": 1, "tcp_flow_rb": 65536,
 	})
 	if v := swapResp(t, xd); v != 0 {
 		t.Errorf("swap_resp = %d without Receiver, want 0", v)

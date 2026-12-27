@@ -30,8 +30,13 @@ func tcpGridVariant(ips uint64, attempts uint32) guest.PacketVariant {
 	return v
 }
 
-// Map sizing runs before port allocation. Exercise both sides of the point
-// where a finite group switches from one port per attempt to a grid.
+func tcpMapEntries(x *Xdperf) (flows, slots, src, rx uint32) {
+	s := x.baseMapSizes()
+	return s["tcp_flow_map"], s["tcp_slot_map"], s["tcp_src_ip_map"], s["tcp_rx_ip_map"]
+}
+
+// Exercise both sides of the point where a finite group switches from
+// one port per attempt to a grid.
 func TestTCPMapSizesCoverPlan(t *testing.T) {
 	cfg := mixedConfig()
 	cfg.Count, cfg.Duration = 0, time.Second
@@ -44,7 +49,6 @@ func TestTCPMapSizesCoverPlan(t *testing.T) {
 				fixed := repeatingTCPVariant(1, "64")
 				fixed.TCPFlow.Connections = nil
 				set.Variants = []guest.PacketVariant{tcpGridVariant(ips, attempts), fixed, tcpGridVariant(17, 0)}
-				flows, slots, src, rx := calculateTCPMapSizes(cfg, resp)
 				x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
 				if err := x.prepareMixed(resp); err != nil {
 					t.Fatalf("base=%d ips=%d attempts=%d: %v", base, ips, attempts, err)
@@ -62,7 +66,8 @@ func TestTCPMapSizesCoverPlan(t *testing.T) {
 						needSrc += g.slots
 					}
 				}
-				if flows < uint32(x.mixed.connections) || slots < uint32(x.mixed.flows) || src < needSrc || rx < needRX {
+				flows, slots, src, rx := tcpMapEntries(x)
+				if flows != uint32(x.mixed.connections) || slots != uint32(x.mixed.flows) || src != needSrc || rx != max(1, needRX) {
 					t.Fatalf("base=%d ips=%d attempts=%d: flow/slot/src/rx %d/%d/%d/%d need %d/%d/%d/%d",
 						base, ips, attempts, flows, slots, src, rx, x.mixed.connections, x.mixed.flows, needSrc, needRX)
 				}
@@ -71,7 +76,7 @@ func TestTCPMapSizesCoverPlan(t *testing.T) {
 	}
 }
 
-func productionTCPPlan(t *testing.T) (*Xdperf, *guest.GeneratorProcessResponse) {
+func productionTCPPlan(t *testing.T) *Xdperf {
 	t.Helper()
 	resp := mixedResponse()
 	resp.VariablePacketTemplate.TCPPortBase = 57344
@@ -85,12 +90,12 @@ func productionTCPPlan(t *testing.T) (*Xdperf, *guest.GeneratorProcessResponse) 
 	if x.mixed.connections != 1<<21 || !x.mixed.features.Grid2DRX || !x.mixed.features.FlowReport {
 		t.Fatalf("unexpected plan: %d flows, features %+v", x.mixed.connections, x.mixed.features)
 	}
-	return x, resp
+	return x
 }
 
 func TestTCPProductionPlan(t *testing.T) {
-	x, resp := productionTCPPlan(t)
-	flows, slots, src, rx := calculateTCPMapSizes(x.cfg, resp)
+	x := productionTCPPlan(t)
+	flows, slots, src, rx := tcpMapEntries(x)
 	if flows != 1<<21 || slots != 2 || src != 257 || rx != 256 {
 		t.Fatalf("flow/slot/src/rx = %d/%d/%d/%d", flows, slots, src, rx)
 	}
@@ -169,16 +174,16 @@ func TestTCPProductionMapsBPF(t *testing.T) {
 		t.Skip("needs root to load production TCP maps")
 	}
 	requireTCPMapMemory(t)
-	x, resp := productionTCPPlan(t)
-	var err error
-	x.bpfobjs, x.bpfSpec, err = loadBaseObjects(x.cfg, resp, x.Logger)
-	checkTCPMapLoad(t, err)
+	x := productionTCPPlan(t)
+	checkTCPMapLoad(t, x.loadBaseObjects())
 	defer x.bpfobjs.Close()
 	checkTCPMapLoad(t, coreelf.LoadMixedProgramsWithFeatures(x.bpfobjs, x.bpfSpec, x.mixed.features))
 	m := &x.bpfobjs.BpfMaps
 	for table, want := range map[*ebpf.Map]uint32{
 		m.TcpFlowMap: 1 << 21, m.TcpSlotMap: 2, m.TcpSrcIpMap: 257, m.TcpRxIpMap: 256,
 		m.TcpFlowRb: 16 << 20, m.DiffMap: 1, m.TcpSrvFlowMap: 1,
+		m.TcpTemplateMap: 1, m.TcpPayloadMap: 1, m.TcpGroupCpuMap: 1,
+		m.MixedGroupMap: 1, m.MixedClosedMap: 1,
 	} {
 		if table.MaxEntries() != want {
 			t.Fatalf("%s has %d entries, want %d", table, table.MaxEntries(), want)
@@ -228,4 +233,63 @@ func logTCPMapMemory(t *testing.T, m *coreelf.BpfMaps) {
 	}
 	t.Logf("flow array payload: %d bytes, ring capacity: %d bytes", uint64(m.TcpFlowMap.MaxEntries())*uint64(m.TcpFlowMap.ValueSize()), m.TcpFlowRb.MaxEntries())
 	t.Logf("kernel-reported memory for named maps: %d bytes (%.2f MiB)", total, float64(total)/(1<<20))
+}
+
+func TestTCPRandomMapSizes(t *testing.T) {
+	for _, end := range []uint64{1, 2} {
+		resp := mixedResponse()
+		v := tcpGridVariant(1, 0)
+		v.Params = []guest.VariableParams{{
+			ByteStart: 29, ByteSize: 1, PatternType: guest.ValuePatternTypeMixed,
+			ByteRange: guest.TemplateRange{Start: 1, End: end},
+		}}
+		resp.VariablePacketTemplate.TCPPortBase = 0
+		resp.VariablePacketTemplate.Variants = []guest.PacketVariant{v}
+		cfg := mixedConfig()
+		cfg.Count, cfg.Duration = 0, time.Second
+		x := &Xdperf{cfg: cfg, Logger: zap.NewNop()}
+		if err := x.prepareMixed(resp); err != nil {
+			t.Fatal(err)
+		}
+		// Each sampled address can use every port from 10000 through 65535.
+		// A random sample need not visit both ends of the range.
+		ips := max(1, len(x.mixed.groups[0].gridSrcIPs))
+		flows, _, _, rx := tcpMapEntries(x)
+		if ips > int(end) || flows != uint32(ips)*55536 || rx != uint32(ips) {
+			t.Errorf("range 1..%d, sampled %d IPs: got %d flows and %d RX entries, want %d and %d", end, ips, flows, rx, ips*55536, ips)
+		}
+	}
+}
+
+func TestMixedMapSizes(t *testing.T) {
+	for _, tt := range []struct {
+		name                                string
+		variants                            []guest.PacketVariant
+		flows, slots, groups, workers, ring uint32
+	}{
+		{"packet only", mixedResponse().VariablePacketTemplate.Variants[:1], 1, 1, 1, 1, 65536},
+		{"one shot", mixedResponse().VariablePacketTemplate.Variants, 4, 1, 1, 2, 65536},
+		{"finite grid", []guest.PacketVariant{tcpGridVariant(4, 60001)}, 60004, 2, 1, 2, 65536},
+		{"reusing", []guest.PacketVariant{tcpGridVariant(4, 0), repeatingTCPVariant(3, "1")}, 4*(25536-3) + 3, 3, 2, 2, 16 << 20},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := mixedResponse()
+			resp.VariablePacketTemplate.Variants = tt.variants
+			x := &Xdperf{cfg: mixedConfig(), cpus: []int{2, 7}, Logger: zap.NewNop()}
+			x.cfg.TCPFlowReport = "flows.csv"
+			if err := x.prepareMixed(resp); err != nil {
+				t.Fatal(err)
+			}
+			sizes := x.baseMapSizes()
+			for name, want := range map[string]uint32{
+				"tcp_flow_map": tt.flows, "tcp_slot_map": tt.slots, "tcp_flow_rb": tt.ring,
+				"mixed_group_map": tt.groups, "tcp_group_cpu_map": tt.groups,
+				"tcp_template_map": tt.groups, "tcp_payload_map": tt.groups, "mixed_closed_map": tt.workers,
+			} {
+				if sizes[name] != want {
+					t.Errorf("%s = %d, want %d", name, sizes[name], want)
+				}
+			}
+		})
+	}
 }

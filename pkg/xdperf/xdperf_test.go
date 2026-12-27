@@ -34,21 +34,29 @@ func TestCalculateDiffMapSize(t *testing.T) {
 }
 
 func TestCalculateDiffMapSizeForPlugin(t *testing.T) {
-	cfg := Config{Sender: true, Count: 3_000_000, Parallelism: 4}
+	cfg := mixedConfig()
+	cfg.Count, cfg.Parallelism = 3_000_000, 4
+	variants := mixedResponse().VariablePacketTemplate.Variants
 	for _, tt := range []struct {
 		name         string
 		templateType guest.GeneratorTemplateType
 		variants     []guest.PacketVariant
 		want         uint32
 	}{
-		{name: "TCP-only", templateType: guest.GeneratorTemplateTypeVariable, variants: []guest.PacketVariant{{Kind: "tcp_flow"}, {Kind: "tcp_flow"}}, want: 1},
-		{name: "mixed packets", templateType: guest.GeneratorTemplateTypeVariable, variants: []guest.PacketVariant{{Kind: "tcp_flow"}, {Kind: "packet"}}, want: coreelf.MaxDiffEntries},
-		{name: "implicit packet", templateType: guest.GeneratorTemplateTypeVariable, variants: []guest.PacketVariant{{}}, want: coreelf.MaxDiffEntries},
+		{name: "TCP-only", templateType: guest.GeneratorTemplateTypeVariable, variants: variants[1:], want: 1},
+		{name: "mixed packets", templateType: guest.GeneratorTemplateTypeVariable, variants: variants, want: coreelf.MaxDiffEntries},
+		{name: "implicit packet", templateType: guest.GeneratorTemplateTypeVariable, variants: variants[:1], want: coreelf.MaxDiffEntries},
 		{name: "raw", templateType: guest.GeneratorTemplateTypeRaw, want: coreelf.MaxDiffEntries},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			resp := &guest.GeneratorProcessResponse{TemplateType: tt.templateType, VariablePacketTemplate: guest.PacketVariantSet{Variants: tt.variants}}
-			if got := calculateDiffMapSize(cfg, resp); got != tt.want {
+			resp := mixedResponse()
+			resp.TemplateType = tt.templateType
+			resp.VariablePacketTemplate.Variants = tt.variants
+			x := &Xdperf{cfg: cfg}
+			if err := x.prepareMixed(resp); err != nil {
+				t.Fatal(err)
+			}
+			if got := x.baseMapSizes()["diff_map"]; got != tt.want {
 				t.Fatalf("diff_map size = %d, want %d", got, tt.want)
 			}
 		})
