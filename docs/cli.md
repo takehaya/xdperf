@@ -240,7 +240,7 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | Set the outer VID and the PCP for restored tags. A nonzero VID also tags replies to untagged frames (veth/RX offload). VID 0 passes tagged frames to the kernel unless `--tcp-tunnel` is set |
 | `--tcp-vlan-proto` | `802.1q` | Restore a stripped outer tag with TPID `802.1q` (0x8100) or `802.1ad` (0x88a8). Values are case-insensitive, including in `XDPERF_TCP_VLAN_PROTO`. Tags already present retain their TPID and priority. |
 | `--tcp-tunnel` | `false` | Answer the inner TCP destination in QinQ, VXLAN, GENEVE, GTP-U, GRE v0 with an optional symmetric key, IPIP/SIT or single-label MPLS. Unsupported envelopes pass to the kernel. |
-| `--tcp-respond` | disabled | Responder only: single-segment response mode `Q:R` (send `R` bytes after every `Q` request bytes, `1 <= R <= min(effective_mss - 12, 2048)`, reserving 12 bytes for RFC 7323 Timestamps; supports case-insensitive `k`/`m`/`g` suffixes; requests are served one at a time; reports `responses`, `response_bytes`, `resp_too_large`, and `resp_retransmits`; use `xdperf-sink -respond` for larger responses; on veth (with kernel-TCP peers) or in generic mode, keep `R` no larger than the last request segment's payload (with a one-segment request, `R <= Q`); see below and [design_xdp_tcp.md](ja/design_xdp_tcp.md) section 12) |
+| `--tcp-respond` | disabled | Responder only: single-segment response mode `Q:R` (send `R` bytes after every `Q` request bytes, `1 <= R <= min(effective_mss - 12, 2048)`, reserving 12 bytes for RFC 7323 Timestamps; supports case-insensitive `k`/`m`/`g` suffixes; requests are served one at a time; reports `responses`, `response_bytes`, `resp_too_large`, `resp_retransmits` and `resp_wnd_suppressed`; use `xdperf-sink -respond` for larger responses; on veth (with kernel-TCP peers) or in generic mode, keep `R` no larger than the last request segment's payload (with a one-segment request, `R <= Q`); see below and [design_xdp_tcp.md](ja/design_xdp_tcp.md) section 12) |
 | `--tcp-close-after` | `0` | Responder only: piggyback `FIN` on the N-th sent response (`0..4294967295`; `0` = keep open until peer closes; requires `--tcp-respond`). Active-close flows stay in `TIME_WAIT` until `--tcp-sweep-after`, bounding the sustained rate before LRU eviction to about `tcp-max-conns / sweep-after` (see below) |
 | `--tcp-respond-file` | disabled | Responder only: regular file of exact `R` bytes (checked via `os.Stat` before reading) to send as the response payload (default all-zero; requires `--tcp-respond`) |
 
@@ -255,19 +255,32 @@ When inference is off, two tags are visible, or the only visible tag is an S-tag
 
 When inference is on, a single C-tag from another VLAN looks identical to QinQ with its outer tag stripped.
 Keep both tags in the frame if their VIDs are equal.
-If you set `--tcp-listen` to an address on a stacked VLAN such as `eth0.100.200`, the ARP/NDP warning can be misleading.
+An address on a stacked VLAN such as `eth0.100.200` can trigger the ARP/NDP warning even when neighbor resolution works.
 The address check only inspects the device and its direct VLAN children.
+
+For tunneled TCP, set `--tcp-listen` to the **inner destination IP and port**. The responder does not check the outer destination IP.
+For example, if a VXLAN endpoint at `10.0.0.2` carries SYNs to `192.168.0.2:5201`, use `--tcp-listen 192.168.0.2:5201`.
+An inner address can be absent from the outer device. For L2 tunnels the responder passes inner ARP and IPv6 ND to the kernel.
+Provide a kernel tunnel interface that can answer them or configure static neighbors on the peer.
+The responder parses one tunnel layer. Nested tunnels such as VXLAN inside GRE pass to the kernel.
 
 GRE replies echo the key, so use the same key in both directions.
 Linux ip6gre and ip6tnl may include one 8-byte encapsulation-limit Destination Options header.
 GRE with checksum, routing or sequence flags, outer IPv4 options or fragments, and other outer IPv6 extension headers cause `XDP_PASS` even for a listened port.
 The final statistics and `--summary-json` under `tcp_server` include `vlan_mismatch` and `tunnel_unsupported`.
 The latter counts these unsupported envelopes when the tunnel protocol or UDP tunnel port is identifiable, before matching the inner TCP port.
+With `--tcp-tunnel`, XDP clamps the advertised MSS for each SYN to fit the headers.
+If the MTU leaves less than 64 bytes for the MSS, the responder drops the SYN and increments `mtu_drops`.
+After timestamp negotiation, a missing timestamp on an otherwise valid ACK increments `ts_missing`.
+A duplicate timestamp option or one with a length other than 10 counts as `bad_length`.
 
 The responder accepts duration without PPS and rejects `--swap-resp`,
 `--rx-device`, `--count`, and `--infinite`.
-With `--tcp-respond`, the one-second status line also shows cumulative totals for `responses`, `response_bytes`, `resp_retransmits`, and `resp_too_large`, including zeros.
+The status line shows per-second `busy_drops` and `paws_drops` when either increases.
+With `--tcp-respond`, it also shows cumulative totals for `responses`, `response_bytes`, `resp_retransmits`, `resp_too_large` and `resp_wnd_suppressed`, including zeros.
 The first two totals count each new response once and exclude retransmissions.
+`resp_wnd_suppressed` counts each resend withheld because the scaled receive window is smaller than the outstanding response.
+The initial response can still be sent into a small window and does not increment this counter.
 
 With `--tcp-respond Q:R`, `--tcp-tunnel` warns at startup using the worst-case overhead of each enabled tunnel kind plus Timestamps, naming any kinds that exceed device MTU together with the largest `R` that fits each named kind.
 At runtime, `R` plus sent TCP options must fit the peer's SYN MSS (default 536 IPv4 / 1220 IPv6 when omitted or when a malformed-length MSS option is ignored) and the reply frame must fit device MTU; otherwise the segment is accepted as a whole without sending a response and `resp_too_large` is counted.
@@ -280,12 +293,15 @@ The response is built in place: the frame of the segment that completes the requ
 On veth or in generic XDP mode (including when selected by `--xdp-mode auto`), the responder warns once at startup if `R` exceeds 64 bytes.
 With `--tcp-close-after`, each completed connection leaves a `TIME_WAIT` entry until the sweeper retires it after `--tcp-sweep-after` (default `max(65*rto, 2s)` = `13s` at `--tcp-rto 200ms`, checked every `1s`), so the sustained connection rate without LRU eviction is bounded by about `tcp-max-conns / sweep-after` (at defaults, `262144 / 13s ≈ 20,165 CPS`, or `262144 / (13s + 1s) ≈ 18,725 CPS` including the `1s` sweep interval; size `--tcp-max-conns >= CPS * (sweep-after + 1s)` or lower `--tcp-sweep-after` for higher active-close CPS).
 
-Mixed mode uses `--count` as a TX worker frame limit across packets and TCP, including SYN, data, FIN, retransmissions, probes, and RST.
+Without `--infinite`, an explicit `--count` limits TX worker frames across packets and TCP, including SYN, data, FIN, retransmissions, probes and RST.
 RX replies, idle iterations, and build failures do not consume the budget.
 The mixed count limit is at most 9223372036854775807.
 Closing frames sent during duration/signal drain or abort are outside this count limit.
-All TCP flows completing first ends the run below count.
-At count, the sender skips drain, lingers for 2×RTO, and warns about unfinished flows; the exit status is 0 unless a flow failed or a peer closed before the last round.
+If all TCP flows finish first, the run ends below the limit.
+At the frame limit, the sender waits 2×RTO and warns if flows remain unfinished.
+A signal during this wait starts a FIN drain. A second signal during drain resets open flows with RST.
+Unfinished flows alone do not change the exit status.
+Failed flows, short responses, early peer closes and dropped streaming `--tcp-flow-report` records (`tcp.ringbuf_drops`) cause a nonzero exit.
 Finite TCP-only sets need neither count nor duration, and TCP-only duration needs no PPS.
 A zero-byte (unlimited) flow requires count, duration, or `--infinite`.
 Sets containing packets require count, duration, or `--infinite` (with `--count` as the packet Diff pool size); duration with packets requires PPS.
@@ -589,7 +605,9 @@ The `tcp.start_dropped_*` counters distinguish late workers, busy owned slots, q
 `tcp.reason`, `tcp.load_seconds`, `tcp.drain_linger_seconds`, `tcp.started_cps`, `tcp.established_cps`, and `tcp.done_cps` match the final connection-rate log.
 CPS uses the load-period snapshot divided by `load_seconds`, excluding establishments and completions during drain.
 `mixed` contains the existing dispatch, packet/TCP TX, RX reply, and RX diagnostic counters.
-For `--tcp-server`, `tcp_server` contains its final counters, including `accepted`, `closed`, `closed_implicit`, `active`, `bytes` (received payload), and errors; when `--tcp-respond` is set, `responses`, `response_bytes`, `resp_too_large`, and `resp_retransmits` are always emitted (including when zero), and when `--tcp-respond` is off they are omitted; the top-level packet counters and rates are zero because this mode uses a separate statistics map.
+For `--tcp-server`, `tcp_server` contains the final counters, including `accepted`, `closed`, `closed_implicit`, `active`, `bytes` (received payload), `mtu_drops` and `ts_missing`.
+Only `--tcp-respond` adds `responses`, `response_bytes`, `resp_too_large`, `resp_retransmits` and `resp_wnd_suppressed`, including zeros.
+The top-level packet counters and rates are zero because this mode uses a separate statistics map.
 `pacing` is included for packet-only runs with `--pps` or a plugin schedule. `late_mean_ns` and `late_max_ns` compare each packet's release in XDP with its scheduled time; delays in the driver, the NIC and on the wire are not included.
 `pacing.late_overflow` is present and true only when the sum of the delays reached its limit (a run far above the rate it can reach); `late_mean_ns` is then a lower bound.
 `pacing.stall_reactions` counts how often a stuck worker made the other workers end their calls (see [`--pps`](#--pps)). Above zero, something changed the host's XDP dispatcher during the run or a worker lost its CPU, and packets left late.
@@ -598,7 +616,7 @@ It counts these reactions, not pauses, so zero does not prove an undisturbed run
 Sections that do not apply are omitted; zero counters within a section are included.
 
 The file is written after successful completion, including handled SIGINT/SIGTERM or context cancellation.
-It is also written when TCP flows failed or peers closed before the last round; the run then exits non-zero.
+Failed TCP flows, short responses, early peer closes and streaming flow report drops (`tcp.ringbuf_drops`) still produce a summary before the run exits nonzero.
 Initialization errors, worker errors, and final statistics/report errors skip the JSON output and leave any previous file untouched.
 SIGKILL and crashes cannot produce a summary.
 A JSON statistics read or file write failure returns a nonzero exit status; a file write failure may leave a partial file.
@@ -687,7 +705,7 @@ backend, e.g. with PromQL `rate()`):
 | `xdperf.errors` | `{error}` | `error.type` = `diff` / `checksum` | XDP TX stats map |
 | `xdperf.mixed.rx` | `{packet}` | `reason` = `parse_failed`, `port_outside`, `tuple_mismatch`, `neighbor`, `other`, `invalid_tcp` | Mixed RX diagnostics; registered only after mixed mode is selected |
 | `xdperf.tcp_server.connections` | `{event}` | `event` = `accepted` / `closed` | Connection accepts and closes |
-| `xdperf.tcp_server.errors` | `{error}` | `error.type` = `build_errors` / `resp_too_large` | All reply build failures, including SYN-ACKs and ACKs. Only `--tcp-respond` adds `resp_too_large` for responses exceeding the peer MSS or device MTU |
+| `xdperf.tcp_server.errors` | `{error}` | `error.type` = `build_errors` / `mtu_drops` / `ts_missing` / `resp_too_large` / `resp_wnd_suppressed` | Reply build failures (including SYN-ACKs and ACKs), SYNs dropped for insufficient MTU and missing negotiated timestamps. Only `--tcp-respond` adds oversized responses and resends withheld for a small receive window |
 | `xdperf.tcp_server.responses` | `{response}` | None | New responses sent with `--tcp-respond` |
 | `xdperf.tcp_server.retransmits` | `{segment}` | None | Response segments retransmitted with `--tcp-respond` (`resp_retransmits`) |
 | `xdperf.tcp_server.bytes` | `By` | `network.io.direction` = `receive` / `transmit` | Received TCP payload (`bytes`) and, with `--tcp-respond`, response payload (`response_bytes`) |

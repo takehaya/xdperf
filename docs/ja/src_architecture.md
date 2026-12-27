@@ -174,12 +174,13 @@ TCP クライアントは `tcpflow.go` などのプラグインから混合用�
 Timestamps または非ゼロの payload_pattern を使う集合では、ローダーが `_ext` 付きの混合 TCP TX/RX 入口を選ぶ。
 
 TCP のフロー状態は共有 ARRAY の `tcp_flow_map` に置き、spin lock で TX/RX 間の更新を保護する。
-`tcp_template_map` はグループ別、または variable_params を評価したフロー別の不変ひな型を保持する。
+`tcp_template_map` はグループ別のひな型を最大 16 個保持する。フローごとに変える送信元 IP と擬似ヘッダ和は、グループ内で重複を除き `tcp_src_ip_map` に置く。
 `tcp_payload_map` はグループ別の繰り返しパターンと部分和を保持する。
 `mixed_cfg_map` は共有 ARRAY、`mixed_group_map` と `mixed_state_map`、`mixed_rx_stats_map` は PERCPU_ARRAY、`mixed_progs` は PROG_ARRAY である。
 これらをパケット生成用の全データマップが PERCPU という説明に含めない。
 
-基底 BPF のロードでは混合専用プログラムを除き、プラグインが混合を選んだ後に 4 プログラムを追加ロードする。
+基底 BPF のロードでは混合専用プログラムと `xdp_rx_tcp_server` を除く。
+プラグインが混合を選んだ後に混合用の 4 プログラムを、`--tcp-server` を指定した場合にだけ `LoadTCPServerProgram` で `xdp_rx_tcp_server` を追加ロードする。
 検証済みひな型から外側修正数と LCO の有無を設定し、不要な builder の分岐を verifier が除去できるようにする。
 RX の解析形式は送信テンプレートでは制限しない。
 不正 TCP の診断ブロックは `pkg/coreelf/mixed_rx.go` がロード時に追加する。

@@ -41,7 +41,7 @@ sudo xdperf run --device eth0 --duration 60s --pps 1m \
 | `xdperf.errors` | `{error}` | `error.type` = `diff` / `checksum` | eBPF TX 統計マップ |
 | `xdperf.mixed.rx` | `{packet}` | `reason` = `parse_failed` / `port_outside` / `tuple_mismatch` / `neighbor` / `other` / `invalid_tcp` | 混合 RX の診断マップ。混合モード選択後だけ登録 |
 | `xdperf.tcp_server.connections` | `{event}` | `event` = `accepted` / `closed` | TCP レスポンダが接続を確立した回数と終了した回数 |
-| `xdperf.tcp_server.errors` | `{error}` | `error.type` = `build_errors` / `resp_too_large` | SYN-ACK や ACK を含む返信フレームの構築に失敗した回数。`--tcp-respond` 指定時は、相手の MSS またはデバイスの MTU を超えて応答を送れなかった回数も別に記録 |
+| `xdperf.tcp_server.errors` | `{error}` | `error.type` = `build_errors` / `mtu_drops` / `ts_missing` / `resp_too_large` / `resp_wnd_suppressed` | SYN-ACK や ACK を含む返信の構築失敗、MTU 不足による SYN の破棄、交渉済みの TSopt の欠落を別々に記録。`--tcp-respond` 指定時は、相手の MSS またはデバイスの MTU を超えた応答と、相手の受信窓が小さく再送を見送った回数も記録 |
 | `xdperf.tcp_server.responses` | `{response}` | なし | `--tcp-respond` 指定時のみ。再送を除く応答数 |
 | `xdperf.tcp_server.retransmits` | `{segment}` | なし | `--tcp-respond` 指定時のみ。応答セグメントの再送回数 (`resp_retransmits`) |
 | `xdperf.tcp_server.bytes` | `By` | `network.io.direction` = `receive` / `transmit` | TCP ペイロードの受信バイト数 (`bytes`) と、`--tcp-respond` 指定時の応答バイト数 (`response_bytes`) |

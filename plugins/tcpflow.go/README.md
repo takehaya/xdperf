@@ -73,7 +73,11 @@ Finite TCP-only sets need neither `--count` nor `--duration`; they finish when a
 `--count N` limits TX worker frames, including SYN, data, FIN, retransmissions, probes, and RST.
 RX replies and idle/build failures do not consume this budget.
 All flows can finish before the limit.
-At the limit, the sender skips drain, lingers for 2×RTO, and warns about unfinished flows; the exit status is 0 unless a flow failed or a peer closed before the last round.
+At the frame limit, the sender waits 2×RTO and warns if flows remain unfinished.
+A signal during this wait starts a FIN drain. A second signal during drain resets open flows with RST.
+These closing frames fall outside the limit.
+Unfinished flows alone do not change the exit status.
+Failed flows, short responses, early peer closes and dropped streaming `--tcp-flow-report` records (`tcp.ringbuf_drops`) cause a nonzero exit.
 To stream for a fixed duration, add `--duration 10s` and set `"bytes":"0"`; TCP-only duration needs no PPS.
 Count and duration cannot be explicitly combined.
 
@@ -93,13 +97,15 @@ sudo out/bin/xdperf run --device eth0 --plugin tcpflow.go --plugin-path out/bin 
 Omitting `connections` preserves one connection per flow.
 A positive value includes failed attempts; `0` requires `--duration`, `--count`, or `--infinite` and keeps starting connections until the run ends.
 Each slot repeats its byte target and template after the previous connection finishes or fails.
-Duration and signals stop new starts and drain existing connections; `--count` skips drain and exits after a 2×RTO linger (warning if unfinished connections remain).
+Duration and signals stop new starts and drain existing connections.
+Reaching `--count` alone starts the 2×RTO wait described above. A signal during that wait still starts a drain.
 Repetition rejects unlimited bytes (`"0"`), and can be combined with packet variants, multiple TCP variants, and `--count`.
 
-Repetition uses a fixed pool of `65536 - port_base` port states (55,536 at the default base).
-Each slot owns a disjoint sequence of ports and cycles through it after DONE or FAILED, waiting for quarantine expiry when needed.
+The group can use up to `65536 - port_base` ports (55,536 at the default base).
+A 1D pool holds one state per allocated port. A 2D grid holds one state for each (source IP, port) pair.
+Each slot cycles through its own sequence of (source IP, port) pairs after DONE or FAILED, waiting for quarantine expiry when needed.
 Valid retransmitted FINs on DONE entries are ACKed and extend the quarantine.
-State memory is bounded by the port pool, even when the attempt limit exceeds its capacity.
+State memory is bounded by the number of allocated pairs, even when the attempt limit exceeds its capacity.
 Slots do not borrow ports from other slots; a quarantine wait does not imply global port exhaustion.
 If `flows` exceeds the pool size in a reuse configuration, the effective concurrency is reduced to the pool size.
 
@@ -163,7 +169,7 @@ Other shapes:
 
 A download sends no request and has exactly one round.
 `rounds: 0` cannot be combined with `close: "server"` or `connections`.
-With `--count`, `rounds: 0` flows stay open when the limit is reached, because the count limit skips the drain.
+When `--count` ends a run without a signal during the wait, `rounds: 0` flows can remain open on the peer.
 With `connections`, every connection repeats the same rounds.
 `close` and `response_timeout_ms` require `response_bytes` or `response_until_fin`.
 

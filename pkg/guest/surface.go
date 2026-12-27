@@ -253,9 +253,9 @@ type TCPFlowVariant struct {
 	// Total options cannot exceed 40 bytes; engine-owned kinds are rejected.
 	SynOptions  []byte `json:"syn_options,omitempty"`
 	DataOptions []byte `json:"data_options,omitempty"`
-	// Flows are numbered in variant/array order and get globally unique source ports.
-	// A variant with Connections reserves its allocated port count in the shared port space,
-	// shifting subsequent variants' flow indices, source ports, and outer UDP entropy offsets.
+	// TCP groups own disjoint source port ranges. A grid of K source IPs and
+	// P ports reserves K*P flow entries but advances the next group's port
+	// and outer UDP entropy offsets by P. Each (source IP, port) pair is unique.
 	Flows []TCPFlow `json:"flows"`
 }
 
@@ -303,8 +303,9 @@ type TCPUDPChecksum struct {
 	Mode     string `json:"mode"` // zero (IPv4 only) or lco
 }
 
-// TCPUDPSourcePort selects Base + global flow index % Count for one outer UDP
-// header. Offset points to its source port; the range must fit ports 1..65535.
+// TCPUDPSourcePort selects Base + (inner TCP source port - tcp_port_base) % Count.
+// Grid entries sharing a port use the same value. Offset points to the outer
+// UDP source port, and the range must fit ports 1..65535.
 type TCPUDPSourcePort struct {
 	Offset uint16 `json:"offset"`
 	Base   uint16 `json:"base"`

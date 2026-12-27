@@ -448,7 +448,11 @@ func (x *Xdperf) resolveTCPServerMSS(ipVersion uint8) (uint16, error) {
 			mss = maxMSS
 		}
 	} else if mss > maxMSS {
-		x.Logger.Warn("advertised MSS exceeds what the device MTU can receive",
+		msg := "advertised MSS exceeds what the device MTU can receive"
+		if x.cfg.TCPTunnel {
+			msg = "configured MSS exceeds the device MTU allowance. XDP clamps the advertised MSS to fit each tunnel header"
+		}
+		x.Logger.Warn(msg,
 			zap.Int("mss", mss), zap.Int("mtu", x.Device.MTU))
 	}
 	if mss < 1 {
@@ -458,15 +462,18 @@ func (x *Xdperf) resolveTCPServerMSS(ipVersion uint8) (uint16, error) {
 }
 
 // warnMissingTCPListenAddr warns when ip is not configured on the device (or
-// its VLAN sub-interface). The kernel must answer ARP/NDP for the listen
-// address, so it should be configured there. Warn, don't fail: a
-// sub-interface with another name is a legitimate setup.
+// its VLAN sub-interface). Inner addresses may use a separate neighbor
+// resolution path that cannot be checked on the outer device.
 func (x *Xdperf) warnMissingTCPListenAddr(ip net.IP, family int) {
 	link, err := netlink.LinkByName(x.Device.Name)
 	if err != nil || deviceOrVLANHasIP(link, x.cfg.TCPVlanID, family, ip) {
 		return
 	}
-	x.Logger.Warn("listen address is not configured on the device; ARP/NDP for it will go unanswered",
+	msg := "listen address is not configured on the device; ARP/NDP for it will go unanswered"
+	if x.cfg.TCPTunnel {
+		msg = "inner listen address is absent from the outer device. For L2 tunnels, check inner ARP/NDP or configure static neighbors"
+	}
+	x.Logger.Warn(msg,
 		zap.String("ip", ip.String()), zap.String("device", x.Device.Name))
 }
 
