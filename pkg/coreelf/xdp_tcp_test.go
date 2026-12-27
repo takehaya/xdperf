@@ -12,7 +12,9 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -60,7 +62,85 @@ var (
 	ipB4 = net.IP{192, 168, 110, 2}
 	ipA6 = net.ParseIP("fd00:110::1")
 	ipB6 = net.ParseIP("fd00:110::2")
+
+	sharedSrvOnce sync.Once
+	sharedSrvObjs *BpfObjects
+	sharedSrvErr  error
 )
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if sharedSrvObjs != nil {
+		sharedSrvObjs.Close()
+	}
+	os.Exit(code)
+}
+
+// sharedTCPServerObjs loads xdp_rx_tcp_server and its maps once per test
+// process and clears the responder maps before returning them.
+func sharedTCPServerObjs(t *testing.T) *BpfObjects {
+	t.Helper()
+	sharedSrvOnce.Do(func() {
+		objs, spec, err := ReadBaseCollectionWithSizes(defaultConsts(), map[string]uint32{"diff_map": 1, "tcp_srv_flow_map": 1024})
+		if err != nil {
+			sharedSrvErr = err
+			return
+		}
+		if err := LoadTCPServerProgram(objs, spec); err != nil {
+			objs.Close()
+			sharedSrvErr = err
+			return
+		}
+		sharedSrvObjs = objs
+	})
+	if sharedSrvErr != nil {
+		var ve *ebpf.VerifierError
+		if errors.As(sharedSrvErr, &ve) {
+			t.Fatalf("load TCP responder: %+v", ve)
+		}
+		t.Fatalf("load TCP responder: %v", sharedSrvErr)
+	}
+	resetTCPServerMaps(t, sharedSrvObjs)
+	return sharedSrvObjs
+}
+
+func resetTCPServerMaps(t *testing.T, objs *BpfObjects) {
+	t.Helper()
+	var keys []BpfTcpSrvKey
+	var k BpfTcpSrvKey
+	var v BpfTcpSrvFlow
+	it := objs.TcpSrvFlowMap.Iterate()
+	for it.Next(&k, &v) {
+		keys = append(keys, k)
+	}
+	if err := it.Err(); err != nil {
+		t.Fatalf("iterate tcp_srv_flow_map: %v", err)
+	}
+	for i := range keys {
+		if err := objs.TcpSrvFlowMap.Delete(&keys[i]); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			t.Fatalf("delete tcp_srv_flow_map: %v", err)
+		}
+	}
+	zero := uint32(0)
+	n, err := ebpf.PossibleCPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := objs.TcpSrvStatsMap.Put(&zero, make([]BpfTcpSrvStats, n)); err != nil {
+		t.Fatal(err)
+	}
+	if err := objs.TcpSrvReplyMap.Put(&zero, make([]BpfTcpSrvReply, n)); err != nil {
+		t.Fatal(err)
+	}
+	var zeroCfg BpfTcpSrvCfg
+	if err := objs.TcpSrvCfgMap.Put(&zero, &zeroCfg); err != nil {
+		t.Fatal(err)
+	}
+	var zeroResp BpfTcpSrvResp
+	if err := objs.TcpSrvRespMap.Put(&zero, &zeroResp); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func loadTCPObjs(t *testing.T) *BpfObjects {
 	t.Helper()
@@ -1144,7 +1224,10 @@ func srvStats(t *testing.T, objs *BpfObjects) BpfTcpSrvStats {
 		s.TableFull += r.TableFull
 		s.Closed += r.Closed
 		s.ResetEst += r.ResetEst
+		s.FinRcvd += r.FinRcvd
 		s.FinSent += r.FinSent
+		s.DataSegs += r.DataSegs
+		s.AcksSent += r.AcksSent
 		s.ResponsesSent += r.ResponsesSent
 		s.BytesSent += r.BytesSent
 		s.BuildErrors += r.BuildErrors
@@ -2629,6 +2712,171 @@ func TestTcpServerRespondCloseAfterAndTimeWait(t *testing.T) {
 		}
 		if st := srvStats(t, objs); st.Closed != 2 || st.ResetEst != 0 {
 			t.Fatalf("RST in TIME_WAIT stats: closed=%d reset_est=%d, want 2/0", st.Closed, st.ResetEst)
+		}
+	})
+}
+
+func TestTcpServerRespondBugFixes(t *testing.T) {
+	t.Run("fin_wait_accepts_data_and_fin", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		want := deterministicPayload(80)
+		setupServerRespond(t, objs, false, false, 64, want, 1)
+		iss := handshake(t, objs, false)
+
+		// 64B request triggers 80B response + FIN -> TS_FIN_WAIT (snd_nxt = iss + 82, rcv_nxt = 165).
+		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Ack != 165 {
+			t.Fatalf("resp+FIN: ret %d flags %#x ack %d", ret, tcpFlags(d.tcp), d.tcp.Ack)
+		}
+
+		// Peer sends 80B in-order data (>= Q=64) in half-closed state while ACKing our FIN:
+		// must advance rcv_nxt to 245, ACK 245, count bytes, and NOT emit a new response after FIN.
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+82, tcpACK|tcpPSH, 80))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+82 || d.tcp.Ack != 245 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("data in FIN_WAIT: ret %d flags %#x seq %d ack %d payload %d, want bare ACK 245",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsFinWait || f.RcvNxt != 245 || f.BytesRcvd != 144 {
+			t.Fatalf("flow after FIN_WAIT data: ok=%v %+v", ok, f)
+		}
+		if st := srvStats(t, objs); st.ResponsesSent != 1 || st.BytesRcvd != 144 || st.DataSegs != 2 {
+			t.Fatalf("stats after FIN_WAIT data: %+v", st)
+		}
+
+		// Peer sends 40B more data piggybacked with FIN -> TS_TIME_WAIT, ACKing 245 + 40 + 1 = 286.
+		ret, d = srvRun(t, objs, toServer(false, 245, iss+82, tcpFIN|tcpACK, 40))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+82 || d.tcp.Ack != 286 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("data+FIN in FIN_WAIT: ret %d flags %#x seq %d ack %d payload %d, want bare ACK 286",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsTimeWait || f.RcvNxt != 286 || f.BytesRcvd != 184 {
+			t.Fatalf("flow after FIN_WAIT data+FIN: ok=%v %+v", ok, f)
+		}
+		if st := srvStats(t, objs); st.Closed != 1 || st.FinRcvd != 1 || st.ResponsesSent != 1 || st.BytesRcvd != 184 || st.DataSegs != 3 {
+			t.Fatalf("stats after FIN_WAIT data+FIN: %+v", st)
+		}
+	})
+
+	t.Run("req_bytes_u32_no_wrap", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		want := deterministicPayload(64)
+		setupServerRespond(t, objs, false, false, math.MaxUint32, want, 0)
+		iss := handshake(t, objs, false)
+
+		// Seed req_bytes at UINT32_MAX - 100 so a 250B segment reaches UINT32_MAX + 150.
+		k := srvKey(false)
+		f, ok := srvFlow(t, objs, false)
+		if !ok {
+			t.Fatal("missing established flow")
+		}
+		f.ReqBytes = math.MaxUint32 - 100
+		if err := objs.TcpSrvFlowMap.Put(&k, &f); err != nil {
+			t.Fatal(err)
+		}
+
+		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 250))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 351 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("Q=UINT32_MAX trigger: ret %d flags %#x seq %d ack %d payload %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		f, ok = srvFlow(t, objs, false)
+		if !ok || f.ReqBytes != 150 {
+			t.Fatalf("after Q=UINT32_MAX trigger: ok=%v req_bytes=%d, want 150", ok, f.ReqBytes)
+		}
+		if st := srvStats(t, objs); st.ResponsesSent != 1 || st.BytesSent != 64 {
+			t.Fatalf("stats after Q=UINT32_MAX trigger: %+v", st)
+		}
+	})
+
+	t.Run("mtu_overflow_acks_and_counts_build_error", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		// IPv4 VXLAN L3 overhead is 20 (outer IP4) + 8 (UDP) + 8 (VXLAN) + 14 (inner Eth) + 20 (inner IP4) + 20 (TCP) = 90B.
+		// With MTU=1500, R=1420 needs 90 + 1420 = 1510B > 1500B.
+		want := deterministicPayload(1420)
+		setupServerRespond(t, objs, false, true, 64, want, 1)
+
+		outerSrcMAC := net.HardwareAddr{0x02, 0xaa, 0x00, 0x00, 0x00, 0x01}
+		outerDstMAC := net.HardwareAddr{0x02, 0xbb, 0x00, 0x00, 0x00, 0x02}
+		outerSrc4 := net.IP{10, 0, 0, 1}
+		outerDst4 := net.IP{10, 0, 0, 2}
+		wrapVXLAN4 := func(inner []byte) []byte {
+			vx := []byte{0x08, 0, 0, 0, 0, 0, 77, 0}
+			return wrapEth(outerDstMAC, outerSrcMAC, 0x0800,
+				wrapIPv4(outerSrc4, outerDst4, 17, wrapUDP(50000, 4789, append(vx, inner...))))
+		}
+
+		ret, out := runProg(t, objs.XdpRxTcpServer, wrapVXLAN4(buildSeg(t, toServer(false, 100, 0, tcpSYN, 0))))
+		if ret != xdpTx {
+			t.Fatalf("SYN: ret %d", ret)
+		}
+		iss := decode(t, out[50:]).tcp.Seq
+		if ret, _ := runProg(t, objs.XdpRxTcpServer, wrapVXLAN4(buildSeg(t, toServer(false, 101, iss+1, tcpACK, 0)))); ret != xdpDrop {
+			t.Fatalf("handshake ACK: ret %d", ret)
+		}
+
+		// 64B request triggers R=1420, which exceeds MTU 1500 inside VXLAN:
+		// must count build_errors=1, emit NO response (and NO close_after FIN), and still ACK the 64B data.
+		ret, out = runProg(t, objs.XdpRxTcpServer, wrapVXLAN4(buildSeg(t, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))))
+		if ret != xdpTx {
+			t.Fatalf("oversized response dropped without ACK: ret %d, want XDP_TX", ret)
+		}
+		inner := decode(t, out[50:])
+		if tcpFlags(inner.tcp) != tcpACK || inner.tcp.Seq != iss+1 || inner.tcp.Ack != 165 || len(inner.tcp.Payload) != 0 {
+			t.Fatalf("MTU overflow reply: flags %#x seq %d ack %d len %d, want bare ACK 165",
+				tcpFlags(inner.tcp), inner.tcp.Seq, inner.tcp.Ack, len(inner.tcp.Payload))
+		}
+		k := srvKey(false)
+		k.EncapKind, k.EncapId = 5, 77
+		var f BpfTcpSrvFlow
+		if err := objs.TcpSrvFlowMap.Lookup(&k, &f); err != nil {
+			t.Fatalf("lookup VXLAN flow: %v", err)
+		}
+		if f.State != tsEstablished || f.RcvNxt != 165 || f.SndUna != iss+1 || f.SndNxt != iss+1 || f.RespInFlight != 0 || f.RespsSent != 0 || f.FinSent != 0 {
+			t.Fatalf("MTU overflow mutated send/close state: %+v", f)
+		}
+		if st := srvStats(t, objs); st.BuildErrors != 1 || st.ResponsesSent != 0 || st.BytesSent != 0 || st.BytesRcvd != 64 || st.AcksSent != 1 {
+			t.Fatalf("MTU overflow stats: %+v", st)
+		}
+	})
+
+	t.Run("coalesced_multi_q_segment", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		want := deterministicPayload(80)
+		setupServerRespond(t, objs, false, false, 64, want, 0)
+		iss := handshake(t, objs, false)
+
+		// One segment carrying 150B = 2*Q + 22B (Q=64): emits 1 response and keeps remainder 22 (< Q).
+		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 150))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 251 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("150B segment: ret %d flags %#x seq %d ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.ReqBytes != 22 {
+			t.Fatalf("after 150B segment: ok=%v req_bytes=%d, want 22", ok, f.ReqBytes)
+		}
+
+		// Next segment ACKs response 1 and sends 10B: 22 + 10 = 32 < 64 -> must NOT emit an extra response.
+		seq2 := iss + 1 + 80
+		ret, d = srvRun(t, objs, toServer(false, 251, seq2, tcpACK|tcpPSH, 10))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != seq2 || d.tcp.Ack != 261 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("10B follow-up triggered spurious response: ret %d flags %#x ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if st := srvStats(t, objs); st.ResponsesSent != 1 {
+			t.Fatalf("responses_sent = %d after 10B follow-up, want 1", st.ResponsesSent)
+		}
+
+		// Adding 32B more reaches 32 + 32 = 64 == Q -> triggers response 2 with 0 remainder.
+		ret, d = srvRun(t, objs, toServer(false, 261, seq2, tcpACK|tcpPSH, 32))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != seq2 || d.tcp.Ack != 293 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("32B completion: ret %d flags %#x seq %d ack %d len %d",
+				ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.ReqBytes != 0 {
+			t.Fatalf("after 2nd response: ok=%v req_bytes=%d, want 0", ok, f.ReqBytes)
+		}
+		if st := srvStats(t, objs); st.ResponsesSent != 2 {
+			t.Fatalf("responses_sent = %d, want 2", st.ResponsesSent)
 		}
 	})
 }

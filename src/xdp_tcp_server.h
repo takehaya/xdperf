@@ -1643,10 +1643,43 @@ struct tcp_srv_rx {
     __u8 trigger_resp; // accumulated request bytes reached cfg->req_bytes
 };
 
-// Takes the bytes of an ESTABLISHED segment beyond rcv_nxt (end is its end
-// sequence number), updating rx.need_ack and rx.trigger_resp.
-static __always_inline void tcp_srv_take_bytes(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st, struct tcp_srv_flow *f,
-                                               const struct tcp_srv_seg *seg, __u32 end, struct tcp_srv_rx *rx)
+// Takes the bytes of an ESTABLISHED or FIN_WAIT segment beyond rcv_nxt (end is
+// its end sequence number), updating rx.need_ack and rx.trigger_resp.
+static __always_inline int tcp_srv_resp_fits(const struct tcp_srv_cfg *cfg, const struct tcp_srv_reply *rep,
+                                             const struct tcp_srv_flow *f, __u32 l4_off)
+{
+    if (cfg->mtu == 0)
+        return 1;
+    __u32 tcp_opt_len = f->ts_ok ? TCP_TS_OPT_LEN : 0;
+    __u32 total_l3 = (l4_off - rep->outer_l3_off) + TCP_HDR_LEN + tcp_opt_len + cfg->resp_bytes;
+    if (rep->outer_vlans >= 2)
+        total_l3 += 4;
+    return total_l3 <= cfg->mtu;
+}
+
+static __always_inline void tcp_srv_accum_req(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
+                                              const struct tcp_srv_reply *rep, struct tcp_srv_flow *f, __u32 l4_off, __u32 n,
+                                              struct tcp_srv_rx *rx)
+{
+    if (cfg->resp_bytes == 0 || cfg->req_bytes == 0)
+        return;
+    __u64 req = (__u64)f->req_bytes + n;
+    if (req < cfg->req_bytes) {
+        f->req_bytes = (__u32)req;
+        return;
+    }
+    f->req_bytes = (__u32)(req % cfg->req_bytes);
+    if (!tcp_srv_resp_fits(cfg, rep, f, l4_off)) {
+        st->build_errors++;
+        rx->need_ack = 1;
+        return;
+    }
+    rx->trigger_resp = 1;
+}
+
+static __always_inline void tcp_srv_take_bytes(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
+                                               const struct tcp_srv_reply *rep, struct tcp_srv_flow *f, __u32 l4_off,
+                                               const struct tcp_srv_seg *seg, __u32 end, __u8 state, struct tcp_srv_rx *rx)
 {
     __u32 n = end - f->rcv_nxt;
     __u8 trimmed = (seg->seq != f->rcv_nxt);
@@ -1654,20 +1687,16 @@ static __always_inline void tcp_srv_take_bytes(const struct tcp_srv_cfg *cfg, st
     f->bytes_rcvd += n;
     st->bytes_rcvd += n;
     st->data_segs++;
-    if (cfg->resp_bytes > 0) {
-        f->req_bytes += n;
-        if (f->req_bytes >= cfg->req_bytes) {
-            f->req_bytes -= cfg->req_bytes;
-            rx->trigger_resp = 1;
-        }
-    }
+    if (state == TS_ESTABLISHED)
+        tcp_srv_accum_req(cfg, st, rep, f, l4_off, n, rx);
     f->unacked_segs++;
-    if (f->unacked_segs >= cfg->ack_every || (seg->flags & (TCPF_PSH | TCPF_FIN)) || trimmed)
+    if (state == TS_FIN_WAIT || f->unacked_segs >= cfg->ack_every || (seg->flags & (TCPF_PSH | TCPF_FIN)) || trimmed)
         rx->need_ack = 1;
 }
 
 static __always_inline struct tcp_srv_rx tcp_srv_on_data(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
-                                                         struct tcp_srv_flow *f, const struct tcp_srv_seg *seg, __u8 state)
+                                                         const struct tcp_srv_reply *rep, struct tcp_srv_flow *f, __u32 l4_off,
+                                                         const struct tcp_srv_seg *seg, __u8 state)
 {
     struct tcp_srv_rx rx = {};
     __u32 seq = seg->seq;
@@ -1688,10 +1717,10 @@ static __always_inline struct tcp_srv_rx tcp_srv_on_data(const struct tcp_srv_cf
         // Starts at or before rcv_nxt and carries new bytes. A
         // retransmission may be repacketized, so only the part beyond
         // rcv_nxt is new (RFC 9293 3.10.7.4 trimming).
-        if (state == TS_ESTABLISHED)
-            tcp_srv_take_bytes(cfg, st, f, seg, end, &rx);
+        if (state == TS_ESTABLISHED || state == TS_FIN_WAIT)
+            tcp_srv_take_bytes(cfg, st, rep, f, l4_off, seg, end, state, &rx);
         else
-            rx.need_ack = 1; // data after peer FIN or our active FIN: just ack
+            rx.need_ack = 1; // data after peer FIN in LAST_ACK: ignore and ack rcv_nxt
         rx.fin_in_order = 1;
     } else if (!seq_after(end, rcv_nxt)) {
         // Duplicate / already received: ack what we have. A FIN right
@@ -1747,24 +1776,13 @@ static __always_inline int tcp_srv_check_inflight(struct tcp_srv_stats *st, stru
 }
 
 // Emit a single-segment fixed response when accumulated request bytes reached
-// cfg->req_bytes, piggybacking FIN when the peer sent FIN or --tcp-close-after
-// is met.
+// cfg->req_bytes and tcp_srv_resp_fits verified MTU, piggybacking FIN when the
+// peer sent FIN or --tcp-close-after is met.
 static __always_inline enum tcp_srv_verdict tcp_srv_emit_resp(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
-                                                              const struct tcp_srv_reply *rep, struct tcp_srv_flow *f, __u32 l4_off,
-                                                              const struct tcp_srv_seg *seg, struct tcp_srv_rx rx,
-                                                              struct tcp_srv_decision *d)
+                                                              struct tcp_srv_flow *f, const struct tcp_srv_seg *seg,
+                                                              struct tcp_srv_rx rx, struct tcp_srv_decision *d)
 {
     __u16 rlen = cfg->resp_bytes;
-    __u32 tcp_opt_len = f->ts_ok ? TCP_TS_OPT_LEN : 0;
-    if (cfg->mtu > 0) {
-        __u32 total_l3 = (l4_off - rep->outer_l3_off) + TCP_HDR_LEN + tcp_opt_len + rlen;
-        if (rep->outer_vlans >= 2)
-            total_l3 += 4;
-        if (total_l3 > cfg->mtu) {
-            st->build_errors++;
-            return TCP_SRV_DROP;
-        }
-    }
     d->seq = f->snd_nxt;
     f->snd_una = d->seq;
     f->snd_nxt += rlen;
@@ -1802,6 +1820,7 @@ static __always_inline enum tcp_srv_verdict tcp_srv_on_fin_wait(struct tcp_srv_s
 {
     if ((seg->flags & TCPF_FIN) && rx.fin_in_order) {
         f->rcv_nxt += 1;
+        f->unacked_segs = 0;
         st->fin_rcvd++;
         if (seg->ack == f->snd_nxt) {
             // Normal active-close completion: both FINs acked/received.
@@ -1816,13 +1835,15 @@ static __always_inline enum tcp_srv_verdict tcp_srv_on_fin_wait(struct tcp_srv_s
         tcp_srv_resend_fin(st, f, d);
         return TCP_SRV_SEND;
     }
-    if (seg->ack == f->snd_nxt - 1) {
+    if (seg->ack == f->snd_nxt - 1 && f->snd_una != f->snd_nxt) {
         // Peer acked our response data but not our FIN: resend bare FIN+ACK.
+        f->unacked_segs = 0;
         tcp_srv_resend_fin(st, f, d);
         return TCP_SRV_SEND;
     }
     if (!rx.need_ack)
         return TCP_SRV_DROP;
+    f->unacked_segs = 0;
     tcp_srv_ack_now(f, d);
     st->acks_sent++;
     return TCP_SRV_SEND;
@@ -1830,12 +1851,11 @@ static __always_inline enum tcp_srv_verdict tcp_srv_on_fin_wait(struct tcp_srv_s
 
 // Response trigger, FIN_WAIT, peer FIN, LAST_ACK, and the ACK the data asks for.
 static __always_inline enum tcp_srv_verdict tcp_srv_after_data(const struct tcp_srv_cfg *cfg, struct tcp_srv_stats *st,
-                                                               const struct tcp_srv_reply *rep, struct tcp_srv_flow *f,
-                                                               __u32 l4_off, const struct tcp_srv_seg *seg, __u8 state,
+                                                               struct tcp_srv_flow *f, const struct tcp_srv_seg *seg, __u8 state,
                                                                struct tcp_srv_rx rx, struct tcp_srv_decision *d)
 {
     if (rx.trigger_resp)
-        return tcp_srv_emit_resp(cfg, st, rep, f, l4_off, seg, rx, d);
+        return tcp_srv_emit_resp(cfg, st, f, seg, rx, d);
     if (state == TS_FIN_WAIT)
         return tcp_srv_on_fin_wait(st, f, seg, rx, d);
 
@@ -1934,8 +1954,8 @@ static __always_inline enum tcp_srv_verdict tcp_srv_on_ack(const struct tcp_srv_
     if (tcp_srv_check_inflight(st, f, seg, d))
         return TCP_SRV_SEND;
 
-    struct tcp_srv_rx rx = tcp_srv_on_data(cfg, st, f, seg, state);
-    return tcp_srv_after_data(cfg, st, rep, f, l4_off, seg, state, rx, d);
+    struct tcp_srv_rx rx = tcp_srv_on_data(cfg, st, rep, f, l4_off, seg, state);
+    return tcp_srv_after_data(cfg, st, f, seg, state, rx, d);
 }
 
 // The responder's state machine for one segment (f is NULL when there is no
