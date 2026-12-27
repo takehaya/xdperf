@@ -1,7 +1,6 @@
+# CLI オプションリファレンス
 
-## CLI オプションリファレンス
-
-### コマンド
+## コマンド
 
 ```shell
 xdperf <command> [options]
@@ -13,9 +12,9 @@ xdperf <command> [options]
 | `probe` | `p` | ネットワークデバイスの XDP 機能を調べます |
 | `check` | `c` | 実際に届いた内容と送信予定だった内容を比べます |
 
-### 環境変数
+## 環境変数
 
-`run` と `probe` で定義されたすべてのオプションは、環境変数でも指定できます。
+`run`、`probe`、`check` で定義されたすべてのオプションは、環境変数でも指定できます。
 長いオプション名を大文字にし、ハイフンをアンダースコアに置き換えて、先頭に `XDPERF_` を付けます。
 短い別名も、長いオプションと同じ環境変数を使います。
 値の優先順位は、CLI フラグ > 環境変数 > 既定値 の順です。
@@ -32,10 +31,12 @@ xdperf <command> [options]
 | `--tcp-poll-interval` | `XDPERF_TCP_POLL_INTERVAL` | `300us` |
 | `--summary-json` | `XDPERF_SUMMARY_JSON` | `result.json` |
 | `--otlp-interval` | `XDPERF_OTLP_INTERVAL` | `5s` |
-| `--json`、`-j`（`probe`） | `XDPERF_JSON` | `true` |
+| `--json`、`-j`（`probe`）、`--json`（`check arrival`） | `XDPERF_JSON` | `true` |
+| `--expect`（`check arrival`） | `XDPERF_EXPECT` | `expect.json` |
 
 値には、回数や PPS の接尾辞および Go の時間形式を含め、CLI フラグと同じ形式と検証が適用されます。
 真偽値には `true` または `false` を設定します。環境変数に `true` が設定されていても、`--recv=false` のような CLI フラグで上書きできます。
+`XDPERF_CAPTURE` にはカンマで区切って複数のキャプチャを渡すため、カンマを含むパスは `--capture` で指定します。
 `--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp`、`--tcp-vlan-proto`、`--tcp-tunnel`、`--tcp-respond`、`--tcp-close-after`、`--tcp-respond-file` を明示的に指定するには、`XDPERF_TCP_*` で渡す場合も含めて `--tcp-server` が必須です。
 0 や既定値を明示した場合でも、レスポンダが有効でなければ拒否されます。
 
@@ -52,7 +53,7 @@ sudo env XDPERF_DEVICE=eth0 XDPERF_COUNT=100k xdperf run --count 1m
 ロガー専用の環境変数（`XDPERF_LOGGERCONFIG_JSON`、`XDPERF_LOGGERCONFIG_NOCOLOR`、`XDPERF_LOGGERCONFIG_VERBOSE`、`XDPERF_LOGGERCONFIG_QUIET`、`XDPERF_LOGGERCONFIG_ADDCALLER`）は引き続き利用できます。
 ロガー設定の既定値はすべて `false` または `0` です。`--debugmode` に 0 より大きい値を指定すると、ロガーの詳細度が `1` に設定されます。
 
-### probe コマンドのオプション
+## probe コマンドのオプション
 
 | オプション | 短縮形 | 必須 | 既定値 | 説明 |
 |--------|-------|----------|---------|-------------|
@@ -83,7 +84,7 @@ JSON 出力には、カーネルから取得した符号なし 64 ビットの�
 代替処理では `xdp_features` は出力されず、すでにオフロード済みプログラムがアタッチされている場合を除き、ハードウェアオフロード対応は検出できません。
 機能属性の欠落を含むその他の netlink エラーが発生した場合は、アタッチを試みずにそのままエラーを返します。
 
-### check コマンド
+## check コマンド
 
 `xdperf check <kind>` は受信側で実行し、実際に届いた内容と送信側が送る予定だった内容を比べます。
 
@@ -92,7 +93,7 @@ JSON 出力には、カーネルから取得した符号なし 64 ビットの�
 | `timing` | 各パケットの到着時刻と予定していたスケジュールを比べます | XDP をアタッチするデバイス（root 権限） |
 | `arrival` | 各フローが到着した場所とフレームが運ぶバイト列を期待ファイルと比べます | 各受信ポートのパケットキャプチャ |
 
-#### `check timing`
+### `check timing`
 
 IP オプションのないタグなし IPv4/UDP パケットのうち、指定した 1 つの宛先ポートに届いたものの到着時刻をすべて記録して破棄します。それ以外のトラフィックはそのまま通します。
 受信状態に入ると `ready <clock>` を出力します。
@@ -104,7 +105,7 @@ bash の `exec 3> >(xdperf check timing ...)` のように開いたままの標�
 
 | オプション | 短縮形 | 既定値 | 説明 |
 |--------|-------|---------|-------------|
-| `--device` | `-d` | - | 受信インターフェースを指定します（必須） |
+| `--device` | `-d` | - | 受信インターフェースを指定します（`--header` を指定しない限り必須です） |
 | `--port` | - | `5678` | 記録する UDP 宛先ポートを指定します |
 | `--clock` | - | `auto` | タイムスタンプの取得元を `hw`（NIC の受信時刻）、`sw`、`auto`（`hw` を優先）から選びます |
 | `--count` | `-c` | - | 送信側が送るパケット数を指定します（例：`100k`）。`err_*` 列の計算に必要です |
@@ -113,7 +114,7 @@ bash の `exec 3> >(xdperf check timing ...)` のように開いたままの標�
 | `--drop-only` | - | `false` | 一致したパケットを記録も計数もせず破棄します。`--count` とは併用できません |
 | `--header` | - | `false` | CSV の列名だけを表示して終了します |
 
-#### `check arrival`
+### `check arrival`
 
 各受信ポートのキャプチャと期待ファイルを読み込み、3 段階で照合します。後ろの段階ほど判定が厳しくなります。
 
@@ -129,7 +130,7 @@ bash の `exec 3> >(xdperf check timing ...)` のように開いたままの標�
 | オプション | 短縮形 | 既定値 | 説明 |
 |--------|-------|---------|-------------|
 | `--expect` | - | - | 期待ファイルを指定します（必須） |
-| `--capture` | - | - | 1 つの受信ポートで観測したフレームを `<name>=<pcap file>` の形式で指定します。全ポート分を繰り返して指定します（pcap または pcapng、フレーム全体） |
+| `--capture` | - | - | 1 つの受信ポートで観測したフレームを `<name>=<pcap file>` の形式で指定します。全ポート分を繰り返して指定します。少なくとも 1 つが必須です（pcap または pcapng、フレーム全体） |
 | `--json` | `-j` | `false` | レポートを JSON 形式で出力します |
 
 期待ファイルでは各フローの名前を定義します。`key` はフレーム内でフローを識別するバイト列の位置を示します。試験対象の装置はこのバイト列を書き換えてはいけません。
@@ -154,7 +155,7 @@ bash の `exec 3> >(xdperf check timing ...)` のように開いたままの標�
 期待ファイルはトラフィックを生成または転送するコードからではなく、仕様と意図した経路制御から記述してください。実装コードから期待値を作ると、そのコードの誤りをそのまま再現してしまいます。
 具体例は [examples/check-arrival](../../examples/check-arrival/) を参照してください。
 
-### run コマンドの動作モード
+## run コマンドの動作モード
 
 パケットトラフィックでは、`xdperf run` は次のモードで動作します。
 `--tcp-server` とプラグイン駆動の TCP トラフィックには追加の規則があり、[TCP および混合モード](#tcp-%E3%81%8A%E3%82%88%E3%81%B3%E6%B7%B7%E5%90%88%E3%83%A2%E3%83%BC%E3%83%89) で説明しています。
@@ -177,7 +178,7 @@ bash の `exec 3> >(xdperf check timing ...)` のように開いたままの標�
 | false | true | false | 受信計数のみを行います |
 | false | true | true | エコーサーバーとして動作します |
 
-### オプション一覧
+## オプション一覧
 
 | オプション | 短縮形 | 必須 | 既定値 | 説明 |
 |--------|-------|----------|---------|-------------|
@@ -200,7 +201,7 @@ bash の `exec 3> >(xdperf check timing ...)` のように開いたままの標�
 | `--plugin-language` | `-L` | いいえ | 自動検出 | プラグインの言語（`go`、`tinygo`、`c`）を指定します |
 | `--plugin-config` | `--cfg` | いいえ | - | プラグイン設定を JSON 文字列で渡します |
 | `--plugin-config-path` | `--cfgpath` | いいえ | - | JSON 設定ファイルのパスを指定します |
-| `--debugmode` | `-D` | いいえ | `0` | デバッグレベルを指定します（0 は無効、1 は有効、2 は詳細） |
+| `--debugmode` | `-D` | いいえ | `0` | デバッグ出力を指定します（0 は無効、1 以上は有効です） |
 | `--infinite` | - | いいえ | `false` | 中断されるまで送信を続けます。プラグインがスケジュールを設定しない限り最高速で送信します |
 | `--batch-size` | - | いいえ | `256`（veth で `cps` 付き TCP の場合は `8`） | システムコールのバッチサイズを調整します |
 | `--otlp-endpoint` | - | いいえ | - | メトリクスを送信する OTLP gRPC エンドポイント（`host:port`）を指定します。空の場合は無効です |
@@ -208,7 +209,7 @@ bash の `exec 3> >(xdperf check timing ...)` のように開いたままの標�
 | `--otlp-insecure` | - | いいえ | `false` | OTLP 送信に暗号化なしの平文 gRPC 接続を使います |
 | `--otlp-attributes` | - | いいえ | - | 追加の OTLP リソース属性（`key=value,key=value`）を指定します |
 
-### TCP および混合モード
+## TCP および混合モード
 
 TCP 送信には、`--plugin tcpflow.go` または `kind: "tcp_flow"` を返すプラグインを使います。
 TCP のみの集合とパケットと TCP の混合集合は、同じ混合エンジンを共有します。
@@ -308,11 +309,11 @@ UDP はこの記録には含まれません。詳細は [TCP ガイド](tcp_stre
 遅延 BPF ロードと起動コストについても同ガイドで説明しています。
 [RX 診断表](tcp_stream.md#混合モードの-rx-診断) では、`rx_parse_failed`、`rx_port_outside`、`rx_tuple_mismatch`、`rx_neighbor`、`rx_other`、`rx_invalid_tcp` の各カウンタを説明しています。これらは分類であり、失われた応答の測定値ではありません。
 
-### オプションの詳細
+## オプションの詳細
 
 以下の回数、時間、PPS に関する制約は、プラグインを使うパケット送信モードおよび混合送信モードに適用されます。受信専用モードと TCP のみのモードには上記の規則が適用されます。
 
-#### `--device`、`-d`（必須）
+### `--device`、`-d`（必須）
 
 パケットを送信するネットワークインターフェースを指定します。
 
@@ -320,7 +321,7 @@ UDP はこの記録には含まれません。詳細は [TCP ガイド](tcp_stre
 sudo xdperf run --device eth0 --count 1000
 ```
 
-#### `--count`、`-c` / `--duration`、`-t`
+### `--count`、`-c` / `--duration`、`-t`
 
 フレーム数の上限または実行時間を指定します。明示的な `--count` と `--duration` は併用できません。
 有限の TCP のみの集合では両方を省略できますが、パケットを含む集合ではどちらか一方が必要です。
@@ -328,6 +329,9 @@ sudo xdperf run --device eth0 --count 1000
 `--count` は TX worker の合計フレーム数上限を指定します（混合 TCP ではそれより早く終了することがあります）。次の接尾辞が使えます。
 - `k` は 1,000 を表します（例：`100k` = 100,000）。
 - `m` は 1,000,000 を表します（例：`1m` = 1,000,000）。
+- `g` は 1,000,000,000 を表します（例：`2g` = 2,000,000,000）。
+
+接尾辞は大文字と小文字を区別しません。
 
 注意：`--infinite` を指定した場合、`--count` は送信する総パケット数ではなく、パケットプール（パケットテンプレート）の数を指定します。
 
@@ -371,9 +375,9 @@ sudo xdperf run --device eth0 --duration 10s --pps 100k
 sudo xdperf run --device eth0 --count 1000 --duration 10s
 ```
 
-#### `--pps`
+### `--pps`
 
-目標とする 1 秒あたりのパケット数を指定します。`--count` と同じ接尾辞（`k`、`m`）が使えます。
+目標とする 1 秒あたりのパケット数を指定します。`--count` と同じ接尾辞（`k`、`m`、`g`）が使えます。
 指定しない場合、パケットは最高速で送信されます。
 
 パケットのみの実行では、パケットを等間隔に配置します。複数の worker を使う場合、各 worker は共通のスケジュールから N 個おきのパケットを送信します。
@@ -406,7 +410,7 @@ sudo xdperf run --device eth0 --count 1m
 sudo xdperf run --device eth0 --pps 100k  # requires --count or --duration
 ```
 
-#### `--parallelism`、`-l`
+### `--parallelism`、`-l`
 
 パケット送信に使う並列スレッド数を指定します。各スレッドは別々の CPU コアに固定されます。
 
@@ -429,7 +433,7 @@ sudo xdperf run --device eth0 --count 100k --parallelism 16
 sudo xdperf run --device eth0 --count 5 --parallelism 10
 ```
 
-#### `--cpu-mode`
+### `--cpu-mode`
 
 並列送信スレッドをどの CPU コアに固定するかを制御します。既定（`auto`）では、XDPerf が NIC の NUMA ノードを検出し、そのノード上の CPU に worker スレッドを固定することで、マルチソケットサーバーでのノード間メモリアクセスを減らします。
 
@@ -476,7 +480,7 @@ sudo xdperf run --device eth0 --count 10k --infinite --cpu-mode 8,10,12,14
 sudo xdperf run --device eth0 --count 10k --parallelism 16 --infinite --cpu-mode balanced
 ```
 
-#### `--send`、`-s` / `--recv`、`-r`
+### `--send`、`-s` / `--recv`、`-r`
 
 送信モードと受信モードを制御します。既定では `--send` が有効で、`--recv` は無効です。
 
@@ -497,7 +501,7 @@ sudo xdperf run --device eth0 --count 1m --recv
 sudo xdperf run --device eth0 --send=false --recv
 ```
 
-#### `--swap-resp`、`--swap`
+### `--swap-resp`、`--swap`
 
 有効にすると、応答パケットの送信元と宛先を入れ替えます。エコーサーバー構成で役立ちます。
 
@@ -505,7 +509,7 @@ sudo xdperf run --device eth0 --send=false --recv
 sudo xdperf run --device eth0 --send=false --recv --swap-resp
 ```
 
-#### `--plugin`、`-p`
+### `--plugin`、`-p`
 
 プラグイン名は `<name>.<language>` の形式で指定する必要があります。
 
@@ -524,7 +528,7 @@ sudo xdperf run --device eth0 --count 1000 --plugin simpleudp.tinygo
 sudo xdperf run --device eth0 --count 1000 --plugin simpleudp.go
 ```
 
-#### `--plugin-language`、`-L`
+### `--plugin-language`、`-L`
 
 プラグインの言語を明示的に指定します。省略した場合は、プラグイン名の接尾辞から自動で判定されます。
 
@@ -535,13 +539,13 @@ sudo xdperf run --device eth0 --count 1000 --plugin simpleudp.go
 sudo xdperf run --device eth0 --count 1000 --plugin myplug --plugin-language go
 ```
 
-#### `--plugin-config`、`--cfg`
+### `--plugin-config`、`--cfg`
 
 プラグイン設定を JSON 文字列として渡します。利用可能なパラメータはプラグインによって異なります。
 
 プラグイン固有の設定項目については、[プラグイン開発ガイド](../../plugins/README.md#simpleudp-plugin-configuration) を参照してください。
 
-#### `--plugin-config-path`、`--cfgpath`
+### `--plugin-config-path`、`--cfgpath`
 
 JSON ファイルからプラグイン設定を読み込みます。
 
@@ -554,7 +558,7 @@ sudo xdperf run --device eth0 --count 1m --cfgpath ./config.json
 
 注意：`--plugin-config` と `--plugin-config-path` の両方を指定した場合は、`--plugin-config` が優先されます。
 
-#### `--summary-json`
+### `--summary-json`
 
 `--summary-json result.json`（または `XDPERF_SUMMARY_JSON=result.json`）を指定すると、終了時に 1 つの JSON オブジェクトを書き出します。
 クライアント、受信サーバー、`--tcp-server` のいずれでも動作します。
@@ -601,7 +605,7 @@ CPS は負荷投入期間の集計値を `load_seconds` で割った値であり
 SIGKILL やクラッシュではサマリを出力できません。
 JSON 統計の読み取りまたはファイル書き出しに失敗すると非 0 の終了ステータスを返します。ファイル書き出しに失敗した場合は不完全なファイルが残ることがあります。
 
-#### `--show-nic-stats`
+### `--show-nic-stats`
 
 実行中に NIC レベルの統計を表示します。これらの統計には、同じインターフェース上の他のトラフィックが含まれる場合がある点に注意してください。
 
@@ -609,20 +613,20 @@ JSON 統計の読み取りまたはファイル書き出しに失敗すると非
 sudo xdperf run --device eth0 --count 1m --show-nic-stats
 ```
 
-#### `--debugmode`、`-D`
+### `--debugmode`、`-D`
 
 デバッグ出力レベルを設定します。
 
 | レベル | 説明 |
 |-------|-------------|
 | `0` | デバッグ出力を無効にします（既定） |
-| `1` | デバッグログを有効にします |
+| `1` 以上 | デバッグログを有効にし、基本のプログラムまたは `--tcp-server` のレスポンダのロードに失敗したときは verifier ログも出力します。`1` より大きい値を指定しても `1` と同じ動作になります |
 
 ```shell
 sudo xdperf run --device eth0 --count 100 --debugmode 1
 ```
 
-#### `--infinite`
+### `--infinite`
 
 無限モードを有効にします。このモードでは、プラグインがスケジュールを返す場合はその時刻に従って、返さない場合は最高速でパケットを連続送信し、Ctrl-C（SIGINT）または SIGTERM を受けると直ちに実行を停止します。
 TCP フローバリアントを含む実行（TCP のみまたは混合）では、1 回目のシグナルで代わりに drain を開始します。パケットバリアント、新規 TCP 接続、新規 TCP データを止め、開いている各 TCP フローは未確認データが確認され次第 FIN で閉じます。
@@ -645,7 +649,7 @@ sudo xdperf run --device eth0 --count 10k --parallelism 4 --infinite
 sudo xdperf run --device eth0 --count 10k --parallelism 8 --infinite --batch-size 256
 ```
 
-#### `--batch-size`
+### `--batch-size`
 
 `bpf_prog_run` のシステムコールバッチサイズを調整します（無限モードと最高速モードに適用されます。`--pps` またはプラグインスケジュールを使うパケットのみの実行では常に 1 を使いますが、TCP 実行と混合実行ではこの設定値を保ちます）。veth 上ですべてのバリアントが `cps` 目標を持つ TCP フローの場合、フラッシュ中に開始時刻を迎えた接続が失われるため、既定値は 256 ではなく 8 になります。大きい値ほどシステムコールのオーバーヘッドが減りますが、遅延が増える場合があります。カーネルは 256 を超える値を拒否します。
 
@@ -664,7 +668,7 @@ sudo xdperf run --device eth0 --count 1m --batch-size 64
 sudo xdperf run --device eth0 --count 10k --infinite --batch-size 256 --parallelism 8
 ```
 
-#### `--otlp-endpoint` / `--otlp-interval` / `--otlp-insecure` / `--otlp-attributes`
+### `--otlp-endpoint` / `--otlp-interval` / `--otlp-insecure` / `--otlp-attributes`
 
 実行時の統計を OTLP/gRPC 経由で OpenTelemetry Collector に送信します。
 `--otlp-endpoint` を指定したときだけ有効になります。指定しない場合、OTel SDK のコードは一切動かず、以前の版と同じ動作になります。メトリクスの送信は、送信モードと受信モードのどちらでも動作し、終了時に最終の累積値がフラッシュされます。
@@ -732,7 +736,7 @@ service:
       exporters: [debug]
 ```
 
-#### 送信パケットのキャプチャ（xdp-ninja）
+### 送信パケットのキャプチャ（xdp-ninja）
 
 `xdperf run` は XDP 経由で送信するため、自身では pcap を書き出しません。生成したトラフィックをキャプチャするには、[xdp-ninja](https://github.com/takehaya/xdp-ninja) を使います。これは XDP 時点で非侵襲にアタッチできるキャプチャツールであり（XDPerf 側の変更も実行時コストも不要です）、tcpdump の cBPF とは違って GTP-U、VXLAN、MPLS、SRv6 などのカプセル化された内側ヘッダまでたどって処理できます。
 
@@ -746,7 +750,7 @@ sudo xdp-ninja -i eth0 "eth/ipv4/udp/gtp/ipv4/udp" | tcpdump -n -r -
 
 DSL フィルタの構文とキャプチャモードの全容については、[xdp-ninja README](https://github.com/takehaya/xdp-ninja) を参照してください。
 
-### オプション制約の一覧
+## オプション制約の一覧
 
 以下はプラグイン送信時の制約です。TCP およびレスポンダの例外は [TCP および混合モード](#tcp-%E3%81%8A%E3%82%88%E3%81%B3%E6%B7%B7%E5%90%88%E3%83%A2%E3%83%BC%E3%83%89) にまとめています。
 
