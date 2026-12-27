@@ -129,6 +129,56 @@ func parseTCPListenHost(host string) (net.IP, error) {
 	return ip, nil
 }
 
+func parseTCPPort(s string) (uint16, error) {
+	p, err := strconv.ParseUint(s, 10, 16)
+	if err != nil || p == 0 {
+		return 0, fmt.Errorf("port must be in 1..65535: %q", s)
+	}
+	return uint16(p), nil
+}
+
+func parseTCPPortRange(tok, loStr, hiStr string) (uint16, uint16, error) {
+	if strings.Contains(hiStr, "-") {
+		return 0, 0, fmt.Errorf("invalid port range %q", tok)
+	}
+	lo, err := strconv.ParseUint(loStr, 10, 16)
+	if err != nil || lo == 0 {
+		return 0, 0, fmt.Errorf("port must be in 1..65535 in %q: %q", tok, loStr)
+	}
+	hi, err := strconv.ParseUint(hiStr, 10, 16)
+	if err != nil || hi == 0 {
+		return 0, 0, fmt.Errorf("port must be in 1..65535 in %q: %q", tok, hiStr)
+	}
+	if lo > hi {
+		return 0, 0, fmt.Errorf("inverted port range %q", tok)
+	}
+	return uint16(lo), uint16(hi), nil
+}
+
+func parseTCPPortToken(tok string) (uint16, uint16, error) {
+	if loStr, hiStr, ok := strings.Cut(tok, "-"); ok {
+		return parseTCPPortRange(tok, loStr, hiStr)
+	}
+	p, err := parseTCPPort(tok)
+	if err != nil {
+		return 0, 0, err
+	}
+	return p, p, nil
+}
+
+func setTCPListenPortRange(bitmap *[2048]uint32, lo, hi uint16) int {
+	added := 0
+	for p := uint32(lo); p <= uint32(hi); p++ {
+		word := p >> 5
+		mask := uint32(1) << (p & 31)
+		if bitmap[word]&mask == 0 {
+			bitmap[word] |= mask
+			added++
+		}
+	}
+	return added
+}
+
 // ParseTCPListen splits "[ip]:port". An empty host means any IPv4 address,
 // "::" (written "[::]:port") any IPv6 address.
 func ParseTCPListen(s string) (net.IP, uint16, error) {
@@ -136,15 +186,15 @@ func ParseTCPListen(s string) (net.IP, uint16, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil || port == 0 {
-		return nil, 0, fmt.Errorf("port must be in 1..65535: %q", portStr)
+	port, err := parseTCPPort(portStr)
+	if err != nil {
+		return nil, 0, err
 	}
 	ip, err := parseTCPListenHost(host)
 	if err != nil {
 		return nil, 0, err
 	}
-	return ip, uint16(port), nil
+	return ip, port, nil
 }
 
 // ParseTCPListenSpec splits "[ip]:port[,port|lo-hi...]". It populates a
@@ -163,43 +213,15 @@ func ParseTCPListenSpec(s string) (net.IP, [2048]uint32, int, error) {
 		return nil, bitmap, 0, fmt.Errorf("empty port specification")
 	}
 	count := 0
-	setPort := func(p uint64) {
-		word := p >> 5
-		mask := uint32(1) << (p & 31)
-		if bitmap[word]&mask == 0 {
-			bitmap[word] |= mask
-			count++
-		}
-	}
 	for _, tok := range strings.Split(portSpec, ",") {
 		if tok == "" {
 			return nil, bitmap, 0, fmt.Errorf("empty port entry in %q", portSpec)
 		}
-		if loStr, hiStr, ok := strings.Cut(tok, "-"); ok {
-			if strings.Contains(hiStr, "-") {
-				return nil, bitmap, 0, fmt.Errorf("invalid port range %q", tok)
-			}
-			lo, err := strconv.ParseUint(loStr, 10, 16)
-			if err != nil || lo == 0 {
-				return nil, bitmap, 0, fmt.Errorf("port must be in 1..65535 in %q: %q", tok, loStr)
-			}
-			hi, err := strconv.ParseUint(hiStr, 10, 16)
-			if err != nil || hi == 0 {
-				return nil, bitmap, 0, fmt.Errorf("port must be in 1..65535 in %q: %q", tok, hiStr)
-			}
-			if lo > hi {
-				return nil, bitmap, 0, fmt.Errorf("inverted port range %q", tok)
-			}
-			for p := lo; p <= hi; p++ {
-				setPort(p)
-			}
-		} else {
-			p, err := strconv.ParseUint(tok, 10, 16)
-			if err != nil || p == 0 {
-				return nil, bitmap, 0, fmt.Errorf("port must be in 1..65535: %q", tok)
-			}
-			setPort(p)
+		lo, hi, err := parseTCPPortToken(tok)
+		if err != nil {
+			return nil, bitmap, 0, err
 		}
+		count += setTCPListenPortRange(&bitmap, lo, hi)
 	}
 	return ip, bitmap, count, nil
 }
@@ -441,47 +463,11 @@ func (x *Xdperf) resolveTCPServerMSS(ipVersion uint8) (uint16, error) {
 // sub-interface with another name is a legitimate setup.
 func (x *Xdperf) warnMissingTCPListenAddr(ip net.IP, family int) {
 	link, err := netlink.LinkByName(x.Device.Name)
-	if err != nil {
-		return
-	}
-	if linkHasIP(link, family, ip) {
-		return
-	}
-	if x.cfg.TCPVlanID != 0 && vlanSubinterfaceHasIP(link.Attrs().Index, x.cfg.TCPVlanID, family, ip) {
+	if err != nil || deviceOrVLANHasIP(link, x.cfg.TCPVlanID, family, ip) {
 		return
 	}
 	x.Logger.Warn("listen address is not configured on the device; ARP/NDP for it will go unanswered",
 		zap.String("ip", ip.String()), zap.String("device", x.Device.Name))
-}
-
-func vlanSubinterfaceHasIP(parentIndex, vlanID, family int, ip net.IP) bool {
-	links, err := netlink.LinkList()
-	if err != nil {
-		return false
-	}
-	for _, cand := range links {
-		v, ok := cand.(*netlink.Vlan)
-		if !ok || v.VlanId != vlanID || v.ParentIndex != parentIndex {
-			continue
-		}
-		if linkHasIP(cand, family, ip) {
-			return true
-		}
-	}
-	return false
-}
-
-func linkHasIP(link netlink.Link, family int, ip net.IP) bool {
-	addrs, err := netlink.AddrList(link, family)
-	if err != nil {
-		return false
-	}
-	for _, a := range addrs {
-		if a.IP.Equal(ip) {
-			return true
-		}
-	}
-	return false
 }
 
 func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {
@@ -813,6 +799,9 @@ func newTCPServerSummary(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep, respond b
 func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	l, err := x.resolveTCPListen()
 	if err != nil {
+		return err
+	}
+	if err := x.guardTCPListenHost(l); err != nil {
 		return err
 	}
 	if err := x.initTCPServerMaps(l); err != nil {

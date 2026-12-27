@@ -544,16 +544,33 @@ func (x *Xdperf) initTCPCPUStates() error {
 	return nil
 }
 
+const linuxEphemeralPortRangePath = "/proc/sys/net/ipv4/ip_local_port_range"
+
+func parseEphemeralPortRange(s string) (uint16, uint16, error) {
+	var lo, hi int
+	if _, err := fmt.Sscan(s, &lo, &hi); err != nil {
+		return 0, 0, err
+	}
+	if lo < 1 || hi > 65535 || lo > hi {
+		return 0, 0, fmt.Errorf("invalid ephemeral port range %d..%d", lo, hi)
+	}
+	return uint16(lo), uint16(hi), nil
+}
+
+func readEphemeralPortRange(path string) (uint16, uint16, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	return parseEphemeralPortRange(string(b))
+}
+
 // warnEphemeralPortOverlap warns when the flows' source ports fall inside the
 // kernel's ephemeral port range: xdp_rx_mixed would then also capture replies
 // to the host's own connections to the same destination address and port.
 func (x *Xdperf) warnEphemeralPortOverlap() {
-	b, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	lo, hi, err := readEphemeralPortRange(linuxEphemeralPortRangePath)
 	if err != nil {
-		return
-	}
-	var lo, hi int
-	if _, err := fmt.Sscan(string(b), &lo, &hi); err != nil {
 		return
 	}
 	first, last := x.mixed.portBase, x.mixed.portBase
@@ -564,10 +581,10 @@ func (x *Xdperf) warnEphemeralPortOverlap() {
 			}
 		}
 	}
-	if first <= hi && last >= lo {
+	if first <= int(hi) && last >= int(lo) {
 		x.Logger.Warn("TCP source ports overlap the kernel's ephemeral port range; host connections to the same destination may be captured by xdp_rx_mixed. Change tcp_port_base or reserve the ports with net.ipv4.ip_local_reserved_ports",
 			zap.Int("first_port", first), zap.Int("last_port", last),
-			zap.Int("ephemeral_lo", lo), zap.Int("ephemeral_hi", hi))
+			zap.Int("ephemeral_lo", int(lo)), zap.Int("ephemeral_hi", int(hi)))
 	}
 }
 

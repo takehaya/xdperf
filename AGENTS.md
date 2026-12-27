@@ -80,6 +80,7 @@ CLI (cmd/xdperf/main.go) → 設定パース → Xdperf初期化
   - `tx_pace.go`：パケット専用送信の送信時刻を管理。`--pps` またはプラグインの `schedule` から worker ごとの間隔表を作り、`xdp_tx_paced` を `BPF_PROG_RUN` の中で回し続ける。RCU を止めないよう、呼び出しは約1秒ごとに呼び直す。ほかの処理による XDP dispatcher の書き換えで worker が止まると、`paceWatchdog` がほかの worker の呼び出しを終わらせて解放する。設計は [docs/ja/design_tx_schedule.md](docs/ja/design_tx_schedule.md)。
   - `veth.go`：worker数が送信側vethの使用中RXキュー数を超えると警告する。examplesは `VETH_QUEUES` でキュー数を設定できる。
   - `tcp_server.go` — XDP TCP レスポンダ (`--tcp-server`)。UDP の `--swap-resp` の TCP 版で、待ち受けアドレスの解釈、`tcp_srv_cfg` 初期化、統計、古い LAST_ACK / SYN_RCVD エントリを回収するスイーパ。設計は design_xdp_tcp.md の 12 節。
+  - `tcp_listen_guard.go` — `--tcp-server` attach 前に `/proc` の TCP 状態・積層リンクアドレス・`ip_local_port_range` を照合し、ホストの通信中コネクション切断を拒否・警告する。
   - `metrics.go` — OTLPメトリクス送信の計装。`ObservableCounter` のコールバックでBPF統計マップとNIC sysfsカウンタを累積値として読む (stdout表示系とは独立)。
 - **pkg/numa/** — NUMA対応のworker CPU選択 (`--cpu-mode`)。`DetectTopology`/`DetectNICNode`でNICのNUMAノードを検出し、`SelectCPUs`/`ParseCPUMode`/`ParseCPUList`で`auto`/`local`/`balanced`/`node:<N>`/CPUリストを解決。マルチソケット機でNICローカルノードにworkerを寄せ、クロスノードメモリアクセスを削減する。
 - **pkg/coreelf/** — cilium/ebpfによるeBPFオブジェクト読込。`go:generate`ディレクティブで`bpf2go`を実行し`src/xdp_prog.c` と `src/xdp_gap.c` をコンパイル。`ReadCollection()`がdiff_mapサイズを動的に調整。
