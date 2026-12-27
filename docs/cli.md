@@ -36,7 +36,7 @@ A required option such as `--device` can be supplied through its environment var
 
 Values use the same formats and validation as CLI flags, including count/PPS suffixes and Go durations.
 Set booleans to `true` or `false`; a CLI flag such as `--recv=false` overrides an environment value of `true`.
-Explicit `--tcp-mss`, `--tcp-rto`, `--tcp-vlan-id`, `--tcp-vlan-pcp`, `--tcp-tunnel`, `--tcp-respond`, `--tcp-close-after`, or `--tcp-respond-file` requires `--tcp-server`, including when supplied through `XDPERF_TCP_*`.
+Explicit `--tcp-mss`, `--tcp-rto`, `--tcp-vlan-id`, `--tcp-vlan-pcp`, `--tcp-vlan-proto`, `--tcp-tunnel`, `--tcp-respond`, `--tcp-close-after`, or `--tcp-respond-file` requires `--tcp-server`, including when supplied through `XDPERF_TCP_*`.
 Even explicit zero or default values are rejected without the responder.
 
 ```shell
@@ -237,11 +237,25 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 | `--tcp-ack-every` | `1` | ACK every N in-order data segments (1..255); PSH/FIN/out-of-order get immediate ACKs |
 | `--tcp-mss` | MTU-sized, 1448 IPv4 / 1428 IPv6 | Responder only: advertised MSS, minimum 64 |
 | `--tcp-rto` | `200ms` | Responder only: stale-flow retention timeout basis |
-| `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | Responder only: 802.1Q VID and PCP; with a nonzero VID, tag replies even to untagged frames (veth/rx offload). VID 0 passes tagged frames to the kernel unless `--tcp-tunnel` is set |
-| `--tcp-tunnel` | `false` | Responder only: parse and reply inside symmetric outer tunnels (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, single-label MPLS); asymmetric tunnels pass via `XDP_PASS` |
+| `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | Set the outer VID and the PCP for restored tags. A nonzero VID also tags replies to untagged frames (veth/RX offload). VID 0 passes tagged frames to the kernel unless `--tcp-tunnel` is set |
+| `--tcp-vlan-proto` | `802.1q` | Restore a stripped outer tag with TPID `802.1q` (0x8100) or `802.1ad` (0x88a8). Also accepts `XDPERF_TCP_VLAN_PROTO`. Tags already present retain their TPID and priority. |
+| `--tcp-tunnel` | `false` | Answer the inner TCP destination in QinQ, VXLAN, GENEVE, GTP-U, GRE v0 with an optional symmetric key, IPIP/SIT or single-label MPLS. Unsupported envelopes pass to the kernel. |
 | `--tcp-respond` | disabled | Responder only: single-segment response mode `Q:R` (send `R` bytes after every `Q` request bytes, `1 <= R <= min(effective_mss - 12, 2048)`, reserving 12 bytes for RFC 7323 Timestamps; supports case-insensitive `k`/`m`/`g` suffixes; requests are served one at a time; reports `responses`, `response_bytes`, `resp_too_large`, and `resp_retransmits`; use `xdperf-sink -respond` for larger responses; on veth (with kernel-TCP peers) or in generic mode, keep `R` no larger than the last request segment's payload (with a one-segment request, `R <= Q`); see below and [design_xdp_tcp.md](ja/design_xdp_tcp.md) section 12) |
 | `--tcp-close-after` | `0` | Responder only: piggyback `FIN` on the N-th sent response (`0..4294967295`; `0` = keep open until peer closes; requires `--tcp-respond`). Active-close flows stay in `TIME_WAIT` until `--tcp-sweep-after`, bounding the sustained rate before LRU eviction to about `tcp-max-conns / sweep-after` (see below) |
 | `--tcp-respond-file` | disabled | Responder only: regular file of exact `R` bytes (checked via `os.Stat` before reading) to send as the response payload (default all-zero; requires `--tcp-respond`) |
+
+For QinQ with an offloaded S-tag (VID 100) and a visible C-tag (VID 200), use
+`--tcp-server --tcp-tunnel --tcp-vlan-id 100 --tcp-vlan-proto 802.1ad`.
+With a configured VID, tunnel mode treats a single visible **different** VID as the inner tag.
+A different single VLAN looks identical, so use this mode only where that assumption holds.
+If the two VIDs are equal, keep both tags in the frame.
+Without tunnel mode a VID mismatch passes to the kernel and increments `vlan_mismatch`.
+
+GRE replies echo the key, so use the same key in both directions.
+Linux ip6gre and ip6tnl may include one 8-byte encapsulation-limit Destination Options header.
+GRE with checksum, routing or sequence flags, outer IPv4 options or fragments, and other outer IPv6 extension headers cause `XDP_PASS` even for a listened port.
+The final statistics and `--summary-json` under `tcp_server` include `vlan_mismatch` and `tunnel_unsupported`.
+The latter counts these unsupported envelopes when the tunnel protocol or UDP tunnel port is identifiable, before matching the inner TCP port.
 
 The responder accepts duration without PPS and rejects `--swap-resp`,
 `--rx-device`, `--count`, and `--infinite`.

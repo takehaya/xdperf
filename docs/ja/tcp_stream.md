@@ -49,7 +49,7 @@ count に達すると、drain は行わず、短時間の linger の後に未完
 `--infinite` は `--pps` を無視して最高速で送信し (ただし `cps` 指定時は `--pps` 併用不可)、SIGINT/SIGTERM を受けるか全 TCP フローが完了するまで動作して接続を drain します (TCP のみの集合では `--count` を指定できません)。
 `--pps` は待機を含む TX イテレーション数の上限で、TCP だけの duration 実行には不要です。
 `--rx-device` と `--swap-resp` は TCP フローと併用できません。
-`--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp`、`--tcp-tunnel`、`--tcp-respond`、`--tcp-close-after`、`--tcp-respond-file` は responder 専用で、`--tcp-server` がなければ明示指定を拒否します (環境変数も同様)。
+`--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp`、`--tcp-vlan-proto`、`--tcp-tunnel`、`--tcp-respond`、`--tcp-close-after`、`--tcp-respond-file` は responder 専用で、`--tcp-server` がなければ明示指定を拒否します (環境変数も同様)。
 
 ### 出力
 
@@ -129,8 +129,9 @@ sudo xdperf run --tcp-server --device eth0 --tcp-listen :5201 --tcp-ack-every 2
 | `--tcp-ack-every` | 1 | N 個の順序どおりのデータセグメントごとに ACK を返す。PSH / FIN 付き、重複、順序外のセグメントには常に即 ACK |
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |
 | `--tcp-sweep-after` | `max(65 * --tcp-rto, 2s)` | 完了しない `LAST_ACK` / `FIN_WAIT` / `SYN_RCVD` や待機中の `TIME_WAIT` のエントリを、最後のパケットからこの時間で片付ける (下記)。相手の FIN / SYN 再送間隔 (最大 `rto << 6`) より長くないと、生きているフローを消して RST を返してしまう |
-| `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | 802.1Q VLAN ID と PCP |
-| `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, 単一ラベル MPLS) 内側の TCP に XDP でそのまま折り返し応答する。非対称トンネル (SRv6, stateful GRE, GTP-U 拡張ヘッダ, 多段 MPLS) は `XDP_PASS` |
+| `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | 外側の VLAN ID と復元時の PCP |
+| `--tcp-vlan-proto` | `802.1q` | 復元する外側タグの TPID。値は `802.1q` または `802.1ad`。環境変数は `XDPERF_TCP_VLAN_PROTO` |
+| `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, GRE v0（対称キーは任意）, IPIP/SIT, 単一ラベル MPLS) 内側の TCP に XDP でそのまま折り返し応答する。未対応の形式 (SRv6, C/R/S ビット付き GRE, GTP-U 拡張ヘッダ, 多段 MPLS) は `XDP_PASS` |
 | `--tcp-respond Q:R` | off | 単一セグメントの固定レスポンスモード。リクエスト `Q` バイトごとに `R` バイトを返す (`1 <= R <= min(effective_mss - 12, 2048)`、RFC 7323 Timestamps 用の 12B を確保、`k`/`m`/`g`・`K`/`M`/`G` 接尾辞対応)。リクエストは 1 つずつ逐次処理し、複数セグメント応答には `xdperf-sink -respond` を使う |
 | `--tcp-close-after N` | 0 | N 回目の送出レスポンス (`0..4294967295`) に `FIN` を相乗りさせてサーバ側から閉じる (`0` は相手から閉じるまで維持、`--tcp-respond` 必須) |
 | `--tcp-respond-file PATH` | off | レスポンス本体として送るちょうど `R` バイトの通常ファイル（`os.Stat` で通常ファイルかつサイズ一致を確認してから読み込む。省略時は全ゼロ、`--tcp-respond` 必須） |
@@ -144,7 +145,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 
 動作の要点:
 
-- 待ち受けポート宛て以外は XDP_PASS なので、同じ NIC の他の通信や ARP / NDP には影響しません。待ち受けポート宛ては絶対にカーネルへ渡しません。起動時に `/proc` の TCP 状態と照合し、対象アドレス（全アドレス待ち受け時は `--device` および bridge / bond / team マスターや VLAN・macvlan・ipvlan 等の積層リンクのアドレス）上の通信中コネクション（`ESTABLISHED` / `SYN_SENT` / `SYN_RECV` / `CLOSE_WAIT`、およびプロセスが所有中の終了処理中ソケット）が `--tcp-listen` に含まれる場合は既存通信（SSH 等）の切断を防ぐため起動を拒否します（リスト構文で該当ポートやエフェメラルポート範囲を除外して回避します）。また、所有プロセスのない終了処理中ソケット（`FIN_WAIT*` / `CLOSING` / `LAST_ACK`）、ホストの `LISTEN` ソケット、エフェメラルポート範囲 (`ip_local_port_range`) と重なる場合は起動時に警告を出します。なお、積層リンクの走査では Open vSwitch ブリッジ配下のアドレス（`ovs-system` に接続されたデバイス）は見えず、`--tcp-tunnel` 指定時も VXLAN・GENEVE および下位デバイス未指定の GRE/IPIP トンネルの内側アドレスは検査しません。
+- 待ち受けポート宛て以外は XDP_PASS なので、同じ NIC の他の通信や ARP / NDP には影響しません。対応する形式で宛先 IP とポートが待ち受け条件に一致した TCP は XDP 内で処理します。未対応のカプセル化では、内側の宛先が待ち受けポートでもカーネルへ渡します。起動時に `/proc` の TCP 状態と照合し、対象アドレス（全アドレス待ち受け時は `--device` および bridge / bond / team マスターや VLAN・macvlan・ipvlan 等の積層リンクのアドレス）上の通信中コネクション（`ESTABLISHED` / `SYN_SENT` / `SYN_RECV` / `CLOSE_WAIT`、およびプロセスが所有中の終了処理中ソケット）が `--tcp-listen` に含まれる場合は既存通信（SSH 等）の切断を防ぐため起動を拒否します（リスト構文で該当ポートやエフェメラルポート範囲を除外して回避します）。また、所有プロセスのない終了処理中ソケット（`FIN_WAIT*` / `CLOSING` / `LAST_ACK`）、ホストの `LISTEN` ソケット、エフェメラルポート範囲 (`ip_local_port_range`) と重なる場合は起動時に警告を出します。なお、積層リンクの走査では Open vSwitch ブリッジ配下のアドレス（`ovs-system` に接続されたデバイス）は見えず、`--tcp-tunnel` 指定時も VXLAN・GENEVE および下位デバイス未指定の GRE/IPIP トンネルの内側アドレスは検査しません。
 - タイマーを持たないので、SYN-ACK や FIN+ACK の再送は「相手が SYN / FIN を再送してきたら応答する」形です。Linux クライアントは再送してくるので実用上の問題はありません。
 - 相手の最終 ACK や FIN が来ずに `LAST_ACK` または `FIN_WAIT` に残ったフローは、Go 側のスイーパが `--tcp-sweep-after` 後に「閉じた」と数えて削除します (`closed_implicit`)。完了しない `SYN_RCVD` は `syn_timeouts` として削除し、`TIME_WAIT` は遷移時点で `closed` に計上済みのため加算せず削除します。終了時には経過時間に関係なく残りを回収します。
 - `--tcp-respond Q:R` では、`ESTABLISHED` で順序どおりのリクエストバイトを蓄積し、次の `Q` バイト境界に達するたびに `R` バイト (`--tcp-respond-file` の内容、省略時は全ゼロ) の単一セグメント応答 (`PSH|ACK`) を 1 回返します。リクエストは 1 つずつ扱います: 応答が未確認 (`resp_in_flight > 0`) の間は次のリクエストのバイトを受理せず、また応答が相手 MSS と MTU に収まる場合に 1 セグメントが `Q` 境界を超えて (`req_bytes + n > Q`、Linux の `tcp_retrans_collapse` による合体再送や複数リクエストの合体送信を含む) 届いたときも次の `Q` 境界までの `Q - req_bytes` バイトのみを受理して `ack = 境界` の応答を返し、残りのバイト (および末尾の `FIN`) は未受理のまま残して相手の再送で 1 リクエストずつ受理します。`Q` は 1 リクエストのサイズに合わせて指定します (`Q` が 1 リクエストセグメントより小さい場合、セグメント内の `Q` 境界を超えた残りのバイトは相手の再送を待って受理されます)。受信セグメントの `ack` を先に処理し、未確認応答が確認されれば次の `Q` 境界までデータを受理しますが、応答が依然として未確認のまま新規データを運ぶセグメント (`FIN` 同乗を含む) が届いた場合は `rcv_nxt`・`bytes_rcvd`・`req_bytes` を進めず、`ack = rcv_nxt` を載せた未確認応答 (`FIN` 相乗り済みなら `+FIN`) を再送して `resp_retransmits` に数えます。パイプラインされた追加リクエストは前の応答が確認される前に届くと受理されず相手の再送で処理されるため、単一セグメントの追加リクエスト 1 件につき相手の再送タイムアウト (RTO) 約 1 回分の時間がかかります (3 回以上の重複 ACK で高速再送に入る複数セグメント連続送信では、SACK 非交渉のため NewReno の損失回復ごとに 1 リクエスト `Q` ずつ進みます)。各応答を待ってから次を送るクライアント (`response_bytes` を指定した `tcpflow.go`、`xdperf-sink` 型の往復通信、`curl --http1.0`) には影響しません。レスポンダにはタイマーが無いため、自分の応答や `FIN` が未確認の間は相手の全送信分を確認する裸の ACK を返しません: 応答未確認中に重複データと同乗した順序どおりの `FIN` (合体再送されたリクエスト末尾 + `FIN`) を受けた場合は `FIN` を受理して未確認応答 + 自分の `FIN` (`seq = snd_una`、`ack = rcv_nxt`) を返し、データ無しの順序どおりの `FIN` では `ESTABLISHED` は応答直後の seq に自分の `FIN+ACK` を出して `LAST_ACK` に移り、`FIN_WAIT` は相手 `FIN` を含めた `ack` を載せた `FIN+ACK` を再送します。PAWS 棄却、challenge 応答 (確立後の重複 SYN・`seq != rcv_nxt` の RST)、`ack > snd_nxt` の異常経路でも、応答または自分の `FIN` が未確認の間は同じ `ack = rcv_nxt` を載せた未確認応答 (`+FIN`) または自分の `FIN+ACK` を返し、未確認のものが無いときだけ裸の ACK を返します。順序外データ (`seq > rcv_nxt`) にはペイロード無しの純粋な重複 ACK を返して高速再送を促します (`FIN_WAIT` で応答データのみ確認され自分の `FIN` が未確認の `ack == snd_nxt - 1` セグメントでは `FIN+ACK` 再送が優先されます)。`ack < snd_una` の古い純 ACK (データなし、`FIN` なし) は無視し、`ESTABLISHED` で `seq >= rcv_nxt` に届く純 ACK も通常は再送せず捨てて相手の完了セグメント再送や keepalive (`seq < rcv_nxt`) で回復しますが、応答送出時のスケール後受信ウィンドウが `R` 未満だった場合や `R` 未満の窓で再送を抑止した場合はフローに印を残し、未確認応答が残っている間にスケール後ウィンドウを `R` 以上へ開く最初の純 ACK で 1 回だけ応答を再送して印を消します (相手がゼロウィンドウ等で応答の `ack` だけを受理しペイロードを捨てた後のウィンドウ更新で回復するため。`R` 未満の窓を広告する間は再送せずフローを維持し、自分の `FIN` 送出後の `FIN_WAIT` / `LAST_ACK` では窓が `R` 以上であれば純重複 ACK でも再送します)。SYN の相手 MSS を解析し (未提示時、および長さ 4 以外の MSS オプション無視時は RFC 9293 に従い IPv4=536 / IPv6=1220)、`R` と送信 TCP オプションの和が相手 MSS を超える場合や、トンネルオーバーヘッド込みのフレーム長がデバイス MTU を超える場合は、`Q` 境界で切り詰めずにセグメント全体を受理したうえで応答を送らず `resp_too_large` に数えます (`--tcp-tunnel` 併用時は、各トンネル種別の最悪ケースのオーバーヘッド + Timestamps + `R` が MTU を超える種別名と、その種別で収まる最大の `R` を起動時に警告します)。統計カウンタ増分は返信フレームの構築成功後にのみ反映されるため、組み立てに失敗した場合は既存フローの状態と `accepted` を含む他の全統計カウンタを一切変更せず (カウンタが減少することもなく) `build_errors` のみを数えて破棄し、相手の再送で同じセグメントがそのまま再試行されます。
@@ -159,7 +160,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 
 `xdperf-sink` (カーネル TCP) と差し替えて同じ表に並べれば、「経路 (例: Cilium の NodePort) の限界」と「バックエンドの TCP スタックの限界」を切り分けられます。
 
-### VLAN 越しの応答 (`--tcp-vlan-id` / `--tcp-vlan-pcp`)
+### VLAN 越しの応答 (`--tcp-vlan-id` / `--tcp-vlan-pcp` / `--tcp-vlan-proto`)
 
 レスポンダの相手が VLAN の先にいる場合は、`--tcp-vlan-id 100` のように相手の VID を指定します。
 XDP は `eth0` などの親デバイスに付くため、レスポンダ自身が VLAN タグを扱います。
@@ -168,10 +169,25 @@ veth では、相手が VLAN サブインターフェースから送ると、802
 応答は受信フレームをその場で書き換えて XDP_TX で返すため、タグを補わないとタグなしの応答が出て相手に届きません。
 veth やコンテナで VLAN を使う場合、この指定は事実上必須です。
 
-指定時は、その VID のタグ付きフレームとタグなしフレームを受け付け、タグなしで届いたフレームへの応答にはタグを押し戻します。
-挿入するタグの PCP は `--tcp-vlan-pcp` (既定 0) で指定し、自動設定する広告 MSS からはタグの 4 バイトを引きます。
-VID 未指定 (0) では、`--tcp-tunnel` 未指定時にタグ付きフレームを XDP_PASS でカーネルへ渡します（`--tcp-tunnel` 指定時は単一 VLAN・QinQ の両タグがフレーム内にある場合に応答します）。
-指定できる VID は 1 つで、`--tcp-tunnel` 未指定時は QinQ / 802.1ad を扱いません（`--tcp-tunnel` 指定時は QinQ や VXLAN [UDP 4789] / GENEVE [UDP 6081, オプション最大 64B] / GTP-U [UDP 2152] / stateless GRE / IPIP・SIT / 単一ラベル MPLS の内側 TCP にそのまま折り返し応答し、VNI・TEID・MPLS ラベル・VLAN 対でフローを分離します）。
+タグが残っていれば TPID と PCP を含めてそのまま返します。タグが剥がれていれば、指定した VID と `--tcp-vlan-pcp`（既定 0）でタグを復元します。
+復元する TPID は既定で 802.1Q（0x8100）です。単一の 802.1ad タグでも、S タグを復元するには `--tcp-vlan-proto 802.1ad`（0x88a8）を指定します。
+自動設定する広告 MSS からはタグの 4 バイトを引きます。
+VID が 0 のときはタグを補いません。タグ付きフレームに応答するには `--tcp-tunnel` が必要です。
+
+たとえば、外側が S タグ 100、内側が C タグ 200 の QinQ では、次のように指定します。
+
+```bash
+xdperf run --device eth0 --tcp-server --tcp-tunnel --tcp-vlan-id 100 --tcp-vlan-proto 802.1ad --tcp-listen 10.0.200.2:5201
+```
+
+XDP に VID 200 だけが届くと、レスポンダはその手前に S タグ 100 を挿入して返します。
+この判定では、別の単一 VLAN と外側タグが剥がれた QinQ を区別できません。外側と内側の VID が同じときも判別できないので、両タグをフレーム内に残してください。
+`--tcp-tunnel` なしで VID が異なる場合など、VID 不一致でカーネルへ渡したフレームは `vlan_mismatch` に数えます。
+
+`--tcp-tunnel` では、VXLAN（UDP 4789）、GENEVE（UDP 6081、オプション最大 64 バイト）、GTP-U（UDP 2152）、GRE v0、IPIP・SIT、単一ラベル MPLS でも内側の TCP 宛先を照合します。
+GRE キーはそのまま返すため、両方向で同じ値を使います。キーが違えば別フローです。ip6gre と ip6tnl では Linux が付ける encap limit も保持します。
+GRE の C/R/S ビット、外側 IPv4 のオプションや断片化、その他の外側 IPv6 拡張ヘッダは `XDP_PASS` です。トンネルと識別できた場合は `tunnel_unsupported` に数えます。
+どちらのカウンタも最終統計と `--summary-json` の `tcp_server` に出力します。
 
 相手の設定を変えられる場合は、送信側で `ethtool -K <dev> txvlan off` としてタグをフレーム内に入れる方法もあります (レスポンダ側の VID 指定は必要です)。
 送信側 (`tcpflow.go` などのプラグイン) の VLAN は、経路が 802.1Q の子を通れば自動で付き、それ以外は `base_packet` で指定します。

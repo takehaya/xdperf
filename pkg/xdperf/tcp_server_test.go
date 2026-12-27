@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"net"
 	"reflect"
 	"testing"
 	"time"
@@ -71,6 +72,10 @@ func TestFormatTCPServerStats(t *testing.T) {
 	const want = base + " | responses 8, response_bytes 2,048, resp_retransmits 1, resp_too_large 0"
 	if got := formatTCPServerStats(cur, prev, 2, true); got != want {
 		t.Errorf("with responses: got %q, want %q", got, want)
+	}
+	cur.VlanMismatch, cur.TunnelUnsupported = 2, 5
+	if got := formatTCPServerStats(cur, prev, 2, false); got != base+" | vlan_mismatch 2, tunnel_unsupported 5" {
+		t.Errorf("pass counters: %q", got)
 	}
 }
 
@@ -161,6 +166,36 @@ func TestSweepTCPServerFlows(t *testing.T) {
 	if exists(2) || !exists(4) || exists(5) || exists(8) || sw.closedImplicit.Load() != 4 {
 		t.Fatalf("shutdown sweep: 2=%v 4=%v 5=%v 8=%v closed_implicit %d",
 			exists(2), exists(4), exists(5), exists(8), sw.closedImplicit.Load())
+	}
+}
+
+func TestInitTCPServerVLANConfig(t *testing.T) {
+	spec, err := coreelf.LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := ebpf.NewMap(spec.Maps["tcp_srv_cfg_map"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	x := &Xdperf{
+		Device:  &net.Interface{MTU: 1500},
+		cfg:     Config{TCPVlanID: 100, TCPVlanPCP: 3, TCPTunnel: true},
+		bpfobjs: &coreelf.BpfObjects{BpfMaps: coreelf.BpfMaps{TcpSrvCfgMap: m}},
+	}
+	for proto, want := range map[string]uint8{"": 0, "802.1q": 0, "802.1ad": 1} {
+		x.cfg.TCPVlanProto = proto
+		if err := x.initTCPServerMaps(&tcpListen{ipVersion: 4, any: true}); err != nil {
+			t.Fatal(err)
+		}
+		var got coreelf.BpfTcpSrvCfg
+		if err := m.Lookup(uint32(0), &got); err != nil {
+			t.Fatal(err)
+		}
+		if got.VlanAd != want || got.VlanId != 100 || got.VlanPcp != 3 || got.Tunnel != 1 {
+			t.Errorf("protocol %q: ad=%d VID=%d PCP=%d tunnel=%d", proto, got.VlanAd, got.VlanId, got.VlanPcp, got.Tunnel)
+		}
 	}
 }
 

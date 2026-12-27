@@ -162,10 +162,6 @@ func loadTCPObjsWith(t *testing.T, features MixedProgramFeatures) *BpfObjects {
 		objs.Close()
 		t.Fatal(err)
 	}
-	if err := LoadTCPServerProgram(objs, spec); err != nil {
-		objs.Close()
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { objs.Close() })
 	return objs
 }
@@ -1265,7 +1261,7 @@ func handshake(t *testing.T, objs *BpfObjects, v6 bool) uint32 {
 
 func TestTcpServerSynAckOptions(t *testing.T) {
 	for _, v6 := range []bool{false, true} {
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		setupServer(t, objs, v6, 1, false)
 		syn := toServer(v6, 100, 0, tcpSYN, 0)
 		syn.opts = []layers.TCPOption{
@@ -1294,7 +1290,7 @@ func TestTcpServerSynAckOptions(t *testing.T) {
 		}
 	}
 	// No window scale offered: none returned.
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	_, d := srvRun(t, objs, toServer(false, 100, 0, tcpSYN, 0))
 	for _, o := range d.tcp.Options {
@@ -1305,7 +1301,7 @@ func TestTcpServerSynAckOptions(t *testing.T) {
 }
 
 func TestTcpServerRetransmittedSynRefreshesAge(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	_, d1 := srvRun(t, objs, toServer(false, 100, 0, tcpSYN, 0))
 	f, _ := srvFlow(t, objs, false)
@@ -1324,7 +1320,7 @@ func TestTcpServerRetransmittedSynRefreshesAge(t *testing.T) {
 }
 
 func TestTcpServerDataAckEvery(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 2, false)
 	iss := handshake(t, objs, false)
 	// 1st in-order segment: held back (ack every 2)
@@ -1350,7 +1346,7 @@ func TestTcpServerDataAckEvery(t *testing.T) {
 }
 
 func TestTcpServerClose(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, true, 1, false)
 	iss := handshake(t, objs, true)
 	ret, d := srvRun(t, objs, toServer(true, 101, iss+1, tcpFIN|tcpACK, 0))
@@ -1380,7 +1376,7 @@ func TestTcpServerClose(t *testing.T) {
 }
 
 func TestTcpServerResets(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	// stray ACK: <SEQ=SEG.ACK><CTL=RST>
 	ret, d := srvRun(t, objs, toServer(false, 500, 777, tcpACK, 10))
@@ -1405,7 +1401,7 @@ func TestTcpServerResets(t *testing.T) {
 }
 
 func TestTcpServerTrimsPartialOverlap(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	iss := handshake(t, objs, false)
 	if ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK, 1000)); ret != xdpTx || d.tcp.Ack != 1101 {
@@ -1430,7 +1426,7 @@ func TestTcpServerTrimsPartialOverlap(t *testing.T) {
 
 func TestTcpServerDropsBadLength(t *testing.T) {
 	for _, v6 := range []bool{false, true} {
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		setupServer(t, objs, v6, 1, false)
 		iss := handshake(t, objs, v6)
 		// Header-only frame whose IP header claims 1000 bytes of payload.
@@ -1453,7 +1449,7 @@ func TestTcpServerDropsBadLength(t *testing.T) {
 }
 
 func TestTcpServerKeysOnLocalAddress(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, true) // wildcard listen address
 	iss := handshake(t, objs, false)
 	// Same peer address and port, another local address: a separate flow.
@@ -1471,7 +1467,7 @@ func TestTcpServerKeysOnLocalAddress(t *testing.T) {
 }
 
 func TestTcpServerSynOnEstablishedGetsChallengeAck(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	iss := handshake(t, objs, false)
 	srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 1000))
@@ -1497,7 +1493,7 @@ func TestTcpServerSynOnEstablishedGetsChallengeAck(t *testing.T) {
 }
 
 func TestTcpServerRecyclesLastAck(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	iss := handshake(t, objs, false)
 	srvRun(t, objs, toServer(false, 101, iss+1, tcpFIN|tcpACK, 0)) // -> LAST_ACK, final ACK lost
@@ -1511,7 +1507,7 @@ func TestTcpServerRecyclesLastAck(t *testing.T) {
 }
 
 func TestTcpServerRstSeqCheck(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	iss := handshake(t, objs, false)
 	// RST off rcv_nxt (stale or spoofed): challenge ACK, flow kept.
@@ -1535,7 +1531,7 @@ func TestTcpServerRstSeqCheck(t *testing.T) {
 }
 
 func TestTcpServerAckBeyondSndNxt(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	iss := handshake(t, objs, false)
 	// Data and FIN acking a sequence number we never sent: plain ACK of the
@@ -1559,7 +1555,7 @@ func TestTcpServerAckBeyondSndNxt(t *testing.T) {
 }
 
 func TestTcpServerAcksKeepalive(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	iss := handshake(t, objs, false)
 	// Linux keepalive: empty ACK with seq = rcv_nxt - 1.
@@ -1582,7 +1578,7 @@ func TestTcpServerAcksKeepalive(t *testing.T) {
 }
 
 func TestTcpServerPassesFirstFragment(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	frame := buildSeg(t, toServer(false, 100, 0, tcpSYN, 0))
 	frame[14+6] |= 0x20 // MF, offset 0
@@ -1595,7 +1591,7 @@ func TestTcpServerPassesFirstFragment(t *testing.T) {
 }
 
 func TestTcpServerPassesForeignTraffic(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	for name, s := range map[string]seg{
 		"other port": func() seg { s := toServer(false, 1, 0, tcpSYN, 0); s.dport = 22; return s }(),
@@ -1622,7 +1618,7 @@ func TestTcpServerPassesForeignTraffic(t *testing.T) {
 }
 
 func TestTcpServerTrylockDropsBusyFlow(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	iss := handshake(t, objs, false)
 
@@ -1672,7 +1668,7 @@ func TestTcpServerTrylockDropsBusyFlow(t *testing.T) {
 }
 
 func TestTcpServerInPlaceRecycleResetsFieldsAndUnlocks(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 4, false)
 	iss := handshake(t, objs, false) // handshake offers WindowScale, so WscaleOk == 1
 	// Accumulate received bytes before entering LAST_ACK.
@@ -1753,7 +1749,7 @@ func findTSOpt(tcp *layers.TCP) (tsval, tsecr uint32, ok bool) {
 }
 
 func TestTcpServerMultiPortIsolation(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServerPorts(t, objs, false, 1, false, 1, 31, 32, 80, 443, 5201, 65535)
 
 	// Unlisted ports (including bitmap word boundaries 30, 33, 65534) pass untouched.
@@ -1815,7 +1811,7 @@ func TestTcpServerMultiPortIsolation(t *testing.T) {
 
 func TestTcpServerTimestampsAndPAWS(t *testing.T) {
 	for _, v6 := range []bool{false, true} {
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		setupServer(t, objs, v6, 1, false)
 
 		// SYN with Linux wire layout (MSS, NOP, NOP, TS, NOP, WS) -> 40B SYN-ACK echoing TSecr.
@@ -1927,7 +1923,7 @@ func TestTcpServerTimestampsAndPAWS(t *testing.T) {
 }
 
 func TestTcpServerRecycleClearsTimestampsAndDropsBadOpts(t *testing.T) {
-	objs := loadTCPObjs(t)
+	objs := sharedTCPServerObjs(t)
 	setupServer(t, objs, false, 1, false)
 	// Establish with TS, close to LAST_ACK, then recycle without TS.
 	syn := toServer(false, 100, 0, tcpSYN, 0)
@@ -2085,6 +2081,239 @@ func verifyIPv6UDPCsum(t *testing.T, ip6Hdr []byte, udpSeg []byte) {
 	}
 }
 
+func vlanResponder(t *testing.T, tunnel, ad uint8) *BpfObjects {
+	t.Helper()
+	objs := sharedTCPServerObjs(t)
+	cfg := BpfTcpSrvCfg{
+		IpVersion: 4, ListenIp: ipWords(ipB4), AckEvery: 1, Mss: 1448, Mtu: 1400,
+		VlanId: 100, VlanPcp: 3, VlanAd: ad, Tunnel: tunnel,
+	}
+	cfg.ListenPorts[testDstPort>>5] = 1 << (testDstPort & 31)
+	if err := objs.TcpSrvCfgMap.Put(uint32(0), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	return objs
+}
+
+func TestTcpServerVLANReplies(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vid  uint16
+		ad   uint8
+		want []byte
+	}{
+		{"keep 802.1Q including received PCP", 100, 0, []byte{0x81, 0, 0, 100}},
+		{"restore stripped 802.1Q", 0, 0, []byte{0x81, 0, 0x60, 100}},
+		{"restore stripped 802.1ad", 0, 1, []byte{0x88, 0xa8, 0x60, 100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := vlanResponder(t, 0, tc.ad)
+			s := toServer(false, 100, 0, tcpSYN, 0)
+			s.vlan = tc.vid
+			ret, out := runProg(t, objs.XdpRxTcpServer, buildSeg(t, s))
+			if ret != xdpTx || !bytes.Equal(out[12:16], tc.want) || binary.BigEndian.Uint16(out[16:]) != 0x0800 {
+				t.Fatalf("ret %d, reply %x, want tag %x", ret, out, tc.want)
+			}
+			d := decode(t, wrapEth(macA, macB, 0x0800, out[18:]))
+			if tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != 101 {
+				t.Fatalf("bad SYN-ACK: %+v", d.tcp)
+			}
+		})
+	}
+}
+
+func TestTcpServerStrippedQinQ(t *testing.T) {
+	objs := vlanResponder(t, 1, 1)
+	inner := []byte{0x81, 0, 0xa0, 200}
+	both := append([]byte{0x88, 0xa8, 0x60, 100}, inner...)
+	send := func(seq, ack uint32, flags uint8, payload int, tags []byte, wantFlags uint8, wantAck uint32) decoded {
+		t.Helper()
+		in := buildSeg(t, toServer(false, seq, ack, flags, payload))
+		in = bytes.Join([][]byte{in[:12], tags, in[12:]}, nil)
+		ret, out := runProg(t, objs.XdpRxTcpServer, in)
+		if wantFlags == 0 {
+			if ret != xdpDrop {
+				t.Fatalf("ACK: ret %d, want XDP_DROP", ret)
+			}
+			return decoded{}
+		}
+		if ret != xdpTx || !bytes.Equal(out[12:20], both) || binary.BigEndian.Uint16(out[20:]) != 0x0800 ||
+			!bytes.Equal(out[:6], macA) || !bytes.Equal(out[6:12], macB) {
+			t.Fatalf("ret %d, reply %x, want tags %x", ret, out, both)
+		}
+		d := decode(t, wrapEth(macA, macB, 0x0800, out[22:]))
+		if tcpFlags(d.tcp) != wantFlags || d.tcp.Ack != wantAck {
+			t.Fatalf("reply flags %#x ack %d, want %#x %d", tcpFlags(d.tcp), d.tcp.Ack, wantFlags, wantAck)
+		}
+		return d
+	}
+	synack := send(100, 0, tcpSYN, 0, inner, tcpSYN|tcpACK, 101)
+	if mss := binary.BigEndian.Uint16(synack.tcp.Options[0].OptionData); mss != 1400-40-4 {
+		t.Fatalf("QinQ MSS %d, want 1356", mss)
+	}
+	iss := synack.tcp.Seq
+	// Offload can change between packets. Both representations must find the same flow.
+	send(101, iss+1, tcpACK, 0, both, 0, 0)
+	send(101, iss+1, tcpACK|tcpPSH, 51, inner, tcpACK, 152)
+	send(152, iss+1, tcpACK|tcpFIN, 0, inner, tcpACK|tcpFIN, 153)
+	send(153, iss+2, tcpACK, 0, inner, 0, 0)
+	if st := srvStats(t, objs); st.Accepted != 1 || st.BytesRcvd != 51 || st.Closed != 1 || st.VlanMismatch != 0 {
+		t.Fatalf("QinQ counters: %+v", st)
+	}
+}
+
+func TestTcpServerVLANMismatch(t *testing.T) {
+	s := toServer(false, 100, 0, tcpSYN, 0)
+	s.vlan = 200
+	for _, tunnel := range []uint8{0, 1} {
+		objs := vlanResponder(t, tunnel, 0)
+		in := buildSeg(t, s)
+		if tunnel != 0 {
+			// Two visible tags leave no room for a stripped outer tag.
+			in = wrapEth(macB, macA, 0x88a8, append([]byte{0, 99}, in[12:]...))
+		}
+		ret, out := runProg(t, objs.XdpRxTcpServer, in)
+		if ret != xdpPass || !bytes.Equal(in, out) || srvStats(t, objs).VlanMismatch != 1 {
+			t.Fatalf("tunnel %d: ret %d, stats %+v", tunnel, ret, srvStats(t, objs))
+		}
+	}
+}
+
+func TestTcpServerGREKeys(t *testing.T) {
+	objs := sharedTCPServerObjs(t)
+	setupServerTunnel(t, objs, false, 1500)
+	keys := []uint32{0, 7, 0x80000007}
+	for i, key := range keys {
+		gre := []byte{0x20, 0, 8, 0, 0, 0, 0, 0}
+		binary.BigEndian.PutUint32(gre[4:], key)
+		syn := buildSeg(t, toServer(false, uint32(100+i), 0, tcpSYN, 0))
+		in := wrapEth(macB, macA, 0x0800, wrapIPv4(ipA4, ipB4, 47, append(gre, syn[14:]...)))
+		ret, out := runProg(t, objs.XdpRxTcpServer, in)
+		if ret != xdpTx || !bytes.Equal(out[34:42], gre) || !ipv4ChecksumOK(out[14:34]) ||
+			int(binary.BigEndian.Uint16(out[16:])) != len(out)-14 {
+			t.Fatalf("key %#x: ret %d, reply %x", key, ret, out)
+		}
+		d := decode(t, wrapEth(macA, macB, 0x0800, out[42:]))
+		if tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != uint32(101+i) {
+			t.Fatalf("key %#x: bad SYN-ACK %+v", key, d.tcp)
+		}
+	}
+	for i, key := range keys {
+		k := srvKey(false)
+		k.EncapKind, k.EncapId = 8, key
+		var f BpfTcpSrvFlow
+		if err := objs.TcpSrvFlowMap.Lookup(&k, &f); err != nil || f.RcvNxt != uint32(101+i) {
+			t.Fatalf("GRE key %#x: flow %+v, err %v", key, f, err)
+		}
+	}
+}
+
+func TestTcpServerEncapLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		next byte
+		gre  []byte
+		v6   bool
+	}{
+		{"ip6gre", 47, []byte{0x20, 0, 8, 0, 0, 0, 0, 7}, false},
+		{"ipip6", 4, nil, false},
+		{"ip6ip6", 41, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := sharedTCPServerObjs(t)
+			setupServerTunnel(t, objs, tc.v6, 1500)
+			syn := buildSeg(t, toServer(tc.v6, 100, 0, tcpSYN, 0))
+			shim := append([]byte{tc.next, 0, 4, 1, 4, 1, 1, 0}, tc.gre...)
+			in := wrapEth(macB, macA, 0x86dd, wrapIPv6(ipA6, ipB6, 60, append(shim, syn[14:]...)))
+			ret, out := runProg(t, objs.XdpRxTcpServer, in)
+			off := 54 + len(shim)
+			if ret != xdpTx || out[20] != 60 || !bytes.Equal(out[54:off], shim) ||
+				!bytes.Equal(out[22:38], ipB6) || !bytes.Equal(out[38:54], ipA6) ||
+				int(binary.BigEndian.Uint16(out[18:])) != len(out)-54 {
+				t.Fatalf("ret %d, reply %x, want shim %x", ret, out, shim)
+			}
+			d := decode(t, wrapEth(macA, macB, binary.BigEndian.Uint16(syn[12:]), out[off:]))
+			if tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != 101 || srvStats(t, objs).TunnelUnsupported != 0 {
+				t.Fatalf("bad encapsulated SYN-ACK %+v", d.tcp)
+			}
+		})
+	}
+}
+
+func TestTcpServerUnsupportedEnvelopes(t *testing.T) {
+	objs := sharedTCPServerObjs(t)
+	setupServerTunnel(t, objs, false, 1500)
+	syn := buildSeg(t, toServer(false, 100, 0, tcpSYN, 0))[14:]
+	check := func(name string, in []byte, want uint64) {
+		t.Helper()
+		before := srvStats(t, objs)
+		ret, out := runProg(t, objs.XdpRxTcpServer, in)
+		after := srvStats(t, objs)
+		if ret != xdpPass || !bytes.Equal(out, in) || after.TunnelUnsupported-before.TunnelUnsupported != want || after.SynRcvd != 0 {
+			t.Errorf("%s: ret %d, before %+v after %+v, want unchanged pass with delta %d", name, ret, before, after, want)
+		}
+	}
+	v4 := func(proto byte, payload []byte, frag uint16, options bool) []byte {
+		ihl := 20
+		if options {
+			payload = append([]byte{1, 1, 0, 0}, payload...)
+			ihl += 4
+		}
+		ip := wrapIPv4(ipA4, ipB4, proto, payload)
+		ip[0] = 0x40 | byte(ihl/4)
+		binary.BigEndian.PutUint16(ip[6:], frag)
+		clear(ip[10:12])
+		binary.BigEndian.PutUint16(ip[10:], ip4Csum(ip[:ihl]))
+		return wrapEth(macB, macA, 0x0800, ip)
+	}
+	for name, flag := range map[string]byte{"checksum": 0x80, "routing": 0x40, "sequence": 0x10, "key and checksum": 0xa0} {
+		check(name, v4(47, append([]byte{flag, 0, 8, 0, 0, 0, 0, 0}, syn...), 0, false), 1)
+	}
+	check("short key", v4(47, []byte{0x20, 0, 8, 0, 1, 2}, 0, false), 0)
+	check("IPv4 options", v4(4, syn, 0, true), 1)
+	check("first fragment", v4(4, syn, 0x2000, false), 1)
+	check("later fragment", v4(47, syn, 1, false), 1)
+	check("VXLAN with options", v4(17, wrapUDP(1234, 4789, syn), 0, true), 1)
+	check("ordinary UDP", v4(17, wrapUDP(1234, 53, syn), 0, true), 0)
+	check("UDP non-first fragment", v4(17, wrapUDP(1234, 4789, syn), 1, false), 0)
+	check("ordinary TCP", v4(6, syn[20:], 0, true), 0)
+	for _, tc := range []struct {
+		name  string
+		next  byte
+		ext   []byte
+		delta uint64
+	}{
+		{"hop by hop", 0, []byte{4, 0, 0, 0, 0, 0, 0, 0}, 1},
+		{"routing", 43, []byte{4, 0, 4, 0, 0, 0, 0, 0}, 1},
+		{"fragment", 44, []byte{4, 0, 0, 1, 0, 0, 0, 0}, 1},
+		{"AH", 51, []byte{4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, 1},
+		{"other destination option", 60, []byte{4, 0, 5, 1, 4, 1, 1, 0}, 1},
+		{"extra TLV", 60, []byte{4, 0, 4, 1, 4, 5, 1, 0}, 1},
+		{"chained", 60, []byte{43, 0, 4, 1, 4, 1, 1, 0, 4, 0, 4, 0, 0, 0, 0, 0}, 1},
+		{"ordinary TCP", 60, []byte{6, 0, 4, 1, 4, 1, 1, 0}, 0},
+	} {
+		check(tc.name, wrapEth(macB, macA, 0x86dd, wrapIPv6(ipA6, ipB6, tc.next, append(tc.ext, syn...))), tc.delta)
+	}
+}
+
+func TestTcpServerStrippedVLANOuterChecksum(t *testing.T) {
+	// Adding a tag moves the UDP and TCP offsets used for IPv6 LCO.
+	objs := vlanResponder(t, 1, 1)
+	syn := buildSeg(t, toServer(false, 100, 0, tcpSYN, 0))
+	vx := append([]byte{8, 0, 0, 0, 0, 0, 42, 0}, syn...)
+	ip := wrapIPv6(ipA6, ipB6, 17, wrapUDP(49152, 4789, vx))
+	in := wrapEth(macB, macA, 0x8100, append([]byte{0, 200, 0x86, 0xdd}, ip...))
+	ret, out := runProg(t, objs.XdpRxTcpServer, in)
+	if ret != xdpTx || !bytes.Equal(out[12:22], []byte{0x88, 0xa8, 0x60, 100, 0x81, 0, 0, 200, 0x86, 0xdd}) {
+		t.Fatalf("ret %d, reply %x", ret, out)
+	}
+	verifyIPv6UDPCsum(t, out[22:62], out[62:])
+	d := decode(t, out[78:])
+	if tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != 101 {
+		t.Fatalf("bad SYN-ACK %+v", d.tcp)
+	}
+}
+
 func TestTcpServerTunnels(t *testing.T) {
 	outerSrcMAC := net.HardwareAddr{0x02, 0xaa, 0x00, 0x00, 0x00, 0x01}
 	outerDstMAC := net.HardwareAddr{0x02, 0xbb, 0x00, 0x00, 0x00, 0x02}
@@ -2130,7 +2359,7 @@ func TestTcpServerTunnels(t *testing.T) {
 	}
 
 	t.Run("vxlan ipv4 + dynamic MSS + tenant isolation", func(t *testing.T) {
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		setupServerTunnel(t, objs, false, 1500)
 		makeVXLAN := func(vni uint32, inner []byte) []byte {
 			vx := []byte{0x08, 0, 0, 0, byte(vni >> 16), byte(vni >> 8), byte(vni), 0}
@@ -2195,7 +2424,7 @@ func TestTcpServerTunnels(t *testing.T) {
 	})
 
 	t.Run("vxlan ipv6 LCO full lifecycle", func(t *testing.T) {
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		setupServerTunnel(t, objs, false, 1500)
 		wrapVXLAN6 := func(inner []byte) []byte {
 			vx := []byte{0x08, 0, 0, 0, 0, 0, 42, 0}
@@ -2253,7 +2482,7 @@ func TestTcpServerTunnels(t *testing.T) {
 	})
 
 	t.Run("geneve with options", func(t *testing.T) {
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		setupServerTunnel(t, objs, false, 1500)
 		// opt_len=2 (8 bytes of options), proto=0x6558 (TEB), VNI=0x123456
 		gnv := []byte{0x02, 0, 0x65, 0x58, 0x12, 0x34, 0x56, 0, 0x01, 0x02, 0x03, 0x01, 0xaa, 0xbb, 0xcc, 0xdd}
@@ -2284,7 +2513,7 @@ func TestTcpServerTunnels(t *testing.T) {
 
 	t.Run("gtp-u ipv4 and ipv6", func(t *testing.T) {
 		for _, outerV6 := range []bool{false, true} {
-			objs := loadTCPObjs(t)
+			objs := sharedTCPServerObjs(t)
 			setupServerTunnel(t, objs, false, 1500)
 			wrapGTPU := func(innerFrame []byte) []byte {
 				innerIP := innerFrame[14:]
@@ -2336,9 +2565,9 @@ func TestTcpServerTunnels(t *testing.T) {
 		}
 	})
 
-	t.Run("stateless gre teb, sit ip6-in-ip4, single mpls, qinq", func(t *testing.T) {
+	t.Run("unkeyed gre teb, sit ip6-in-ip4, single mpls, qinq", func(t *testing.T) {
 		// GRE TEB
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		setupServerTunnel(t, objs, false, 1500)
 		gre := append([]byte{0, 0, 0x65, 0x58}, innerSyn4...)
 		pkt := wrapEth(outerDstMAC, outerSrcMAC, 0x0800, wrapIPv4(outerSrc4, outerDst4, 47, gre))
@@ -2352,10 +2581,9 @@ func TestTcpServerTunnels(t *testing.T) {
 		}
 
 		// SIT (IPv6 inside IPv4)
-		objs6 := loadTCPObjs(t)
-		setupServerTunnel(t, objs6, true, 1500)
+		setupServerTunnel(t, objs, true, 1500)
 		sit := wrapEth(outerDstMAC, outerSrcMAC, 0x0800, wrapIPv4(outerSrc4, outerDst4, 41, innerSyn6[14:]))
-		ret, out = runProg(t, objs6.XdpRxTcpServer, sit)
+		ret, out = runProg(t, objs.XdpRxTcpServer, sit)
 		if ret != xdpTx {
 			t.Fatalf("SIT: ret %d", ret)
 		}
@@ -2364,6 +2592,8 @@ func TestTcpServerTunnels(t *testing.T) {
 			t.Fatal("SIT inner IPv6 SYN-ACK invalid")
 		}
 
+		// Restore the IPv4 listener after the IPv6 SIT case.
+		setupServerTunnel(t, objs, false, 1500)
 		// Single-label MPLS (label=1000, TC=0, BOS=1, TTL=12 -> reply TTL=64)
 		// (1000 << 4) | 1 = 0x003e81
 		mplsHdr := []byte{0x00, 0x3e, 0x81, 12}
@@ -2397,7 +2627,7 @@ func TestTcpServerTunnels(t *testing.T) {
 	})
 
 	t.Run("asymmetric tunnels and tunnel-off pass untouched", func(t *testing.T) {
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		setupServerTunnel(t, objs, false, 1500)
 
 		// SRv6 (IPPROTO_ROUTING = 43)
@@ -2408,12 +2638,6 @@ func TestTcpServerTunnels(t *testing.T) {
 		srv6 := wrapEth(outerDstMAC, outerSrcMAC, 0x86dd, wrapIPv6(outerSrc6, outerDst6, 43, append(srh, innerSyn4[14:]...)))
 		if ret, _ := runProg(t, objs.XdpRxTcpServer, srv6); ret != xdpPass {
 			t.Fatalf("SRv6: ret %d, want XDP_PASS", ret)
-		}
-
-		// Stateful GRE (Key flag 0x2000 set, valid inner IPv4 directly after 4B GRE header so only the flag guard triggers)
-		greKey := append([]byte{0x20, 0, 0x08, 0x00}, innerSyn4[14:]...)
-		if ret, _ := runProg(t, objs.XdpRxTcpServer, wrapEth(outerDstMAC, outerSrcMAC, 0x0800, wrapIPv4(outerSrc4, outerDst4, 47, greKey))); ret != xdpPass {
-			t.Fatalf("stateful GRE: ret %d, want XDP_PASS", ret)
 		}
 
 		// GTP-U with extension header flag (0x34, valid inner IPv4 directly after 8B header so only flags==0x30 guard triggers)
@@ -4474,11 +4698,11 @@ func TestTcpServerRespondTunnelOuterHeadersAndFinWait(t *testing.T) {
 
 		// Derive expected outer lengths from the inner Ethernet frame size.
 		const (
-			wantInnerIPTotLen   = 20 + 20 + rLen              // IPv4(20) + TCP(20) + payload(137) = 177
-			wantInnerFrameSize  = 14 + wantInnerIPTotLen      // Ethernet(14) + 177 = 191
-			wantOuterUDPLen     = 8 + 8 + wantInnerFrameSize  // UDP(8) + VXLAN(8) + 191 = 207
-			wantOuterIPv4TotLen = 20 + wantOuterUDPLen        // outer IPv4(20) + 207 = 227
-			wantWireLen         = 14 + wantOuterIPv4TotLen    // outer Ethernet(14) + 227 = 241
+			wantInnerIPTotLen   = 20 + 20 + rLen             // IPv4(20) + TCP(20) + payload(137) = 177
+			wantInnerFrameSize  = 14 + wantInnerIPTotLen     // Ethernet(14) + 177 = 191
+			wantOuterUDPLen     = 8 + 8 + wantInnerFrameSize // UDP(8) + VXLAN(8) + 191 = 207
+			wantOuterIPv4TotLen = 20 + wantOuterUDPLen       // outer IPv4(20) + 207 = 227
+			wantWireLen         = 14 + wantOuterIPv4TotLen   // outer Ethernet(14) + 227 = 241
 		)
 
 		ret, out = runProg(t, objs.XdpRxTcpServer, wrapVXLAN4(buildSeg(t, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))))

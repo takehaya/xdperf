@@ -302,7 +302,7 @@ DPDK 系のステートフル負荷ツール (TRex ASTF、WARP17、dperf) はい
 
 | 項目 | 範囲 |
 |---|---|
-| L3 / L2 | クライアントと同じ (IPv4 または IPv6、任意で 802.1Q)。受信側 NIC の rx-vlan-offload / veth hwaccel でタグが剥がれたフレームも受け付け、返信にタグを押し戻す。`--tcp-tunnel` 指定時は対称トンネル (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, 単一ラベル MPLS) の内側 TCP にも応答する (SRv6 等の非対称トンネルは `XDP_PASS`) |
+| L3 / L2 | IPv4 または IPv6、任意で 802.1Q / 802.1ad。受信側 NIC の rx-vlan-offload / veth hwaccel でタグが剥がれたフレームも受け付け、返信にタグを押し戻す。`--tcp-tunnel` 指定時は対称トンネル (QinQ, VXLAN, GENEVE, GTP-U, GRE v0（対称キーは任意）, IPIP/SIT, 単一ラベル MPLS) の内側 TCP にも応答する (SRv6 等の非対称トンネルは `XDP_PASS`) |
 | 待ち受け | `--tcp-listen [ip]:<port\|lo-hi>[,<port\|lo-hi>...]`（64K ビットのポートビットマップで単一・複数・範囲ポートに対応）。IP を省略 (`:5201`) すると IPv4 の全アドレス、`[::]:5201` で IPv6 の全アドレス。`--tcp-listen 10.0.0.2:80,443,5201-5216` のように指定すれば宛先アドレスも一致条件に入る |
 | 方向 | 既定はクライアント→サーバの一方向データ (受けたデータは捨てて ACK のみ返す)。`--tcp-respond Q:R` 指定時はリクエスト `Q` バイトごとに単一セグメントの固定レスポンス `R` バイト (`1 <= R <= min(effective_mss - 12, 2048)`) を返し、`--tcp-close-after N` で N 回目の応答に FIN を相乗りできる |
 | ACK | 既定は 1 セグメントごとに ACK (`--tcp-ack-every 1`)。N を指定すると N セグメントごと。PSH / FIN 付き、順序外、重複セグメント、および `FIN_WAIT` 中のデータには即 ACK |
@@ -318,10 +318,10 @@ DPDK 系のステートフル負荷ツール (TRex ASTF、WARP17、dperf) はい
 struct tcp_srv_key {            // (内側 4-tuple + テナント識別子)。IPv4 は [0] のみ
     __u32 addr[4];
     __u32 local[4];             // 待ち受けがワイルドカードでも宛先 IP ごとに別フロー
-    __u32 encap_id;             // VNI / TEID / MPLS ラベル / VLAN 対
+    __u32 encap_id;             // VNI / TEID / MPLS ラベル / VLAN 対 / GRE キー
     __u16 port;
     __u16 local_port;           // 複数ポート待ち受け時にポート単位で分離
-    __u32 encap_kind;           // enum tcp_srv_encap_kind (0=裸/設定VLAN一致)
+    __u32 encap_kind;           // 下位 8 ビットが種別。キー付き GRE では上位 24 ビットが VLAN 対
 };
 
 enum tcp_srv_state { TS_SYN_RCVD = 1, TS_ESTABLISHED, TS_LAST_ACK, TS_FIN_WAIT, TS_TIME_WAIT };
@@ -350,7 +350,7 @@ struct tcp_srv_cfg {
     __u16 vlan_id, mss, mtu, resp_bytes; // SYN-ACK 広告 MSS、トンネル動的クランプ用 MTU、単一セグメント応答長
     __u32 req_bytes;      // Q バイト受信ごとに R バイト応答 (0=無効)
     __u32 close_after;    // N 回目のレスポンスに FIN を相乗り (0=維持)
-    __u8  vlan_pcp, ip_version, ack_every, any_addr, tunnel, pad[3];
+    __u8  vlan_pcp, ip_version, ack_every, any_addr, tunnel, vlan_ad, pad[2];
     __u32 listen_ip[4];
     __u32 listen_ports[2048]; // 65536-bit ポートビットマップ
 };
@@ -359,7 +359,7 @@ struct tcp_srv_stats {  // PERCPU
     __u64 syn_rcvd, synack_sent, accepted, data_segs, bytes_rcvd, acks_sent, dup_acks_sent, out_of_order,
           fin_rcvd, fin_sent, closed, rst_rcvd, recycled, table_full, stray, unexpected, build_errors,
           rst_sent, reset_est, recycled_est, bad_len, challenge_acks, busy_drops, paws_drops,
-          responses_sent, bytes_sent, resp_too_large, resp_retransmits;
+          responses_sent, bytes_sent, resp_too_large, resp_retransmits, vlan_mismatch, tunnel_unsupported;
 };
 ```
 
@@ -378,7 +378,7 @@ TCP の再送に委ねる。判定中の統計カウンタ増分は `rep->d` に
 ### 12.4 受信プログラム `xdp_rx_tcp_server`
 
 1. L2/L3/L4 のフィルタはクライアント RX と同じ方針。VLAN、IP バージョン、(any_addr でなければ) 宛先 IP、TCP、
-   `dport` が `listen_ports` ビットマップに立っているかのどれかが外れたら XDP_PASS。ここを通ったパケットは絶対に PASS しない。
+   `dport` が `listen_ports` ビットマップに立っているかのどれかが外れたら XDP_PASS。トンネル内では内側の宛先 IP とポートを照合する。未対応の外側ヘッダは照合前に XDP_PASS する。
 2. IP の申告長 (IPv4 `tot_len` / IPv6 `payload_len`) がフレームに収まり、TCP ヘッダ長 (`doff`) が IP の申告長に収まること、
    および TCP オプション長と TSopt が正当であることを確認する（長さ 4 以外の MSS オプションは Linux と同様、パケットを捨てずに無視して既定 MSS を維持する）。外れたら状態を変えずに DROP (`bad_len++`)。フレーム末尾の Ethernet パディングは許す。
 3. キー = (saddr, sport, daddr, dport, encap_kind, encap_id) で `tcp_srv_flow_map` を引く。
@@ -428,7 +428,8 @@ TCP の再送に委ねる。判定中の統計カウンタ増分は `rep->d` に
    MAC / IP / ポートの入れ替え、長さ、IPv4 ヘッダチェックサム、TCP チェックサムを再計算し、
    オプション込みの TCP ヘッダ長は定数サイズ 20 / 28 / 32 / 40B (`TCP_SRV_OPT_NONE` / `SYN` / `TS` / `SYN_TS`) で書き込む。
    `resp_len > 0` のときは `tcp_srv_reply_inner` が `tcp_srv_resp_map.csum_prefix[resp_len]` を O(1) で TCP チェックサムに折り込み、`tcp_srv_write_payload` が 64B 定数チャンクと 2 のべき乗長の重複ストアで `1..2048` バイトのペイロードを書き込む。
-   VLAN 設定時にタグ無しで届いたフレームには `tcp_srv_reply_outer` の最後で `bpf_xdp_adjust_head` によりタグを押し戻す。
+   設定した外側 VLAN タグが剥がれているときは、`tcp_srv_reply_outer` の最後で `bpf_xdp_adjust_head` によりタグを復元する。
+   `--tcp-tunnel` で設定 VID と異なるタグが 1 枚だけ残っていれば内側のタグとみなす。フレームのオフセットは受信時のまま、フローキーと MTU 検査には復元後の VLAN 対を使う。
 
 クライアント側との組み合わせで 1 点変更した: `xdp_tx_tcp` はこれまで全データセグメントに PSH を付けていたが、
 フローの最後のセグメントにだけ付けるようにした。`--tcp-ack-every N` のとき、末尾の端数セグメントが PSH で即 ACK され、
@@ -444,8 +445,9 @@ RTO を待たずに FIN に進めるため。
 | `--tcp-ack-every` | 1 | N セグメントごとに ACK |
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |
 | `--tcp-sweep-after` | `max(65 * --tcp-rto, 2s)` | この時間より古い `LAST_ACK` / `FIN_WAIT` / `TIME_WAIT` / `SYN_RCVD` エントリを回収する |
-| `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | クライアントと同じ |
-| `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, 単一ラベル MPLS) 内側の TCP へ応答。外側 UDP ポートは保持し、外側 IPv6 UDP チェックサムは LCO で O(1) 計算、SYN-ACK MSS は MTU から動的にクランプする |
+| `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | 外側 VID と復元時の PCP |
+| `--tcp-vlan-proto` | `802.1q` | 復元するタグの TPID。`802.1q` (0x8100) または `802.1ad` (0x88a8) |
+| `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, GRE v0（対称キーは任意）, IPIP/SIT, 単一ラベル MPLS) 内側の TCP へ応答。外側 UDP ポートは保持し、外側 IPv6 UDP チェックサムは LCO で O(1) 計算、SYN-ACK MSS は MTU から動的にクランプする |
 | `--tcp-respond Q:R` | off | リクエスト Q バイトごとに単一セグメントの固定レスポンス R バイト (`1 <= R <= min(effective_mss - 12, 2048)`、`k`/`m`/`g`・`K`/`M`/`G` 接尾辞対応) を返す。RFC 7323 Timestamps 用の 12B を起動時に確保し、`--tcp-tunnel` 指定時は最悪ケースのトンネルオーバーヘッドで MTU を超え得る種別と各種別で収まる最大の `R` を起動時に警告する。リクエストは 1 つずつ逐次処理し (応答未確認中の後続リクエストデータは受理せず未確認応答を再送し、相手の再送時に受理する)、ペイロードチェックサムは `tcp_srv_resp_map.csum_prefix[R]` で O(1) 合算、未確認応答・FIN の再送 (`resp_retransmits`) と `--tcp-close-after` による能動クローズ (`TS_FIN_WAIT` / `TS_TIME_WAIT`) を扱う |
 | `--tcp-close-after N` / `--tcp-respond-file PATH` | 0 / off | N 回目の送出応答 (`0..4294967295`) に FIN を相乗りさせる設定と、応答ペイロードのファイル指定 (`--tcp-respond` 必須。`os.Stat` で通常ファイルかつ厳密に R バイトであることを確認してから読み込む) |
 | `--duration` | | 指定時間で終了。無指定なら SIGINT / SIGTERM まで |
@@ -484,10 +486,14 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 
 ### 12.8 制約
 
+- `--tcp-tunnel` で外側タグを復元するときは、別の単一 VLAN と内側だけが残った QinQ を区別できない。内外が同じ VID なら両タグをフレーム内に残す。通常モードでの設定 VID 不一致や、2 タグが残っていて外側 VID が異なる場合は `XDP_PASS` とし、`vlan_mismatch` に数える。
+- GRE v0 はオプションなし、またはキーのみ（`ikey == okey`）に対応する。32 ビットのキーは変更せず返信する。ip6gre / ip6tnl では外側 IPv6 直後の [Linux の encap limit](https://github.com/torvalds/linux/blob/master/net/ipv6/ip6_tunnel.c#L965-L976)（8 バイトの Destination Options、オプション種別 4、長さ 1 とパディング）を 1 個だけ保持する。
+- GRE のチェックサム (C)、ルーティング (R)、シーケンス (S)、外側 IPv4 のオプション・フラグメント、上記以外の外側 IPv6 拡張ヘッダは `XDP_PASS`。GRE・IPIP・IPv6 カプセル化のプロトコル番号または対象 UDP ポートで識別できた場合に `tunnel_unsupported` を加算する。診断のためにたどる IPv6 拡張ヘッダは最大 4 個で、後続断片の UDP ポートは推測しない。どちらのカウンタも内側 TCP の照合前に数え、最終統計と `--summary-json` の `tcp_server` に出す。
+- SRv6、GTP-U 拡張ヘッダ、多段 MPLS、内側 IPv6 の拡張ヘッダも `XDP_PASS`。外側の IP アドレスはフローキーに含めない。
 - 自前の再送タイマーが無いので、相手が再送してこない限り SYN-ACK / FIN+ACK は再送されない。Linux クライアントは
   SYN / FIN を再送するので実用上は問題ない。
 - `--tcp-listen` でカンマ区切り・範囲指定による複数ポートを 1 プロセスで待ち受けできる (`listen_ports[2048]`)。
-- 複数セグメント応答 (`R > effective_mss - 12` または `R > 2048`、1 RX = 最大 1 XDP_TX の制約による遅延 ACK / 2 セグメント目ロス時の停滞回避)、SACK、非対称トンネル (SRv6、stateful GRE、GTP-U 拡張ヘッダ、多段 MPLS)、IPv6 拡張ヘッダは未対応 (`XDP_PASS` または `xdperf-sink -respond` を使用)。相手の SYN MSS (`peer_mss - tcp_opt_len`) またはトンネルオーバーヘッド込みのデバイス MTU に収まらないパケットでは、応答を送らず `resp_too_large` に数えて受信データへの ACK のみを返す。
+- 複数セグメント応答 (`R > effective_mss - 12` または `R > 2048`、1 RX = 最大 1 XDP_TX の制約による遅延 ACK / 2 セグメント目ロス時の停滞回避)、SACK は未対応。複数セグメント応答には `xdperf-sink -respond` を使う。相手の SYN MSS (`peer_mss - tcp_opt_len`) またはトンネルオーバーヘッド込みのデバイス MTU に収まらないパケットでは、応答を送らず `resp_too_large` に数えて受信データへの ACK のみを返す。
 - `--tcp-close-after` による能動クローズでは `TIME_WAIT` エントリが `--tcp-sweep-after` (既定 13 秒、スイープ周期 1 秒) まで表に残るため、LRU 追い出しを起こさずに維持できる接続レートはおおむね `tcp-max-conns / sweep-after` (既定 `262144 / 13s ≈ 20,165 CPS`) が上限になる。
 - `--tcp-respond Q:R` は応答を発火させた受信セグメントのフレームを `bpf_xdp_adjust_tail` でその場で伸縮するため、`R - Q` ではなく「`R` − リクエストを完了させたセグメントのペイロード長」分の tailroom が受信バッファに要る (窓開放の純 ACK やデータ無し FIN を契機とする再送ではペイロード 0B のフレームを `R` まで伸ばす)。実 NIC の native XDP の RX バッファや `BPF_PROG_RUN` live frames (`tcpflow.go`) は 2 KiB〜ページ単位の余裕があるが、generic XDP では tailroom がドライバに依存し (クローン済み・非線形・headroom 256B 未満の skb はパケット長に合わせて再確保される)、veth の native XDP でもカーネル TCP スタック (`socat`、`curl` など) が送るクローン済み skb は `skb_pp_cow_data` でパケット長に合わせた `page_pool` 断片 (`SKB_HEAD_ALIGN(len)` + headroom 256B) へコピーされるため、ページの末尾断片が割り当たった場合を除き tailroom は通常 64B 未満になる。必要な伸長量がこの tailroom を超えると `build_errors` となって応答を送出できないため、複数セグメントに分割されたリクエストでは `R <= Q` でも失敗し得る (例: veth で `2k:1k`、MSS 1448 の最終セグメントが 600B なら +424B が必要。1 セグメント送信の実測でも `128:160` [+32B] は成功、`128:256` [+128B] は初回 `build_errors` の後 RTO 再送が偶然末尾断片に入って完了、`128:521` [+393B] と generic XDP `82:521` [+439B] は停滞)。veth 上でカーネルクライアントと組み合わせる場合や generic XDP では、`R` をリクエスト最終セグメントのペイロード長以下 (1 セグメントのリクエストなら `R <= Q`) にするか、実 NIC の native XDP を使うか、`xdperf-sink -respond` を使う。
   veth または generic XDP で `R` が 64B を超える場合は、`--xdp-mode auto` で generic になった場合も含め、XDP の attach 直後に 1 回だけ警告を出す。
