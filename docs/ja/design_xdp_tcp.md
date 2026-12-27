@@ -452,7 +452,9 @@ RTO を待たずに FIN に進めるため。
 
 処理: 待ち受けアドレスと応答サイズ・応答ファイルの検証 (`--tcp-tunnel` 時の MTU 警告を含む) → `tcp_srv_cfg_map` (および `resp_bytes > 0` のときは `tcp_srv_resp_map`) 書込 → `xdp_rx_tcp_server` を `--device` に attach → 1 秒ごとに受信統計表示と
 スイーパ (`BatchLookup` で表を舐め、古い `LAST_ACK` と `FIN_WAIT` を `closed_implicit`、古い `SYN_RCVD` を `syn_timeouts` として削除し、古い `TIME_WAIT` は `closed` 計上済みのため加算せず削除) →
-detach 後に経過時間無制限で最終スイープを実行し、`tcp server final statistics` と `--summary-json` (`tcp_server`) に `accepted` / `closed` (`closed + closed_implicit`) / `bytes` / `responses` / `response_bytes` / `resp_too_large` / `resp_retransmits` / `build_errors` 等を出力する (`accepted` / `closed` / `bytes` は `xdperf-sink` の JSON と同じ意味、1 秒ごとの表示行は受信カウンタのみを表示し、`--summary-json` の `responses`・`response_bytes`・`resp_too_large`・`resp_retransmits` は `--tcp-respond` 有効時は 0 でも常に出力し、無効時は省略する)。
+detach 後に経過時間無制限で最終スイープを実行し、`tcp server final statistics` と `--summary-json` (`tcp_server`) に `accepted` / `closed` (`closed + closed_implicit`) / `bytes` / `responses` / `response_bytes` / `resp_too_large` / `resp_retransmits` / `build_errors` 等を出力する (`accepted` / `closed` / `bytes` は `xdperf-sink` の JSON と同じ意味)。
+`--tcp-respond` を指定すると、1 秒ごとの表示行と `--summary-json` の `tcp_server` に、`responses`、`response_bytes`、`resp_retransmits`、`resp_too_large` の累積値を 0 でも出力する。
+指定しない場合はこの 4 項目を省略する。
 
 表示例:
 

@@ -245,6 +245,9 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 
 The responder accepts duration without PPS and rejects `--swap-resp`,
 `--rx-device`, `--count`, and `--infinite`.
+With `--tcp-respond`, the one-second status line also shows cumulative totals for `responses`, `response_bytes`, `resp_retransmits`, and `resp_too_large`, including zeros.
+The first two totals count each new response once and exclude retransmissions.
+
 With `--tcp-respond Q:R`, `--tcp-tunnel` warns at startup using the worst-case overhead of each enabled tunnel kind plus Timestamps, naming any kinds that exceed device MTU together with the largest `R` that fits each named kind.
 At runtime, `R` plus sent TCP options must fit the peer's SYN MSS (default 536 IPv4 / 1220 IPv6 when omitted or when a malformed-length MSS option is ignored) and the reply frame must fit device MTU; otherwise the segment is accepted as a whole without sending a response and `resp_too_large` is counted.
 Requests are served one at a time: while a response is unacknowledged, new request bytes are not accepted and resend the outstanding response carrying `ack = rcv_nxt`; when the response fits and an accepted segment crosses a `Q` boundary, only the bytes up to that boundary are accepted and acknowledged so collapsed or coalesced requests are answered one `Q` at a time on peer retransmission (roughly one peer RTO per extra single-segment request, or one `Q` per fast-retransmit/NewReno recovery episode for multi-segment streams), while clients that wait for each response (`tcpflow.go` with `response_bytes`, `xdperf-sink` request/response, `curl --http1.0`) are unaffected.

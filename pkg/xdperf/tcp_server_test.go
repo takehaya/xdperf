@@ -57,6 +57,23 @@ func TestTcpActiveFlowsNeverUnderflows(t *testing.T) {
 	}
 }
 
+func TestFormatTCPServerStats(t *testing.T) {
+	prev := coreelf.BpfTcpSrvStats{BytesRcvd: 100, DataSegs: 20, AcksSent: 10, OutOfOrder: 2, RstRcvd: 1, ResponsesSent: 5, BytesSent: 1280}
+	cur := coreelf.BpfTcpSrvStats{
+		Accepted: 12, Closed: 4, ResetEst: 1, RecycledEst: 2,
+		BytesRcvd: 125000100, DataSegs: 1021, AcksSent: 810, OutOfOrder: 5, RstRcvd: 3,
+		ResponsesSent: 8, BytesSent: 2048, RespRetransmits: 1,
+	}
+	const base = "tcp-server: active 3 accepted 12 closed 6 | 1.000 Gbps rcvd, 1,001 segs/s, 800 acks/s, ooo 3/s, rst 2/s"
+	if got := formatTCPServerStats(cur, prev, 2, false); got != base {
+		t.Errorf("without responses: got %q, want %q", got, base)
+	}
+	const want = base + " | responses 8, response_bytes 2,048, resp_retransmits 1, resp_too_large 0"
+	if got := formatTCPServerStats(cur, prev, 2, true); got != want {
+		t.Errorf("with responses: got %q, want %q", got, want)
+	}
+}
+
 func TestTCPServerSweepAfterDefault(t *testing.T) {
 	x := &Xdperf{cfg: Config{TCPRTO: 200 * time.Millisecond}}
 	if got := x.tcpServerSweepAfter(); got != 13*time.Second {
