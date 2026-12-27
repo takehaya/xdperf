@@ -298,27 +298,27 @@ type BpfTcpSrvCfg struct {
 }
 
 type BpfTcpSrvFlow struct {
-	_            structs.HostLayout
-	Busy         uint32
-	State        uint8
-	WscaleOk     uint8
-	TsOk         uint8
-	FinSent      uint8
-	UnackedSegs  uint16
-	RespInFlight uint16
-	Iss          uint32
-	SndUna       uint32
-	SndNxt       uint32
-	RcvNxt       uint32
-	TsRecent     uint32
-	TsClock      uint32
-	ReqBytes     uint32
-	RespsSent    uint32
-	PeerMss      uint16
-	PeerWscale   uint8
-	Pad          uint8
-	BytesRcvd    uint64
-	LastNs       uint64
+	_              structs.HostLayout
+	Busy           uint32
+	State          uint8
+	WscaleOk       uint8
+	TsOk           uint8
+	FinSent        uint8
+	UnackedSegs    uint16
+	RespInFlight   uint16
+	Iss            uint32
+	SndUna         uint32
+	SndNxt         uint32
+	RcvNxt         uint32
+	TsRecent       uint32
+	TsClock        uint32
+	ReqBytes       uint32
+	RespsSent      uint32
+	PeerMss        uint16
+	PeerWscale     uint8
+	RespWndBlocked uint8
+	BytesRcvd      uint64
+	LastNs         uint64
 }
 
 type BpfTcpSrvKey struct {
