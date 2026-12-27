@@ -1,5 +1,7 @@
 ---
-# Match files at the repository root as well as in subdirectories.
+# Lefthook v1 silently ignores glob_matcher and skips root files.
+min_version: "2.1.2"
+# With doublestar, **/ also matches the repository root.
 glob_matcher: doublestar
 
 pre-commit:
@@ -21,6 +23,7 @@ pre-commit:
 
     trailing-whitespace:
       glob: "**/*"
+      # A single * cannot cross /, so nested files need **/ too.
       exclude:
         - "**/*.md"
         - "**/*.patch"

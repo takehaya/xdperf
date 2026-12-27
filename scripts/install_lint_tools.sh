@@ -21,13 +21,23 @@ mkdir -p "${HOME}/.local/bin"
 echo "Updating package list..."
 sudo apt-get update -qq
 
-# install_tool would accept v1, which cannot use the doublestar matcher.
-LEFTHOOK_VERSION="2.1.4"
-if [[ "$(lefthook version 2>/dev/null)" != "$LEFTHOOK_VERSION" ]]; then
+# CI builds with go.mod's Go 1.25.5 and GOTOOLCHAIN=local. 2.1.3 requires Go 1.26.
+LEFTHOOK_VERSION="2.1.2"
+compatible_lefthook() {
+    [[ "$1" =~ ^2\.[0-9]+\.[0-9]+$ ]] &&
+        printf '%s\n' "$LEFTHOOK_VERSION" "$1" | sort -V -C
+}
+
+found=$(lefthook version 2>/dev/null) || found=""
+if ! compatible_lefthook "$found"; then
     go install "github.com/evilmartians/lefthook/v2@v${LEFTHOOK_VERSION}"
     hash -r
-    if [[ "$(lefthook version 2>/dev/null)" != "$LEFTHOOK_VERSION" ]]; then
-        echo "Expected lefthook $LEFTHOOK_VERSION on PATH. Put the Go bin directory first." >&2
+    found=$(lefthook version 2>/dev/null) || found=""
+    if ! compatible_lefthook "$found"; then
+        binary=$(command -v lefthook || true)
+        gobin=$(go env GOBIN)
+        echo "Expected lefthook v2 >= $LEFTHOOK_VERSION. Found ${binary:-no lefthook on PATH} (version ${found:-unknown})." >&2
+        echo "Put ${gobin:-$(go env GOPATH)/bin} first on PATH." >&2
         exit 1
     fi
 fi
