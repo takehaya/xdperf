@@ -594,9 +594,10 @@ type tcpSrvFlowVictim struct {
 // only if a fresh lookup still shows the snapshotted state, ISN and timestamp
 // (a new SYN from the same peer recycles the entry in place with a new ISN),
 // and it is counted only when the delete itself succeeds (the data plane may
-// have closed it first). A packet arriving between that lookup and the delete
-// can still be lost; the window is two syscalls wide and only affects entries
-// that have been idle for the whole sweep threshold.
+// have closed it first). Busy is advisory: between lookup and delete XDP
+// can recycle or promote the entry. Deleting it can lose a new handshake or
+// count both an acceptance and a timeout. LRU reuse can also let an old
+// reference modify or unlock a different flow (design section 12.3).
 func (x *Xdperf) sweepTCPServerFlows(sw *tcpServerSweep, stale uint64) error {
 	now, err := monotonicNow()
 	if err != nil {
