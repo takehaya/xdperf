@@ -60,6 +60,23 @@ STRINGS = {
         "summary": "概要",
         "stub": "このページの日本語版はまだありません。[英語のページ]({other})をご覧ください。",
         "see": "日本語では [{title}]({see}) で同じ内容を説明しています。",
+        "not_found": "# ページが見つかりません\n\nこの URL のページはありません。目次か検索から、読みたいページを探してください。\n",
+        # mdBook's searcher.js writes its result messages in English: each pair
+        # is a line of searcher.js and its replacement.
+        "search_results": [
+            (
+                "return count + \" search result for '\" + searchterm + \"':\";",
+                "return searchterm + \" の検索結果は \" + count + \" 件です。\";",
+            ),
+            (
+                "return \"No search results for '\" + searchterm + \"'.\";",
+                "return searchterm + \" に一致するページはありません。\";",
+            ),
+            (
+                "return count + \" search results for '\" + searchterm + \"':\";",
+                "return searchterm + \" の検索結果は \" + count + \" 件です。\";",
+            ),
+        ],
     },
     "en": {
         "figure": "Figure",
@@ -69,6 +86,8 @@ STRINGS = {
         "summary": "Summary",
         "stub": "This page is not available in English yet. Read the [Japanese page]({other}).",
         "see": "Until then, [{title}]({see}) covers the same subject in English.",
+        "not_found": "# Page not found\n\nThere is no page at this URL. Use the table of contents or search to find the page.\n",
+        "search_results": [],
     },
 }
 
@@ -509,6 +528,20 @@ def stub_markdown(
     return "\n".join(lines) + "\n"
 
 
+def localize_searcher(path: Path, replacements: list[tuple[str, str]], links: Links) -> None:
+    """Replace the English result messages of mdBook's searcher.js. A line
+    that is missing, say after an mdBook upgrade, is reported as a problem."""
+    if not replacements:
+        return
+    text = path.read_text(encoding="utf-8")
+    for old, new in replacements:
+        if old not in text:
+            links.problems.append(f"{links.lang}: searcher.js has no line {old!r}")
+            continue
+        text = text.replace(old, new)
+    path.write_text(text, encoding="utf-8")
+
+
 def build_book(
     src: Source,
     outline: Outline,
@@ -618,6 +651,8 @@ def build_book(
                 summary_lines.append(f"    - [{page.title}]({page.staged_path})")
     summary_lines.append("")
     (src_dir / "SUMMARY.md").write_text("\n".join(summary_lines), encoding="utf-8")
+    # mdBook renders src/404.md as the 404 page; its own text is English.
+    (src_dir / "404.md").write_text(strings["not_found"], encoding="utf-8")
 
     book_toml = f'''[book]
 title = "{outline.title}"
@@ -654,6 +689,7 @@ limit-results = 30
     sys.stderr.write(result.stderr)
     if result.returncode != 0:
         raise subprocess.CalledProcessError(result.returncode, result.args)
+    localize_searcher(book_dir / "searcher.js", strings["search_results"], links)
     # mdBook only logs some errors, such as a failed {{#include}}.
     links.problems += [
         f"{lang}: mdBook: {line.strip()}" for line in result.stderr.splitlines() if "[ERROR]" in line

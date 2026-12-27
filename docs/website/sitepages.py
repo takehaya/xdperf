@@ -1,6 +1,6 @@
 """Pages outside the books: the map of corresponding pages, used by the
-language switch, and the root page of the site, which opens the Japanese
-book."""
+language switch, and the root page of the site, which opens the book in
+the reader's language."""
 from __future__ import annotations
 
 import json
@@ -37,10 +37,17 @@ def write_root_page(site_dir: Path, languages: list[str]) -> None:
 
 
 def root_page(languages: list[str]) -> str:
-    """Open Japanese at a language-neutral URL: most pages exist only in
-    Japanese, and most English pages are stubs that link back to it."""
-    languages = sorted(languages, key=lambda lang: lang != "ja")
+    """Open the book in the browser's preferred language at a
+    language-neutral URL, English when no book matches or without
+    JavaScript."""
+    languages = sorted(languages, key=lambda lang: lang != "en")
     target = f"{languages[0]}/"
+    choose = (
+        f"const books = {json.dumps(languages)};\n"
+        "const preferred = (navigator.languages || [navigator.language || ''])\n"
+        "  .map(tag => tag.toLowerCase().split('-')[0]).find(lang => books.includes(lang));\n"
+        f"location.replace((preferred || {json.dumps(languages[0])}) + '/' + location.search + location.hash);"
+    )
     links = " / ".join(
         f'<a href="{lang}/" hreflang="{lang}" lang="{lang}">{LANG_NAMES[lang]}</a>'
         for lang in languages
@@ -54,7 +61,9 @@ def root_page(languages: list[str]) -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>XDPerf documentation</title>
-{alternates}<script>location.replace({json.dumps(target)} + location.search + location.hash);</script>
+{alternates}<script>
+{choose}
+</script>
 <noscript><meta http-equiv="refresh" content="0; url={target}"></noscript>
 </head>
 <body>
