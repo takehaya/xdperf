@@ -304,18 +304,24 @@ func (x *Xdperf) warnTCPTunnelRespondMTU(l *tcpListen) {
 	if l.ipVersion == 6 {
 		ipLen = 40
 	}
-	base := ipLen + tcpHeaderLen + tcpTSOptLen + int(l.respBytes)
+	baseHdr := ipLen + tcpHeaderLen + tcpTSOptLen
 	var kinds []string
+	var maxByKind map[string]int
 	for _, tk := range tcpTunnelKindMaxOverhead {
-		if base+tk.maxOverhead > x.Device.MTU {
+		if baseHdr+int(l.respBytes)+tk.maxOverhead > x.Device.MTU {
+			if maxByKind == nil {
+				maxByKind = make(map[string]int)
+			}
 			kinds = append(kinds, tk.name)
+			maxByKind[tk.name] = max(x.Device.MTU-baseHdr-tk.maxOverhead, 0)
 		}
 	}
 	if len(kinds) > 0 {
-		x.Logger.Warn("response size with tunnel headers and Timestamps may exceed device MTU",
+		x.Logger.Warn("response size with worst-case tunnel headers and Timestamps may exceed device MTU",
 			zap.Uint16("resp_bytes", l.respBytes),
 			zap.Int("mtu", x.Device.MTU),
 			zap.Strings("tunnel_kinds", kinds),
+			zap.Any("max_resp_bytes_by_kind", maxByKind),
 		)
 	}
 }

@@ -492,6 +492,20 @@ func TestResolveTCPServerRespondTunnelWarning(t *testing.T) {
 	// On MTU 1500 with inner IPv4 (20B IP + 20B TCP + 12B TS = 52B), worst-case
 	// enabled tunnel overheads are: QinQ 4B, MPLS 8B, IPIP 44B, GTP-U 60B,
 	// GRE 66B, VXLAN 78B, GENEVE 142B.
+	// Largest R that fits in the worst case = 1500 - 52 - overhead:
+	// GENEVE 1306, VXLAN 1370, GRE 1382, GTP-U 1388, IPIP 1404, MPLS 1440, QinQ 1444.
+	t.Run("tunnel_disabled_large_r_no_warning", func(t *testing.T) {
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{
+			TCPListen: ":5201", TCPTunnel: false, TCPRespond: "64:1400",
+		})
+		if r.err != "" {
+			t.Fatalf("unexpected error: %s", r.err)
+		}
+		if len(r.logs) != 0 {
+			t.Fatalf("expected no tunnel warning when --tcp-tunnel is false, got %+v", r.logs)
+		}
+	})
+
 	t.Run("fits_every_tunnel_kind_no_warning", func(t *testing.T) {
 		// 52 + 1306 + 142 == 1500 -> fits all kinds, 0 warnings.
 		r := resolveListenForTest(t, noSuchLink, 1500, Config{
@@ -505,7 +519,7 @@ func TestResolveTCPServerRespondTunnelWarning(t *testing.T) {
 		}
 	})
 
-	t.Run("exceeds_geneve_only_warns_naming_geneve", func(t *testing.T) {
+	t.Run("exceeds_geneve_only_warns_worst_case_and_max_r", func(t *testing.T) {
 		// 52 + 1350 = 1402 -> 98B headroom (< 142B GENEVE, >= 78B VXLAN).
 		r := resolveListenForTest(t, noSuchLink, 1500, Config{
 			TCPListen: ":5201", TCPTunnel: true, TCPRespond: "64:1350",
@@ -516,14 +530,21 @@ func TestResolveTCPServerRespondTunnelWarning(t *testing.T) {
 		if len(r.logs) != 1 || r.logs[0].Level != zapcore.WarnLevel {
 			t.Fatalf("logs = %+v, want 1 warning", r.logs)
 		}
+		if !strings.Contains(r.logs[0].Message, "worst-case") {
+			t.Fatalf("warning message %q should state it uses the worst-case overhead", r.logs[0].Message)
+		}
 		ctxMap := r.logs[0].ContextMap()
 		raw := fmt.Sprint(r.logs[0].Message, ctxMap)
 		if !strings.Contains(raw, "GENEVE") || strings.Contains(raw, "VXLAN") {
 			t.Fatalf("warning %s should name GENEVE and not VXLAN", raw)
 		}
+		maxByKind, ok := ctxMap["max_resp_bytes_by_kind"].(map[string]int)
+		if !ok || len(maxByKind) != 1 || maxByKind["GENEVE"] != 1500-52-142 {
+			t.Fatalf("max_resp_bytes_by_kind = %#v, want map[GENEVE:1306]", ctxMap["max_resp_bytes_by_kind"])
+		}
 	})
 
-	t.Run("exceeds_multiple_tunnels_warns_naming_all_exceeding_kinds", func(t *testing.T) {
+	t.Run("exceeds_multiple_tunnels_warns_worst_case_and_max_r_for_each", func(t *testing.T) {
 		// 52 + 1400 = 1452 -> 48B headroom: exceeds GTP-U(60), GRE(66), VXLAN(78), GENEVE(142);
 		// fits QinQ(4), MPLS(8), IPIP(44).
 		r := resolveListenForTest(t, noSuchLink, 1500, Config{
@@ -535,8 +556,18 @@ func TestResolveTCPServerRespondTunnelWarning(t *testing.T) {
 		if len(r.logs) != 1 || r.logs[0].Level != zapcore.WarnLevel {
 			t.Fatalf("logs = %+v, want 1 warning", r.logs)
 		}
-		raw := fmt.Sprint(r.logs[0].Message, r.logs[0].ContextMap())
-		for _, wantKind := range []string{"GTP-U", "GRE", "VXLAN", "GENEVE"} {
+		if !strings.Contains(r.logs[0].Message, "worst-case") {
+			t.Fatalf("warning message %q should state it uses the worst-case overhead", r.logs[0].Message)
+		}
+		ctxMap := r.logs[0].ContextMap()
+		raw := fmt.Sprint(r.logs[0].Message, ctxMap)
+		wantMax := map[string]int{
+			"GTP-U":  1500 - 52 - 60,  // 1388
+			"GRE":    1500 - 52 - 66,  // 1382
+			"VXLAN":  1500 - 52 - 78,  // 1370
+			"GENEVE": 1500 - 52 - 142, // 1306
+		}
+		for wantKind := range wantMax {
 			if !strings.Contains(raw, wantKind) {
 				t.Errorf("warning %s missing exceeding kind %q", raw, wantKind)
 			}
@@ -545,6 +576,34 @@ func TestResolveTCPServerRespondTunnelWarning(t *testing.T) {
 			if strings.Contains(raw, fitKind) {
 				t.Errorf("warning %s named fitting kind %q", raw, fitKind)
 			}
+		}
+		maxByKind, ok := ctxMap["max_resp_bytes_by_kind"].(map[string]int)
+		if !ok || len(maxByKind) != len(wantMax) {
+			t.Fatalf("max_resp_bytes_by_kind = %#v, want %#v", ctxMap["max_resp_bytes_by_kind"], wantMax)
+		}
+		for k, wantR := range wantMax {
+			if maxByKind[k] != wantR {
+				t.Errorf("max_resp_bytes_by_kind[%q] = %d, want %d", k, maxByKind[k], wantR)
+			}
+		}
+	})
+
+	t.Run("ipv6_inner_adjusts_largest_r_by_20b", func(t *testing.T) {
+		// Inner IPv6: 40B IP + 20B TCP + 12B TS = 72B. At R=1351:
+		// VXLAN max R = 1500 - 72 - 78 = 1350 (< 1351), GENEVE max R = 1500 - 72 - 142 = 1286 (< 1351),
+		// GRE max R = 1500 - 72 - 66 = 1362 (>= 1351).
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{
+			TCPListen: "[::]:5201", TCPTunnel: true, TCPRespond: "64:1351",
+		})
+		if r.err != "" {
+			t.Fatalf("must warn, not fail: err=%s", r.err)
+		}
+		if len(r.logs) != 1 || r.logs[0].Level != zapcore.WarnLevel {
+			t.Fatalf("logs = %+v, want 1 warning", r.logs)
+		}
+		maxByKind, ok := r.logs[0].ContextMap()["max_resp_bytes_by_kind"].(map[string]int)
+		if !ok || len(maxByKind) != 2 || maxByKind["VXLAN"] != 1350 || maxByKind["GENEVE"] != 1286 {
+			t.Fatalf("IPv6 max_resp_bytes_by_kind = %#v, want VXLAN=1350 GENEVE=1286", r.logs[0].ContextMap()["max_resp_bytes_by_kind"])
 		}
 	})
 }
