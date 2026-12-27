@@ -773,6 +773,12 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	if err := x.initTCPServerMaps(l); err != nil {
 		return fmt.Errorf("failed to init TCP server maps: %w", err)
 	}
+	sw := &tcpServerSweep{}
+	if x.otlpMeter != nil {
+		if err := x.registerTCPServerMetrics(sw, l.respBytes > 0); err != nil {
+			return fmt.Errorf("register TCP server metrics: %w", err)
+		}
+	}
 	x.Logger.Info("TCP responder configured",
 		zap.Uint8("ip_version", l.ipVersion),
 		zap.String("listen", l.spec),
@@ -811,7 +817,6 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	x.beginSummary()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sw := &tcpServerSweep{}
 	statsDone := make(chan struct{})
 	go func() { defer close(statsDone); x.showTCPServerStats(ctx, sw) }()
 	sweeperDone := make(chan struct{})

@@ -40,12 +40,20 @@ sudo xdperf run --device eth0 --duration 60s --pps 1m \
 | `xdperf.bytes` | `By` | 同上 | 同上 |
 | `xdperf.errors` | `{error}` | `error.type` = `diff` / `checksum` | eBPF TX 統計マップ |
 | `xdperf.mixed.rx` | `{packet}` | `reason` = `parse_failed` / `port_outside` / `tuple_mismatch` / `neighbor` / `other` / `invalid_tcp` | 混合 RX の診断マップ。混合モード選択後だけ登録 |
+| `xdperf.tcp_server` | `{event}` | `counter` = `accepted` / `closed` | TCP レスポンダが確立した接続数と終了した接続数 |
+| `xdperf.tcp_server` | `{event}` | `counter` = `responses` / `resp_retransmits` / `resp_too_large` / `build_errors` | `--tcp-respond` 指定時のみ。順に応答数、再送数、サイズ超過で応答を送れなかった回数、返信フレームの構築に失敗した回数 |
+| `xdperf.tcp_server.bytes` | `By` | `network.io.direction` = `receive` / `transmit` | TCP ペイロードの受信バイト数 (`bytes`) と、`--tcp-respond` 指定時の応答バイト数 (`response_bytes`) |
 | `xdperf.nic.packets` | `{packet}` | `network.io.direction` = `transmit` | `/sys/class/net/<dev>/statistics/tx_packets` |
 | `xdperf.nic.dropped` | `{packet}` | 同上 | `/sys/class/net/<dev>/statistics/tx_dropped` |
 
 `xdperf.packets`、`xdperf.bytes`、`xdperf.errors` はパケット側のマップを読み、TCP の送信フレームや ACK 済みバイト数は含みません。
 混合 RX の reason は [TCP ガイドの診断表](tcp_stream.md#混合モードの-rx-診断) を参照してください。
 正常応答は診断カウンターに含まれず、これらの値だけで対象フローの損失とは判断できません。
+
+`--tcp-server` でのみ、`tcp_srv_stats_map` の全 CPU 分を合計して `xdperf.tcp_server` と `xdperf.tcp_server.bytes` を送信します。
+終了時の JSON と同様に、`closed` にはスイーパが回収した `LAST_ACK` と `FIN_WAIT` の接続数 (`closed_implicit`) を含めます。
+応答の再送は `resp_retransmits` に数え、`responses` と `response_bytes` には加えません。
+このモードでも NIC 系メトリクスは送信しますが、パケット側の `xdperf.packets`、`xdperf.bytes`、`xdperf.errors` は送信しません。
 
 NIC 系メトリクスは同一インターフェイス上の他トラフィックも含む点に注意してください (`--show-nic-stats` と同じ制約)。
 
