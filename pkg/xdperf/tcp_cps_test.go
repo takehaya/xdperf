@@ -622,3 +622,79 @@ func TestTCPCPSFairnessBPF(t *testing.T) {
 		})
 	}
 }
+
+func TestTCPCountPortQuarantineBPF(t *testing.T) {
+	needCPUs(t, 0, 1)
+	pinMixedTestCPU(t)
+	// One port per slot. Worker 1 owns only slot 1, while worker 0 can
+	// send on both 0 and 2 even if 1 stays quarantined for the entire run.
+	r := mixedResponse()
+	r.VariablePacketTemplate.Variants = r.VariablePacketTemplate.Variants[1:]
+	r.VariablePacketTemplate.TCPPortBase = 65533
+	v := &r.VariablePacketTemplate.Variants[0]
+	v.Base = tcpTestBase(false, 0)
+	v.TCPFlow.Flows = v.TCPFlow.Flows[:3]
+	v.TCPFlow.Connections = ptrConnections(0)
+	v.TCPFlow.PortReuseDelayMillis = uint32(time.Hour.Milliseconds())
+	cfg := mixedConfig()
+	cfg.Parallelism, cfg.Count = 2, 2
+	spec, err := coreelf.LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	x := &Xdperf{cfg: cfg, Device: &net.Interface{MTU: 1500}, bpfSpec: spec, cpus: []int{0, 1}, Logger: zap.NewNop()}
+	if err := x.prepareMixed(r); err != nil {
+		t.Fatal(err)
+	}
+	x.bpfobjs = loadMixedTestObjects(t, x.mixed.features)
+	target, err := parseTCPVariant(*v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target.mss = 1024
+	if err := x.initTCPMaps(target, v.Base.Data); err != nil {
+		t.Fatal(err)
+	}
+	if err := x.initMixedMaps(); err != nil {
+		t.Fatal(err)
+	}
+	stop := x.newTCPRunStop(time.Now(), 1, 0, 0)
+	tx := func(cpu int, want uint32) {
+		t.Helper()
+		var pinned unix.CPUSet
+		pinned.Set(cpu)
+		if err := unix.SchedSetaffinity(0, &pinned); err != nil {
+			t.Fatal(err)
+		}
+		action, _, err := x.bpfobjs.XdpTxMixed.Test(make([]byte, 2049))
+		if err != nil || action != want {
+			t.Fatalf("CPU %d: action %d, want %d: %v", cpu, action, want, err)
+		}
+	}
+
+	tx(1, 3)
+	f := lookupExtensionFlow(t, x, 1)
+	rst := extensionReply(*v, f.SrcPort, 0, f.Iss+1, 0x14, nil)
+	if _, _, err := x.bpfobjs.XdpRxTcpMixed.Test(rst); err != nil {
+		t.Fatal(err)
+	}
+	if f := lookupExtensionFlow(t, x, 1); f.State != tcpFlowFailed || f.ClosedNs == 0 {
+		t.Fatalf("port did not enter quarantine: %+v", f)
+	}
+	tx(1, 1)
+	if _, err := stop.pollCount(); err != nil || stop.countReached {
+		t.Fatalf("premature stop after one SYN: reached=%v err=%v", stop.countReached, err)
+	}
+	var pool int64
+	if err := x.bpfobjs.MixedBudgetMap.Lookup(uint32(0), &pool); err != nil {
+		t.Fatal(err)
+	}
+	if held := stop.budgetStates[1].Budget; held != 0 || pool != 1 {
+		t.Fatalf("quarantined worker holds %d, shared pool %d, want 0 and 1", held, pool)
+	}
+	tx(0, 3)
+	tx(0, 1) // Slot 2 is ready, but the last frame has been spent.
+	if _, err := stop.pollCount(); err != nil || !stop.countReached || stop.loadStats.TxPkts != cfg.Count {
+		t.Fatalf("count stop: reached=%v sent=%d err=%v", stop.countReached, stop.loadStats.TxPkts, err)
+	}
+}

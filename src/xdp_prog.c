@@ -1379,14 +1379,6 @@ int xdp_tx_csum_diff(struct xdp_md *ctx)
     return XDP_TX;
 }
 
-static __always_inline void return_budget(struct pkt_state *ps, __s64 *remaining)
-{
-    if (ps->budget) {
-        __sync_fetch_and_add(remaining, (__s64)ps->budget);
-        ps->budget = 0;
-    }
-}
-
 static __always_inline __s64 reserve_budget(struct mixed_cfg *cfg, __s64 *remaining)
 {
     __s64 estimate = *remaining;

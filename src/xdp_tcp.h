@@ -1151,6 +1151,26 @@ static __always_inline int tcp_tx_build_frame(struct xdp_md *ctx, const struct t
     return built;
 }
 
+// A repeating worker can spend an entire port quarantine idle. Once the
+// pool runs dry, let another worker send the last frames. Packet variants
+// can still spend the reservation on this CPU.
+static __always_inline int tcp_tx_idle(const struct tcp_cfg *cfg, struct tcp_stats *st, const __u32 *zero)
+{
+    st->idle_iters++;
+    if (!cfg->slot_count || cfg->drain || cfg->abort)
+        return XDP_DROP;
+    const struct mixed_cfg *mix = bpf_map_lookup_elem(&mixed_cfg_map, zero);
+    if (!mix || !mix->count_limited || mix->packet_weight)
+        return XDP_DROP;
+    __s64 *remaining = bpf_map_lookup_elem(&mixed_budget_map, zero);
+    if (remaining && *remaining <= 0) {
+        struct pkt_state *ps = bpf_map_lookup_elem(&pkt_state_map, zero);
+        if (ps)
+            return_budget(ps, remaining);
+    }
+    return XDP_DROP;
+}
+
 // Compile separate entry points for basic and extended TCP templates.
 static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, const int exchange)
 {
@@ -1163,10 +1183,8 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
     struct mixed_state *mixed = bpf_map_lookup_elem(&mixed_state_map, &zero);
     if (!mixed)
         return XDP_ABORTED;
-    if (cs->count == 0) {
-        st->idle_iters++;
-        return XDP_DROP;
-    }
+    if (cs->count == 0)
+        return tcp_tx_idle(cfg, st, &zero);
 
     const struct tcp_cfg *global = cfg;
     __u32 selected_group = mixed->selected_group;
@@ -1180,11 +1198,9 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
         first = group->first;
         count = group->count;
         next = &group->cursor;
-        if (!count) {
-            st->idle_iters++;
-            return XDP_DROP;
-        }
     }
+    if (!count)
+        return tcp_tx_idle(cfg, st, &zero);
 
     struct tcp_mixed_decision decision = {.now = bpf_ktime_get_ns()};
     int kind = tcp_tx_step_start(selected_group, first, count, &decision, extended, exchange);
@@ -1195,10 +1211,8 @@ static __always_inline int tcp_tx_run(struct xdp_md *ctx, const int extended, co
     kind = tcp_tx_scan(cs, first, count, next, &decision, extended, exchange);
     if (kind < 0)
         return XDP_ABORTED;
-    if (kind == TXA_NONE) {
-        st->idle_iters++;
-        return XDP_DROP;
-    }
+    if (kind == TXA_NONE)
+        return tcp_tx_idle(cfg, st, &zero);
 
 build:;
     __u32 flow = decision.flow, group = decision.group;
