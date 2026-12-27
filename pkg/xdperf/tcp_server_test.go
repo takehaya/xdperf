@@ -184,17 +184,22 @@ func TestInitTCPServerVLANConfig(t *testing.T) {
 		cfg:     Config{TCPVlanID: 100, TCPVlanPCP: 3, TCPTunnel: true},
 		bpfobjs: &coreelf.BpfObjects{BpfMaps: coreelf.BpfMaps{TcpSrvCfgMap: m}},
 	}
-	for proto, want := range map[string]uint8{"": 0, "802.1q": 0, "802.1ad": 1} {
-		x.cfg.TCPVlanProto = proto
-		if err := x.initTCPServerMaps(&tcpListen{ipVersion: 4, any: true}); err != nil {
+	for _, tc := range []struct {
+		proto     string
+		ad, infer uint8
+	}{
+		{"", 0, 0}, {"802.1q", 0, 1}, {"802.1ad", 1, 0}, {"802.1AD", 1, 1},
+	} {
+		x.cfg.TCPVlanProto = tc.proto
+		if err := x.initTCPServerMaps(&tcpListen{ipVersion: 4, any: true}, tc.infer != 0); err != nil {
 			t.Fatal(err)
 		}
 		var got coreelf.BpfTcpSrvCfg
 		if err := m.Lookup(uint32(0), &got); err != nil {
 			t.Fatal(err)
 		}
-		if got.VlanAd != want || got.VlanId != 100 || got.VlanPcp != 3 || got.Tunnel != 1 {
-			t.Errorf("protocol %q: ad=%d VID=%d PCP=%d tunnel=%d", proto, got.VlanAd, got.VlanId, got.VlanPcp, got.Tunnel)
+		if got.VlanAd != tc.ad || got.InferQinq != tc.infer || got.VlanId != 100 || got.VlanPcp != 3 || got.Tunnel != 1 {
+			t.Errorf("config %+v: ad=%d infer=%d VID=%d PCP=%d tunnel=%d", tc, got.VlanAd, got.InferQinq, got.VlanId, got.VlanPcp, got.Tunnel)
 		}
 	}
 }

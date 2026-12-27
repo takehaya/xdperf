@@ -99,6 +99,7 @@ func (c *Config) Normalize() {
 	if c.TCPServer {
 		c.Receiver = true
 		c.Sender = false
+		c.TCPVlanProto = c.tcpVlanProto()
 	}
 	if c.PluginLanguage != "" || c.TCPServer {
 		return
@@ -301,8 +302,8 @@ func (c *Config) validateTCPServer() error {
 	if c.TCPVlanPCP < 0 || c.TCPVlanPCP > 7 {
 		return fmt.Errorf("--tcp-vlan-pcp must be in 0..7")
 	}
-	switch c.TCPVlanProto {
-	case "", "802.1q", "802.1ad":
+	switch c.tcpVlanProto() {
+	case "802.1q", "802.1ad":
 	default:
 		return fmt.Errorf("--tcp-vlan-proto must be 802.1q or 802.1ad")
 	}
@@ -313,4 +314,11 @@ func (c *Config) validateTCPServer() error {
 		return fmt.Errorf("duration must be non-negative")
 	}
 	return nil
+}
+
+func (c *Config) tcpVlanProto() string {
+	if c.TCPVlanProto == "" {
+		return "802.1q"
+	}
+	return strings.ToLower(c.TCPVlanProto)
 }

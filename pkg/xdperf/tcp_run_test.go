@@ -76,6 +76,7 @@ func TestRunTCPModes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	inferQinQ, _ := server.tcpQinQInference()
 	l, err := link.AttachXDP(link.XDPOptions{Program: objs.XdpRxTcpServer, Interface: peer.Index, Flags: link.XDPDriverMode})
 	if err != nil {
 		t.Fatal(err)
@@ -95,7 +96,7 @@ func TestRunTCPModes(t *testing.T) {
 	client := func(t *testing.T, infinite bool, count uint64, port uint16, variants ...guest.PacketVariant) (*Xdperf, *observer.ObservedLogs) {
 		t.Helper()
 		resetMixedTestMaps(t, objs)
-		if err := server.initTCPServerMaps(listen); err != nil {
+		if err := server.initTCPServerMaps(listen, inferQinQ); err != nil {
 			t.Fatal(err)
 		}
 		cfg := mixedConfig()

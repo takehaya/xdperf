@@ -89,6 +89,10 @@ func TestTCPVlanProto(t *testing.T) {
 	t.Setenv("XDPERF_TCP_VLAN_PROTO", "802.1ad")
 	check("802.1ad")
 	check("802.1q", "--tcp-vlan-proto=802.1q")
+	t.Setenv("XDPERF_TCP_VLAN_PROTO", "802.1Ad")
+	check("802.1ad")
+	check("802.1q", "--tcp-vlan-proto=802.1Q")
+	check("802.1ad", "--tcp-vlan-proto=802.1AD")
 	for _, bad := range []string{"", "8100"} {
 		if _, err := parseRunArgs(append(args, "--tcp-vlan-proto="+bad)...); err == nil || !strings.Contains(err.Error(), "--tcp-vlan-proto") {
 			t.Errorf("bad VLAN protocol %q: %v", bad, err)

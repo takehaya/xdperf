@@ -350,7 +350,7 @@ struct tcp_srv_cfg {
     __u16 vlan_id, mss, mtu, resp_bytes; // SYN-ACK 広告 MSS、トンネル動的クランプ用 MTU、単一セグメント応答長
     __u32 req_bytes;      // Q バイト受信ごとに R バイト応答 (0=無効)
     __u32 close_after;    // N 回目のレスポンスに FIN を相乗り (0=維持)
-    __u8  vlan_pcp, ip_version, ack_every, any_addr, tunnel, vlan_ad, pad[2];
+    __u8  vlan_pcp, ip_version, ack_every, any_addr, tunnel, vlan_ad, infer_qinq, pad;
     __u32 listen_ip[4];
     __u32 listen_ports[2048]; // 65536-bit ポートビットマップ
 };
@@ -429,7 +429,7 @@ TCP の再送に委ねる。判定中の統計カウンタ増分は `rep->d` に
    オプション込みの TCP ヘッダ長は定数サイズ 20 / 28 / 32 / 40B (`TCP_SRV_OPT_NONE` / `SYN` / `TS` / `SYN_TS`) で書き込む。
    `resp_len > 0` のときは `tcp_srv_reply_inner` が `tcp_srv_resp_map.csum_prefix[resp_len]` を O(1) で TCP チェックサムに折り込み、`tcp_srv_write_payload` が 64B 定数チャンクと 2 のべき乗長の重複ストアで `1..2048` バイトのペイロードを書き込む。
    設定した外側 VLAN タグが剥がれているときは、`tcp_srv_reply_outer` の最後で `bpf_xdp_adjust_head` によりタグを復元する。
-   `--tcp-tunnel` で設定 VID と異なるタグが 1 枚だけ残っていれば内側のタグとみなす。フレームのオフセットは受信時のまま、フローキーと MTU 検査には復元後の VLAN 対を使う。
+   `--tcp-tunnel` で `infer_qinq` が有効な場合に限り、設定 VID と異なる C タグが 1 枚だけ見えたら内側のタグとみなす。フレームのオフセットは受信時のまま、フローキーと MTU 検査には復元後の VLAN 対を使う。
 
 クライアント側との組み合わせで 1 点変更した: `xdp_tx_tcp` はこれまで全データセグメントに PSH を付けていたが、
 フローの最後のセグメントにだけ付けるようにした。`--tcp-ack-every N` のとき、末尾の端数セグメントが PSH で即 ACK され、
@@ -446,7 +446,7 @@ RTO を待たずに FIN に進めるため。
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |
 | `--tcp-sweep-after` | `max(65 * --tcp-rto, 2s)` | この時間より古い `LAST_ACK` / `FIN_WAIT` / `TIME_WAIT` / `SYN_RCVD` エントリを回収する |
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | 外側 VID と復元時の PCP |
-| `--tcp-vlan-proto` | `802.1q` | 復元するタグの TPID。`802.1q` (0x8100) または `802.1ad` (0x88a8) |
+| `--tcp-vlan-proto` | `802.1q` | 復元するタグの TPID。`802.1q` (0x8100) または `802.1ad` (0x88a8)。大文字・小文字は区別しない |
 | `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, GRE v0（対称キーは任意）, IPIP/SIT, 単一ラベル MPLS) 内側の TCP へ応答。外側 UDP ポートは保持し、外側 IPv6 UDP チェックサムは LCO で O(1) 計算、SYN-ACK MSS は MTU から動的にクランプする |
 | `--tcp-respond Q:R` | off | リクエスト Q バイトごとに単一セグメントの固定レスポンス R バイト (`1 <= R <= min(effective_mss - 12, 2048)`、`k`/`m`/`g`・`K`/`M`/`G` 接尾辞対応) を返す。RFC 7323 Timestamps 用の 12B を起動時に確保し、`--tcp-tunnel` 指定時は最悪ケースのトンネルオーバーヘッドで MTU を超え得る種別と各種別で収まる最大の `R` を起動時に警告する。リクエストは 1 つずつ逐次処理し (応答未確認中の後続リクエストデータは受理せず未確認応答を再送し、相手の再送時に受理する)、ペイロードチェックサムは `tcp_srv_resp_map.csum_prefix[R]` で O(1) 合算、未確認応答・FIN の再送 (`resp_retransmits`) と `--tcp-close-after` による能動クローズ (`TS_FIN_WAIT` / `TS_TIME_WAIT`) を扱う |
 | `--tcp-close-after N` / `--tcp-respond-file PATH` | 0 / off | N 回目の送出応答 (`0..4294967295`) に FIN を相乗りさせる設定と、応答ペイロードのファイル指定 (`--tcp-respond` 必須。`os.Stat` で通常ファイルかつ厳密に R バイトであることを確認してから読み込む) |
@@ -486,7 +486,8 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 
 ### 12.8 制約
 
-- `--tcp-tunnel` で外側タグを復元するときは、別の単一 VLAN と内側だけが残った QinQ を区別できない。内外が同じ VID なら両タグをフレーム内に残す。通常モードでの設定 VID 不一致や、2 タグが残っていて外側 VID が異なる場合は `XDP_PASS` とし、`vlan_mismatch` に数える。
+- `--tcp-tunnel` と 0 以外の VID を指定したとき、veth では外側の TPID にかかわらず `infer_qinq` を有効にする。それ以外では、起動時に `--tcp-vlan-proto` に対応する受信オフロードが有効な場合に限る。`802.1q` は `rx-vlan-hw-parse`（`ethtool -k` では `rx-vlan-offload`）、`802.1ad` は `rx-vlan-stag-hw-parse` を確認する。機能の取得に失敗した場合も含め、判定理由は `infer_qinq_reason` に記録する。
+- 推定が無効な場合、タグが 2 枚見える場合、S タグだけが見える場合は、外側 VID が設定と異なれば `XDP_PASS` とし、`vlan_mismatch` に数える。推定が有効な場合、別の VLAN の C タグ 1 枚と内側だけが残った QinQ を区別できない。内外が同じ VID なら両タグをフレーム内に残す。設定 VID に一致するタグは通常モードでも TPID と PCP を保持する。
 - GRE v0 はオプションなし、またはキーのみ（`ikey == okey`）に対応する。32 ビットのキーは変更せず返信する。ip6gre / ip6tnl では外側 IPv6 直後の [Linux の encap limit](https://github.com/torvalds/linux/blob/master/net/ipv6/ip6_tunnel.c#L965-L976)（8 バイトの Destination Options、オプション種別 4、長さ 1 とパディング）を 1 個だけ保持する。
 - GRE のチェックサム (C)、ルーティング (R)、シーケンス (S)、外側 IPv4 のオプション・フラグメント、上記以外の外側 IPv6 拡張ヘッダは `XDP_PASS`。GRE・IPIP・IPv6 カプセル化のプロトコル番号または対象 UDP ポートで識別できた場合に `tunnel_unsupported` を加算する。診断のためにたどる IPv6 拡張ヘッダは最大 4 個で、後続断片の UDP ポートは推測しない。どちらのカウンタも内側 TCP の照合前に数え、最終統計と `--summary-json` の `tcp_server` に出す。
 - SRv6、GTP-U 拡張ヘッダ、多段 MPLS、内側 IPv6 の拡張ヘッダも `XDP_PASS`。外側の IP アドレスはフローキーに含めない。

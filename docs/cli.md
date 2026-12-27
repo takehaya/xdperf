@@ -238,7 +238,7 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 | `--tcp-mss` | MTU-sized, 1448 IPv4 / 1428 IPv6 | Responder only: advertised MSS, minimum 64 |
 | `--tcp-rto` | `200ms` | Responder only: stale-flow retention timeout basis |
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | Set the outer VID and the PCP for restored tags. A nonzero VID also tags replies to untagged frames (veth/RX offload). VID 0 passes tagged frames to the kernel unless `--tcp-tunnel` is set |
-| `--tcp-vlan-proto` | `802.1q` | Restore a stripped outer tag with TPID `802.1q` (0x8100) or `802.1ad` (0x88a8). Also accepts `XDPERF_TCP_VLAN_PROTO`. Tags already present retain their TPID and priority. |
+| `--tcp-vlan-proto` | `802.1q` | Restore a stripped outer tag with TPID `802.1q` (0x8100) or `802.1ad` (0x88a8). Values are case-insensitive, including in `XDPERF_TCP_VLAN_PROTO`. Tags already present retain their TPID and priority. |
 | `--tcp-tunnel` | `false` | Answer the inner TCP destination in QinQ, VXLAN, GENEVE, GTP-U, GRE v0 with an optional symmetric key, IPIP/SIT or single-label MPLS. Unsupported envelopes pass to the kernel. |
 | `--tcp-respond` | disabled | Responder only: single-segment response mode `Q:R` (send `R` bytes after every `Q` request bytes, `1 <= R <= min(effective_mss - 12, 2048)`, reserving 12 bytes for RFC 7323 Timestamps; supports case-insensitive `k`/`m`/`g` suffixes; requests are served one at a time; reports `responses`, `response_bytes`, `resp_too_large`, and `resp_retransmits`; use `xdperf-sink -respond` for larger responses; on veth (with kernel-TCP peers) or in generic mode, keep `R` no larger than the last request segment's payload (with a one-segment request, `R <= Q`); see below and [design_xdp_tcp.md](ja/design_xdp_tcp.md) section 12) |
 | `--tcp-close-after` | `0` | Responder only: piggyback `FIN` on the N-th sent response (`0..4294967295`; `0` = keep open until peer closes; requires `--tcp-respond`). Active-close flows stay in `TIME_WAIT` until `--tcp-sweep-after`, bounding the sustained rate before LRU eviction to about `tcp-max-conns / sweep-after` (see below) |
@@ -246,10 +246,17 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 
 For QinQ with an offloaded S-tag (VID 100) and a visible C-tag (VID 200), use
 `--tcp-server --tcp-tunnel --tcp-vlan-id 100 --tcp-vlan-proto 802.1ad`.
-With a configured VID, tunnel mode treats a single visible **different** VID as the inner tag.
-A different single VLAN looks identical, so use this mode only where that assumption holds.
-If the two VIDs are equal, keep both tags in the frame.
-Without tunnel mode a VID mismatch passes to the kernel and increments `vlan_mismatch`.
+With a nonzero VID and `--tcp-tunnel`, the responder can treat a lone C-tag with a different VID as the inner tag.
+On veth this works for either outer protocol. On other devices the matching RX offload must be active at startup.
+For `802.1q`, look for `rx-vlan-hw-parse` in the log (`rx-vlan-offload` in `ethtool -k`). For `802.1ad`, look for `rx-vlan-stag-hw-parse`.
+Check `vlan_proto`, `infer_qinq` and `infer_qinq_reason` in the startup log.
+If detection fails, the responder disables this inference.
+When inference is off, two tags are visible, or the only visible tag is an S-tag, a mismatched outer VID passes to the kernel and increments `vlan_mismatch`.
+
+When inference is on, a single C-tag from another VLAN looks identical to QinQ with its outer tag stripped.
+Keep both tags in the frame if their VIDs are equal.
+If you set `--tcp-listen` to an address on a stacked VLAN such as `eth0.100.200`, the ARP/NDP warning can be misleading.
+The address check only inspects the device and its direct VLAN children.
 
 GRE replies echo the key, so use the same key in both directions.
 Linux ip6gre and ip6tnl may include one 8-byte encapsulation-limit Destination Options header.

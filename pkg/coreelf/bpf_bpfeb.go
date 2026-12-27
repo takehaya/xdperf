@@ -293,7 +293,8 @@ type BpfTcpSrvCfg struct {
 	AnyAddr     uint8
 	Tunnel      uint8
 	VlanAd      uint8
-	Pad         [2]uint8
+	InferQinq   uint8
+	Pad         uint8
 	ListenIp    [4]uint32
 	ListenPorts [2048]uint32
 }

@@ -470,7 +470,7 @@ func (x *Xdperf) warnMissingTCPListenAddr(ip net.IP, family int) {
 		zap.String("ip", ip.String()), zap.String("device", x.Device.Name))
 }
 
-func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {
+func (x *Xdperf) initTCPServerMaps(l *tcpListen, inferQinQ bool) error {
 	mtu := x.Device.MTU
 	if mtu > 65535 {
 		mtu = 65535
@@ -493,7 +493,10 @@ func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {
 	if l.any {
 		cfg.AnyAddr = 1
 	}
-	if x.cfg.TCPVlanProto == "802.1ad" {
+	if inferQinQ {
+		cfg.InferQinq = 1
+	}
+	if x.cfg.tcpVlanProto() == "802.1ad" {
 		cfg.VlanAd = 1
 	}
 	if x.cfg.TCPTunnel {
@@ -812,7 +815,8 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	if err := x.guardTCPListenHost(l); err != nil {
 		return err
 	}
-	if err := x.initTCPServerMaps(l); err != nil {
+	inferQinQ, qinQReason := x.tcpQinQInference()
+	if err := x.initTCPServerMaps(l, inferQinQ); err != nil {
 		return fmt.Errorf("failed to init TCP server maps: %w", err)
 	}
 	sw := &tcpServerSweep{}
@@ -828,6 +832,9 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Bool("any_addr", l.any),
 		zap.Uint16("mss", l.mss),
 		zap.Int("vlan_id", x.cfg.TCPVlanID),
+		zap.String("vlan_proto", x.cfg.tcpVlanProto()),
+		zap.Bool("infer_qinq", inferQinQ),
+		zap.String("infer_qinq_reason", qinQReason),
 		zap.Bool("tunnel", x.cfg.TCPTunnel),
 		zap.Uint32("respond_req_bytes", l.reqBytes),
 		zap.Uint16("respond_resp_bytes", l.respBytes),

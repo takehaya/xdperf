@@ -130,7 +130,7 @@ sudo xdperf run --tcp-server --device eth0 --tcp-listen :5201 --tcp-ack-every 2
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |
 | `--tcp-sweep-after` | `max(65 * --tcp-rto, 2s)` | 完了しない `LAST_ACK` / `FIN_WAIT` / `SYN_RCVD` や待機中の `TIME_WAIT` のエントリを、最後のパケットからこの時間で片付ける (下記)。相手の FIN / SYN 再送間隔 (最大 `rto << 6`) より長くないと、生きているフローを消して RST を返してしまう |
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | 外側の VLAN ID と復元時の PCP |
-| `--tcp-vlan-proto` | `802.1q` | 復元する外側タグの TPID。値は `802.1q` または `802.1ad`。環境変数は `XDPERF_TCP_VLAN_PROTO` |
+| `--tcp-vlan-proto` | `802.1q` | 復元する外側タグの TPID。値は `802.1q` または `802.1ad`（大文字・小文字を区別しません）。環境変数は `XDPERF_TCP_VLAN_PROTO` |
 | `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, GRE v0（対称キーは任意）, IPIP/SIT, 単一ラベル MPLS) 内側の TCP に XDP でそのまま折り返し応答する。未対応の形式 (SRv6, C/R/S ビット付き GRE, GTP-U 拡張ヘッダ, 多段 MPLS) は `XDP_PASS` |
 | `--tcp-respond Q:R` | off | 単一セグメントの固定レスポンスモード。リクエスト `Q` バイトごとに `R` バイトを返す (`1 <= R <= min(effective_mss - 12, 2048)`、RFC 7323 Timestamps 用の 12B を確保、`k`/`m`/`g`・`K`/`M`/`G` 接尾辞対応)。リクエストは 1 つずつ逐次処理し、複数セグメント応答には `xdperf-sink -respond` を使う |
 | `--tcp-close-after N` | 0 | N 回目の送出レスポンス (`0..4294967295`) に `FIN` を相乗りさせてサーバ側から閉じる (`0` は相手から閉じるまで維持、`--tcp-respond` 必須) |
@@ -180,9 +180,15 @@ VID が 0 のときはタグを補いません。タグ付きフレームに応�
 xdperf run --device eth0 --tcp-server --tcp-tunnel --tcp-vlan-id 100 --tcp-vlan-proto 802.1ad --tcp-listen 10.0.200.2:5201
 ```
 
-XDP に VID 200 だけが届くと、レスポンダはその手前に S タグ 100 を挿入して返します。
-この判定では、別の単一 VLAN と外側タグが剥がれた QinQ を区別できません。外側と内側の VID が同じときも判別できないので、両タグをフレーム内に残してください。
-`--tcp-tunnel` なしで VID が異なる場合など、VID 不一致でカーネルへ渡したフレームは `vlan_mismatch` に数えます。
+`10.0.200.2` を `eth0.100.200` に設定していると、起動時に ARP/NDP に応答できないという警告が出ることがあります。
+待ち受けアドレスの確認対象が `eth0` とその直下の VLAN に限られ、2 段目のアドレスを検出できないためです。
+
+この例で XDP に C タグ 200 だけが届いたとき、外側に S タグ 100 を補うのは、veth か、起動時に `rx-vlan-stag-hw-parse` が有効なデバイスだけです。
+外側が `802.1q` なら、veth 以外では `rx-vlan-hw-parse`（`ethtool -k` では `rx-vlan-offload`）が必要です。
+起動ログの `vlan_proto` は復元するタグのプロトコル、`infer_qinq` と `infer_qinq_reason` はこの推定の有無と理由を示します。機能を取得できなければ推定を無効にします。
+推定が無効な場合、タグが 2 枚とも見える場合、S タグだけが見える場合は、外側の VID が設定と異なるフレームをカーネルへ渡し、`vlan_mismatch` に数えます。
+
+推定が有効な場合、別の VLAN の C タグ 1 枚と外側タグが剥がれた QinQ を区別できません。外側と内側の VID が同じときも判別できないので、両タグをフレーム内に残してください。
 
 `--tcp-tunnel` では、VXLAN（UDP 4789）、GENEVE（UDP 6081、オプション最大 64 バイト）、GTP-U（UDP 2152）、GRE v0、IPIP・SIT、単一ラベル MPLS でも内側の TCP 宛先を照合します。
 GRE キーはそのまま返すため、両方向で同じ値を使います。キーが違えば別フローです。ip6gre と ip6tnl では Linux が付ける encap limit も保持します。

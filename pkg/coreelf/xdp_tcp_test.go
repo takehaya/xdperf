@@ -2081,13 +2081,12 @@ func verifyIPv6UDPCsum(t *testing.T, ip6Hdr []byte, udpSeg []byte) {
 	}
 }
 
-func vlanResponder(t *testing.T, tunnel, ad uint8) *BpfObjects {
+func vlanResponder(t *testing.T, cfg BpfTcpSrvCfg) *BpfObjects {
 	t.Helper()
 	objs := sharedTCPServerObjs(t)
-	cfg := BpfTcpSrvCfg{
-		IpVersion: 4, ListenIp: ipWords(ipB4), AckEvery: 1, Mss: 1448, Mtu: 1400,
-		VlanId: 100, VlanPcp: 3, VlanAd: ad, Tunnel: tunnel,
-	}
+	cfg.IpVersion, cfg.ListenIp, cfg.AckEvery = 4, ipWords(ipB4), 1
+	cfg.Mss, cfg.Mtu = 1448, 1400
+	cfg.VlanId, cfg.VlanPcp = 100, 3
 	cfg.ListenPorts[testDstPort>>5] = 1 << (testDstPort & 31)
 	if err := objs.TcpSrvCfgMap.Put(uint32(0), &cfg); err != nil {
 		t.Fatal(err)
@@ -2098,19 +2097,20 @@ func vlanResponder(t *testing.T, tunnel, ad uint8) *BpfObjects {
 func TestTcpServerVLANReplies(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		vid  uint16
+		tag  []byte
 		ad   uint8
 		want []byte
 	}{
-		{"keep 802.1Q including received PCP", 100, 0, []byte{0x81, 0, 0, 100}},
-		{"restore stripped 802.1Q", 0, 0, []byte{0x81, 0, 0x60, 100}},
-		{"restore stripped 802.1ad", 0, 1, []byte{0x88, 0xa8, 0x60, 100}},
+		{"keep 802.1Q including received PCP", []byte{0x81, 0, 0, 100}, 0, []byte{0x81, 0, 0, 100}},
+		{"keep 802.1ad with default push TPID", []byte{0x88, 0xa8, 0xa0, 100}, 0, []byte{0x88, 0xa8, 0xa0, 100}},
+		{"restore stripped 802.1Q", nil, 0, []byte{0x81, 0, 0x60, 100}},
+		{"restore stripped 802.1ad", nil, 1, []byte{0x88, 0xa8, 0x60, 100}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			objs := vlanResponder(t, 0, tc.ad)
-			s := toServer(false, 100, 0, tcpSYN, 0)
-			s.vlan = tc.vid
-			ret, out := runProg(t, objs.XdpRxTcpServer, buildSeg(t, s))
+			objs := vlanResponder(t, BpfTcpSrvCfg{VlanAd: tc.ad})
+			syn := buildSeg(t, toServer(false, 100, 0, tcpSYN, 0))
+			in := bytes.Join([][]byte{syn[:12], tc.tag, syn[12:]}, nil)
+			ret, out := runProg(t, objs.XdpRxTcpServer, in)
 			if ret != xdpTx || !bytes.Equal(out[12:16], tc.want) || binary.BigEndian.Uint16(out[16:]) != 0x0800 {
 				t.Fatalf("ret %d, reply %x, want tag %x", ret, out, tc.want)
 			}
@@ -2123,9 +2123,15 @@ func TestTcpServerVLANReplies(t *testing.T) {
 }
 
 func TestTcpServerStrippedQinQ(t *testing.T) {
-	objs := vlanResponder(t, 1, 1)
+	t.Run("802.1q", func(t *testing.T) { checkStrippedQinQ(t, 0, []byte{0x81, 0, 0x60, 100}) })
+	t.Run("802.1ad", func(t *testing.T) { checkStrippedQinQ(t, 1, []byte{0x88, 0xa8, 0x60, 100}) })
+}
+
+func checkStrippedQinQ(t *testing.T, vlanAD uint8, outer []byte) {
+	t.Helper()
+	objs := vlanResponder(t, BpfTcpSrvCfg{Tunnel: 1, VlanAd: vlanAD, InferQinq: 1})
 	inner := []byte{0x81, 0, 0xa0, 200}
-	both := append([]byte{0x88, 0xa8, 0x60, 100}, inner...)
+	both := append(outer, inner...)
 	send := func(seq, ack uint32, flags uint8, payload int, tags []byte, wantFlags uint8, wantAck uint32) decoded {
 		t.Helper()
 		in := buildSeg(t, toServer(false, seq, ack, flags, payload))
@@ -2165,47 +2171,87 @@ func TestTcpServerStrippedQinQ(t *testing.T) {
 func TestTcpServerVLANMismatch(t *testing.T) {
 	s := toServer(false, 100, 0, tcpSYN, 0)
 	s.vlan = 200
-	for _, tunnel := range []uint8{0, 1} {
-		objs := vlanResponder(t, tunnel, 0)
-		in := buildSeg(t, s)
-		if tunnel != 0 {
-			// Two visible tags leave no room for a stripped outer tag.
-			in = wrapEth(macB, macA, 0x88a8, append([]byte{0, 99}, in[12:]...))
-		}
-		ret, out := runProg(t, objs.XdpRxTcpServer, in)
-		if ret != xdpPass || !bytes.Equal(in, out) || srvStats(t, objs).VlanMismatch != 1 {
-			t.Fatalf("tunnel %d: ret %d, stats %+v", tunnel, ret, srvStats(t, objs))
-		}
+	single := buildSeg(t, s)
+	stag := wrapEth(macB, macA, 0x88a8, single[14:])
+	double := wrapEth(macB, macA, 0x88a8, append([]byte{0, 99}, single[12:]...))
+	doubleC := wrapEth(macB, macA, 0x8100, double[14:])
+	for _, tc := range []struct {
+		name string
+		cfg  BpfTcpSrvCfg
+		in   []byte
+	}{
+		{"bare", BpfTcpSrvCfg{}, single},
+		{"tunnel without stripping", BpfTcpSrvCfg{Tunnel: 1}, single},
+		{"lone S-tag with C-tag offload", BpfTcpSrvCfg{Tunnel: 1, InferQinq: 1}, stag},
+		{"lone S-tag with S-tag offload", BpfTcpSrvCfg{Tunnel: 1, VlanAd: 1, InferQinq: 1}, stag},
+		{"both tags visible", BpfTcpSrvCfg{Tunnel: 1, InferQinq: 1}, double},
+		{"two C-tags visible", BpfTcpSrvCfg{Tunnel: 1, InferQinq: 1}, doubleC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := vlanResponder(t, tc.cfg)
+			ret, out := runProg(t, objs.XdpRxTcpServer, tc.in)
+			st := srvStats(t, objs)
+			if ret != xdpPass || !bytes.Equal(tc.in, out) || st.VlanMismatch != 1 || st.SynRcvd != 0 || st.SynackSent != 0 {
+				t.Fatalf("ret %d, stats %+v", ret, st)
+			}
+		})
 	}
 }
 
 func TestTcpServerGREKeys(t *testing.T) {
-	objs := sharedTCPServerObjs(t)
-	setupServerTunnel(t, objs, false, 1500)
-	keys := []uint32{0, 7, 0x80000007}
-	for i, key := range keys {
-		gre := []byte{0x20, 0, 8, 0, 0, 0, 0, 0}
-		binary.BigEndian.PutUint32(gre[4:], key)
-		syn := buildSeg(t, toServer(false, uint32(100+i), 0, tcpSYN, 0))
-		in := wrapEth(macB, macA, 0x0800, wrapIPv4(ipA4, ipB4, 47, append(gre, syn[14:]...)))
-		ret, out := runProg(t, objs.XdpRxTcpServer, in)
-		if ret != xdpTx || !bytes.Equal(out[34:42], gre) || !ipv4ChecksumOK(out[14:34]) ||
-			int(binary.BigEndian.Uint16(out[16:])) != len(out)-14 {
-			t.Fatalf("key %#x: ret %d, reply %x", key, ret, out)
+	type greCase struct {
+		tags     []byte
+		gre      []byte
+		kind, id uint32
+	}
+	check := func(t *testing.T, objs *BpfObjects, cases []greCase) {
+		t.Helper()
+		for i, tc := range cases {
+			syn := buildSeg(t, toServer(false, uint32(100+i), 0, tcpSYN, 0))
+			ip := wrapIPv4(ipA4, ipB4, 47, bytes.Join([][]byte{tc.gre, syn[14:]}, nil))
+			frame := wrapEth(macB, macA, 0x0800, ip)
+			in := bytes.Join([][]byte{frame[:12], tc.tags, frame[12:]}, nil)
+			ret, out := runProg(t, objs.XdpRxTcpServer, in)
+			l3 := 14 + len(tc.tags)
+			inner := l3 + 20 + len(tc.gre)
+			if ret != xdpTx || !bytes.Equal(out[12:l3], in[12:l3]) || !bytes.Equal(out[l3+20:inner], tc.gre) ||
+				!ipv4ChecksumOK(out[l3:l3+20]) || int(binary.BigEndian.Uint16(out[l3+2:])) != len(out)-l3 {
+				t.Fatalf("case %d: ret %d, reply %x", i, ret, out)
+			}
+			d := decode(t, wrapEth(macA, macB, 0x0800, out[inner:]))
+			if tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != uint32(101+i) {
+				t.Fatalf("case %d: bad SYN-ACK %+v", i, d.tcp)
+			}
 		}
-		d := decode(t, wrapEth(macA, macB, 0x0800, out[42:]))
-		if tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != uint32(101+i) {
-			t.Fatalf("key %#x: bad SYN-ACK %+v", key, d.tcp)
+		// Check after all SYNs so a collision cannot pass by recycling a flow.
+		for i, tc := range cases {
+			k := srvKey(false)
+			k.EncapKind, k.EncapId = tc.kind, tc.id
+			var f BpfTcpSrvFlow
+			if err := objs.TcpSrvFlowMap.Lookup(&k, &f); err != nil || f.RcvNxt != uint32(101+i) {
+				t.Fatalf("GRE kind %#x id %#x: flow %+v, err %v", tc.kind, tc.id, f, err)
+			}
 		}
 	}
-	for i, key := range keys {
-		k := srvKey(false)
-		k.EncapKind, k.EncapId = 8, key
-		var f BpfTcpSrvFlow
-		if err := objs.TcpSrvFlowMap.Lookup(&k, &f); err != nil || f.RcvNxt != uint32(101+i) {
-			t.Fatalf("GRE key %#x: flow %+v, err %v", key, f, err)
-		}
-	}
+	key7 := []byte{0x20, 0, 8, 0, 0, 0, 0, 7}
+	t.Run("unkeyed and keyed including zero", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		setupServerTunnel(t, objs, false, 1500)
+		check(t, objs, []greCase{
+			{nil, []byte{0, 0, 8, 0}, 4, 0},
+			{nil, []byte{0x20, 0, 8, 0, 0, 0, 0, 0}, 8, 0},
+			{nil, key7, 8, 7},
+			{nil, []byte{0x20, 0, 8, 0, 0x80, 0, 0, 7}, 8, 0x80000007},
+		})
+	})
+	t.Run("same key under two VLAN pairs", func(t *testing.T) {
+		objs := vlanResponder(t, BpfTcpSrvCfg{Tunnel: 1})
+		// The upper 24 bits hold VIDs 100/200 and 100/300 respectively.
+		check(t, objs, []greCase{
+			{[]byte{0x88, 0xa8, 0, 100, 0x81, 0, 0, 200}, key7, 0x0640c808, 7},
+			{[]byte{0x88, 0xa8, 0, 100, 0x81, 0, 1, 44}, key7, 0x06412c08, 7},
+		})
+	})
 }
 
 func TestTcpServerEncapLimit(t *testing.T) {
@@ -2298,7 +2344,7 @@ func TestTcpServerUnsupportedEnvelopes(t *testing.T) {
 
 func TestTcpServerStrippedVLANOuterChecksum(t *testing.T) {
 	// Adding a tag moves the UDP and TCP offsets used for IPv6 LCO.
-	objs := vlanResponder(t, 1, 1)
+	objs := vlanResponder(t, BpfTcpSrvCfg{Tunnel: 1, VlanAd: 1, InferQinq: 1})
 	syn := buildSeg(t, toServer(false, 100, 0, tcpSYN, 0))
 	vx := append([]byte{8, 0, 0, 0, 0, 0, 42, 0}, syn...)
 	ip := wrapIPv6(ipA6, ipB6, 17, wrapUDP(49152, 4789, vx))

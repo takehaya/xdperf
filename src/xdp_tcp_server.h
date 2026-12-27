@@ -122,7 +122,8 @@ struct tcp_srv_cfg {
     __u8 any_addr;   // 1 = accept any inner destination address of the family
     __u8 tunnel;     // 1 = accept and reply inside symmetric outer tunnels
     __u8 vlan_ad;    // push 802.1ad instead of 802.1Q when the outer tag was stripped
-    __u8 pad[2];
+    __u8 infer_qinq; // a different single VID can be an inner tag only on a stripping device
+    __u8 pad;
     __u32 listen_ip[4];       // network byte order; IPv4 in [0]
     __u32 listen_ports[2048]; // 65536-bit bitmap of listening TCP ports (host order)
 };
@@ -468,11 +469,13 @@ static __always_inline int tcp_srv_parse_cfg_vlans(struct xdp_md *ctx, const str
     c->vlans = 1;
     if (!tcp_srv_is_vlan(c->proto))
         return 1;
+    __u16 first_proto = c->proto;
     __u16 first;
     if (!tcp_srv_skip_vlan(ctx, h, c, &first))
         return 0;
     if (first != cfg->vlan_id) {
-        if (tcp_srv_is_vlan(c->proto))
+        // As with two visible tags, only a C-tag can be the inner tag.
+        if (!cfg->infer_qinq || first_proto != ETH_P_8021Q || tcp_srv_is_vlan(c->proto))
             return tcp_srv_pass_mismatch();
         *inner_vid = first;
         c->vlans = 2;
@@ -1377,7 +1380,7 @@ static __always_inline int tcp_srv_push_vlan(struct xdp_md *ctx, struct tcp_srv_
 
 // Rewrites outer Ethernet MACs and any symmetric outer tunnel headers (inner
 // Ethernet MACs, MPLS TTL, GTP-U length, outer IPv4/IPv6, outer UDP length &
-// zero check), then pushes a stripped outer 802.1Q tag LAST. Called after
+// zero check), then pushes a stripped outer VLAN tag LAST. Called after
 // tcp_srv_reply_inner returns to keep cumulative BPF stack well under 512B.
 __noinline int tcp_srv_reply_outer(struct xdp_md *ctx)
 {
@@ -1518,8 +1521,6 @@ static __always_inline int tcp_srv_parse_bare(struct xdp_md *ctx, const struct t
             return 0;
         if ((bpf_ntohs(vh->h_vlan_TCI) & 0x0FFF) != cfg->vlan_id)
             return tcp_srv_pass_mismatch();
-        if (proto == bpf_htons(ETH_P_8021AD) && !cfg->vlan_ad)
-            return 0;
         proto = vh->h_vlan_encapsulated_proto;
         l3_off += sizeof(*vh);
         tagged = 1;
