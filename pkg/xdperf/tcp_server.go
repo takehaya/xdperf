@@ -837,6 +837,9 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := x.guardTCPListenHost(l); err != nil {
+		return err
+	}
 	if err := x.initTCPServerMaps(l); err != nil {
 		return fmt.Errorf("failed to init TCP server maps: %w", err)
 	}

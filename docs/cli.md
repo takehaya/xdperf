@@ -231,7 +231,7 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 | `--tcp-flow-report` | disabled | CSV path for each TCP flow’s final ledger |
 | `--tcp-poll-interval` | `0` | Sender only: sleep this long between TX runs instead of polling the flows continuously, from 250us per worker to 10ms. Saves CPU at connection rates below the maximum, but every step of a connection may wait this long, and `flows` must be larger, about `cps` × 30 ms for short connections. Requires `cps` in every TCP variant, no packet variants, and `CAP_SYS_ADMIN` |
 | `--tcp-server` | `false` | XDP responder; implies receive-only mode |
-| `--tcp-listen` | `:5201` | Responder address `[ip]:<port\|lo-hi>[,<port\|lo-hi>...]`; omitted IP = any IPv4, `[::]:...` = any IPv6 |
+| `--tcp-listen` | `:5201` | Responder address `[ip]:<port\|lo-hi>[,<port\|lo-hi>...]`; omitted IP = any IPv4, `[::]:...` = any IPv6. Startup fails if an open host TCP connection on that address (or any address of `--device` when omitted/`[::]`) uses a listened port—exclude active ports with list ranges such as `:1-21,23-65535`—and warns when listened ports overlap host `LISTEN` sockets or `net.ipv4.ip_local_port_range` |
 | `--tcp-max-conns` | `262144` | Responder LRU flow-table size |
 | `--tcp-sweep-after` | `max(65*rto, 2s)` | Retire idle `SYN_RCVD`, `LAST_ACK`, `FIN_WAIT`, and `TIME_WAIT` entries |
 | `--tcp-ack-every` | `1` | ACK every N in-order data segments (1..255); PSH/FIN/out-of-order get immediate ACKs |
