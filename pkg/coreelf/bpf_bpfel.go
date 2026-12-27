@@ -284,32 +284,41 @@ type BpfTcpSrvCfg struct {
 	VlanId      uint16
 	Mss         uint16
 	Mtu         uint16
+	RespBytes   uint16
+	ReqBytes    uint32
+	CloseAfter  uint32
 	VlanPcp     uint8
 	IpVersion   uint8
 	AckEvery    uint8
 	AnyAddr     uint8
 	Tunnel      uint8
-	Pad         uint8
+	Pad         [3]uint8
 	ListenIp    [4]uint32
 	ListenPorts [2048]uint32
 }
 
 type BpfTcpSrvFlow struct {
-	_           structs.HostLayout
-	Busy        uint32
-	State       uint8
-	WscaleOk    uint8
-	TsOk        uint8
-	Pad8        uint8
-	UnackedSegs uint16
-	Pad16       uint16
-	Iss         uint32
-	SndNxt      uint32
-	RcvNxt      uint32
-	TsRecent    uint32
-	TsClock     uint32
-	BytesRcvd   uint64
-	LastNs      uint64
+	_              structs.HostLayout
+	Busy           uint32
+	State          uint8
+	WscaleOk       uint8
+	TsOk           uint8
+	FinSent        uint8
+	UnackedSegs    uint16
+	RespInFlight   uint16
+	Iss            uint32
+	SndUna         uint32
+	SndNxt         uint32
+	RcvNxt         uint32
+	TsRecent       uint32
+	TsClock        uint32
+	ReqBytes       uint32
+	RespsSent      uint32
+	PeerMss        uint16
+	PeerWscale     uint8
+	RespWndBlocked uint8
+	BytesRcvd      uint64
+	LastNs         uint64
 }
 
 type BpfTcpSrvKey struct {
@@ -338,6 +347,11 @@ type BpfTcpSrvReply struct {
 	VlanPcp     uint8
 	OptWs       uint8
 	OptHasTs    uint8
+	OptHasMss   uint8
+	OptPad      uint8
+	OptMss      uint16
+	OptPad2     uint16
+	_           [2]byte
 	OptTsval    uint32
 	OuterL3Off  uint32
 	OuterUdpOff uint32
@@ -356,42 +370,71 @@ type BpfTcpSrvReply struct {
 	OuterPseudo uint64
 	InnerPseudo uint64
 	HdrLen      uint32
+	PayloadOff  uint32
+	ReplyTcpLen uint16
+	RespLen     uint16
 	OuterIpVer  uint8
 	Tagged      uint8
 	OuterVlans  uint8
-	ReplyTcpLen uint8
-	Key         BpfTcpSrvKey
-	_           [4]byte
-	NewFlow     BpfTcpSrvFlow
-	Scratch     [64]uint8
+	Pad2        uint8
+	D           struct {
+		_       structs.HostLayout
+		Seq     uint32
+		Ack     uint32
+		Tsval   uint32
+		Tsecr   uint32
+		Stats   uint32
+		RxBytes uint32
+		Mss     uint16
+		RespLen uint16
+		Flags   uint8
+		SynOpts uint8
+		TsOk    uint8
+		Wscale  uint8
+		Gone    uint8
+		Pad     [3]uint8
+	}
+	Key     BpfTcpSrvKey
+	NewFlow BpfTcpSrvFlow
+	Scratch [64]uint8
+}
+
+type BpfTcpSrvResp struct {
+	_          structs.HostLayout
+	Data       [2112]uint8
+	CsumPrefix [2049]uint32
 }
 
 type BpfTcpSrvStats struct {
-	_             structs.HostLayout
-	SynRcvd       uint64
-	SynackSent    uint64
-	Accepted      uint64
-	DataSegs      uint64
-	BytesRcvd     uint64
-	AcksSent      uint64
-	DupAcksSent   uint64
-	OutOfOrder    uint64
-	FinRcvd       uint64
-	FinSent       uint64
-	Closed        uint64
-	RstRcvd       uint64
-	Recycled      uint64
-	TableFull     uint64
-	Stray         uint64
-	Unexpected    uint64
-	BuildErrors   uint64
-	RstSent       uint64
-	ResetEst      uint64
-	RecycledEst   uint64
-	BadLen        uint64
-	ChallengeAcks uint64
-	BusyDrops     uint64
-	PawsDrops     uint64
+	_               structs.HostLayout
+	SynRcvd         uint64
+	SynackSent      uint64
+	Accepted        uint64
+	DataSegs        uint64
+	BytesRcvd       uint64
+	AcksSent        uint64
+	DupAcksSent     uint64
+	OutOfOrder      uint64
+	FinRcvd         uint64
+	FinSent         uint64
+	Closed          uint64
+	RstRcvd         uint64
+	Recycled        uint64
+	TableFull       uint64
+	Stray           uint64
+	Unexpected      uint64
+	BuildErrors     uint64
+	RstSent         uint64
+	ResetEst        uint64
+	RecycledEst     uint64
+	BadLen          uint64
+	ChallengeAcks   uint64
+	BusyDrops       uint64
+	PawsDrops       uint64
+	ResponsesSent   uint64
+	BytesSent       uint64
+	RespTooLarge    uint64
+	RespRetransmits uint64
 }
 
 type BpfTcpStats struct {
@@ -581,6 +624,7 @@ type BpfMapSpecs struct {
 	TcpSrvCfgMap    *ebpf.MapSpec `ebpf:"tcp_srv_cfg_map"`
 	TcpSrvFlowMap   *ebpf.MapSpec `ebpf:"tcp_srv_flow_map"`
 	TcpSrvReplyMap  *ebpf.MapSpec `ebpf:"tcp_srv_reply_map"`
+	TcpSrvRespMap   *ebpf.MapSpec `ebpf:"tcp_srv_resp_map"`
 	TcpSrvStatsMap  *ebpf.MapSpec `ebpf:"tcp_srv_stats_map"`
 	TcpStatsMap     *ebpf.MapSpec `ebpf:"tcp_stats_map"`
 	TcpTemplateMap  *ebpf.MapSpec `ebpf:"tcp_template_map"`
@@ -660,6 +704,7 @@ type BpfMaps struct {
 	TcpSrvCfgMap    *ebpf.Map `ebpf:"tcp_srv_cfg_map"`
 	TcpSrvFlowMap   *ebpf.Map `ebpf:"tcp_srv_flow_map"`
 	TcpSrvReplyMap  *ebpf.Map `ebpf:"tcp_srv_reply_map"`
+	TcpSrvRespMap   *ebpf.Map `ebpf:"tcp_srv_resp_map"`
 	TcpSrvStatsMap  *ebpf.Map `ebpf:"tcp_srv_stats_map"`
 	TcpStatsMap     *ebpf.Map `ebpf:"tcp_stats_map"`
 	TcpTemplateMap  *ebpf.Map `ebpf:"tcp_template_map"`
@@ -700,6 +745,7 @@ func (m *BpfMaps) Close() error {
 		m.TcpSrvCfgMap,
 		m.TcpSrvFlowMap,
 		m.TcpSrvReplyMap,
+		m.TcpSrvRespMap,
 		m.TcpSrvStatsMap,
 		m.TcpStatsMap,
 		m.TcpTemplateMap,

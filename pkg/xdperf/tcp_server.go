@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -26,6 +28,10 @@ const (
 	tcpSrvSynRcvd     uint8 = 1
 	tcpSrvEstablished uint8 = 2
 	tcpSrvLastAck     uint8 = 3
+	tcpSrvFinWait     uint8 = 4
+	tcpSrvTimeWait    uint8 = 5
+	tcpSrvMaxResp     int   = 2048
+	tcpTSOptLen       int   = 12 // NOP(2) + RFC 7323 Timestamps(10), mirrors TCP_TS_OPT_LEN
 )
 
 // tcpServerSweep holds what the control-plane sweeper removed from the flow
@@ -44,13 +50,68 @@ type tcpServerSweep struct {
 
 // tcpListen is the resolved listen endpoint of a --tcp-server run.
 type tcpListen struct {
-	ipVersion uint8
-	ip        net.IP // unspecified when any == true
-	any       bool
-	ports     [2048]uint32
-	portCount int
-	spec      string
-	mss       uint16
+	ipVersion   uint8
+	ip          net.IP // unspecified when any == true
+	any         bool
+	ports       [2048]uint32
+	portCount   int
+	spec        string
+	mss         uint16
+	reqBytes    uint32
+	respBytes   uint16
+	closeAfter  uint32
+	respPayload []byte
+}
+
+func parseTCPRespondSize(v string) (uint64, error) {
+	s := strings.ToLower(v)
+	if s == "" {
+		return 0, fmt.Errorf("empty size")
+	}
+	mult, num := uint64(1), s
+	switch {
+	case strings.HasSuffix(s, "k"):
+		mult, num = 1000, strings.TrimSuffix(s, "k")
+	case strings.HasSuffix(s, "m"):
+		mult, num = 1000*1000, strings.TrimSuffix(s, "m")
+	case strings.HasSuffix(s, "g"):
+		mult, num = 1000*1000*1000, strings.TrimSuffix(s, "g")
+	}
+	n, err := strconv.ParseUint(num, 10, 64)
+	if err != nil || n == 0 || n > ^uint64(0)/mult {
+		return 0, fmt.Errorf("invalid size %q", v)
+	}
+	return n * mult, nil
+}
+
+// ParseTCPRespond validates --tcp-respond Q:R, --tcp-close-after N, and
+// --tcp-respond-file PATH. Returns reqBytes=0, respBytes=0 when spec is empty.
+func ParseTCPRespond(spec string, closeAfter int, filePath string) (uint32, uint16, error) {
+	if closeAfter < 0 || uint64(closeAfter) > math.MaxUint32 {
+		return 0, 0, fmt.Errorf("--tcp-close-after must be in 0..%d", uint32(math.MaxUint32))
+	}
+	if spec == "" {
+		if closeAfter > 0 {
+			return 0, 0, fmt.Errorf("--tcp-close-after requires --tcp-respond")
+		}
+		if filePath != "" {
+			return 0, 0, fmt.Errorf("--tcp-respond-file requires --tcp-respond")
+		}
+		return 0, 0, nil
+	}
+	qStr, rStr, ok := strings.Cut(spec, ":")
+	if !ok || strings.Contains(rStr, ":") {
+		return 0, 0, fmt.Errorf("--tcp-respond wants Q:R, got %q", spec)
+	}
+	q, err := parseTCPRespondSize(qStr)
+	if err != nil || q > uint64(^uint32(0)) {
+		return 0, 0, fmt.Errorf("invalid --tcp-respond request size %q: must be in 1..%d", qStr, ^uint32(0))
+	}
+	r, err := parseTCPRespondSize(rStr)
+	if err != nil || r > uint64(tcpSrvMaxResp) {
+		return 0, 0, fmt.Errorf("invalid --tcp-respond response size %q: single-segment responder supports 1..%d (use xdperf-sink -respond for larger responses)", rStr, tcpSrvMaxResp)
+	}
+	return uint32(q), uint16(r), nil
 }
 
 func parseTCPListenHost(host string) (net.IP, error) {
@@ -162,10 +223,140 @@ func (x *Xdperf) resolveTCPListen() (*tcpListen, error) {
 	}
 	l.mss = mss
 
+	if err := x.resolveTCPServerRespond(l); err != nil {
+		return nil, err
+	}
+
 	if !l.any {
 		x.warnMissingTCPListenAddr(ip, family)
 	}
 	return l, nil
+}
+
+func (x *Xdperf) effectiveTCPServerMSS(l *tcpListen) int {
+	eff := int(l.mss)
+	if x.Device != nil && x.Device.MTU > 0 {
+		ipLen := 20
+		if l.ipVersion == 6 {
+			ipLen = 40
+		}
+		if maxMSS := x.Device.MTU - tcpHeaderLen - ipLen; maxMSS < eff {
+			eff = maxMSS
+		}
+	}
+	return eff
+}
+
+// tcpTunnelKindMaxOverhead lists the largest L3-MTU overhead (bytes beyond the
+// inner IP + 20B TCP + 12B Timestamps headers) accepted by xdp_rx_tcp_server
+// for each symmetric tunnel kind when --tcp-tunnel is enabled.
+var tcpTunnelKindMaxOverhead = [...]struct {
+	name        string
+	maxOverhead int
+}{
+	{"QinQ", 4},     // 2nd outer 802.1Q tag
+	{"MPLS", 8},     // outer QinQ(4) + single MPLS label(4)
+	{"IPIP", 44},    // outer QinQ(4) + outer IPv6(40)
+	{"GTP-U", 60},   // outer QinQ(4) + outer IPv6(40) + UDP(8) + GTP-U(8)
+	{"GRE", 66},     // outer QinQ(4) + outer IPv6(40) + GRE(4) + inner Eth+802.1Q(18)
+	{"VXLAN", 78},   // outer QinQ(4) + outer IPv6(40) + UDP(8) + VXLAN(8) + inner Eth+802.1Q(18)
+	{"GENEVE", 142}, // outer QinQ(4) + outer IPv6(40) + UDP(8) + GENEVE(8+64) + inner Eth+802.1Q(18)
+}
+
+func loadTCPRespondFile(path, spec string, respBytes uint16) ([]byte, error) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat --tcp-respond-file %q: %w", path, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("--tcp-respond-file %q is not a regular file (mode %s)", path, fi.Mode().Type())
+	}
+	if fi.Size() != int64(respBytes) {
+		return nil, fmt.Errorf("--tcp-respond-file %q has size %d bytes, want exact R=%d from --tcp-respond %s",
+			path, fi.Size(), respBytes, spec)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open --tcp-respond-file %q: %w", path, err)
+	}
+	defer f.Close()
+	if ffi, err := f.Stat(); err != nil {
+		return nil, fmt.Errorf("stat opened --tcp-respond-file %q: %w", path, err)
+	} else if !ffi.Mode().IsRegular() {
+		return nil, fmt.Errorf("--tcp-respond-file %q is not a regular file (mode %s)", path, ffi.Mode().Type())
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, int64(respBytes)+1))
+	if err != nil {
+		return nil, fmt.Errorf("read --tcp-respond-file %q: %w", path, err)
+	}
+	if len(raw) != int(respBytes) {
+		return nil, fmt.Errorf("--tcp-respond-file %q read %d bytes, want exact R=%d from --tcp-respond %s",
+			path, len(raw), respBytes, spec)
+	}
+	return raw, nil
+}
+
+func (x *Xdperf) warnTCPTunnelRespondMTU(l *tcpListen) {
+	if !x.cfg.TCPTunnel || x.Device == nil || x.Device.MTU <= 0 {
+		return
+	}
+	ipLen := 20
+	if l.ipVersion == 6 {
+		ipLen = 40
+	}
+	baseHdr := ipLen + tcpHeaderLen + tcpTSOptLen
+	var kinds []string
+	var maxByKind map[string]int
+	for _, tk := range tcpTunnelKindMaxOverhead {
+		if baseHdr+int(l.respBytes)+tk.maxOverhead > x.Device.MTU {
+			if maxByKind == nil {
+				maxByKind = make(map[string]int)
+			}
+			kinds = append(kinds, tk.name)
+			maxByKind[tk.name] = max(x.Device.MTU-baseHdr-tk.maxOverhead, 0)
+		}
+	}
+	if len(kinds) > 0 {
+		x.Logger.Warn("response size with worst-case tunnel headers and Timestamps may exceed device MTU",
+			zap.Uint16("resp_bytes", l.respBytes),
+			zap.Int("mtu", x.Device.MTU),
+			zap.Strings("tunnel_kinds", kinds),
+			zap.Any("max_resp_bytes_by_kind", maxByKind),
+		)
+	}
+}
+
+// resolveTCPServerRespond validates --tcp-respond against the resolved MSS
+// (reserving 12 bytes for RFC 7323 Timestamps), warns when tunnel encapsulation
+// overhead could exceed MTU, and loads any --tcp-respond-file payload into l.
+func (x *Xdperf) resolveTCPServerRespond(l *tcpListen) error {
+	reqBytes, respBytes, err := ParseTCPRespond(x.cfg.TCPRespond, x.cfg.TCPCloseAfter, x.cfg.TCPRespondFile)
+	if err != nil {
+		return err
+	}
+	if respBytes == 0 {
+		return nil
+	}
+	effMSS := x.effectiveTCPServerMSS(l)
+	if int(respBytes) > effMSS {
+		return fmt.Errorf("--tcp-respond response size %d exceeds effective MSS %d (single-segment responder limit; use xdperf-sink -respond for multi-segment responses)", respBytes, effMSS)
+	}
+	maxWithTS := max(effMSS-tcpTSOptLen, 0)
+	if int(respBytes) > maxWithTS {
+		return fmt.Errorf("--tcp-respond response size %d exceeds %d (effective MSS %d minus %d bytes for RFC 7323 Timestamps, which any peer may negotiate)", respBytes, maxWithTS, effMSS, tcpTSOptLen)
+	}
+	l.reqBytes = reqBytes
+	l.respBytes = respBytes
+	l.closeAfter = uint32(x.cfg.TCPCloseAfter)
+	if x.cfg.TCPRespondFile != "" {
+		raw, err := loadTCPRespondFile(x.cfg.TCPRespondFile, x.cfg.TCPRespond, respBytes)
+		if err != nil {
+			return err
+		}
+		l.respPayload = raw
+	}
+	x.warnTCPTunnelRespondMTU(l)
+	return nil
 }
 
 // resolveTCPServerMSS computes the MSS to advertise for ipVersion. The MSS we
@@ -262,6 +453,9 @@ func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {
 		AckEvery:    uint8(x.cfg.TCPAckEvery),
 		Mss:         l.mss,
 		Mtu:         uint16(mtu),
+		ReqBytes:    l.reqBytes,
+		RespBytes:   l.respBytes,
+		CloseAfter:  l.closeAfter,
 		ListenIp:    ipTo4Words(l.ip),
 		ListenPorts: l.ports,
 	}
@@ -274,6 +468,30 @@ func (x *Xdperf) initTCPServerMaps(l *tcpListen) error {
 	zero := uint32(0)
 	if err := x.bpfobjs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
 		return fmt.Errorf("tcp_srv_cfg_map: %w", err)
+	}
+	if l.respBytes > 0 {
+		if err := x.initTCPServerRespMap(l); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (x *Xdperf) initTCPServerRespMap(l *tcpListen) error {
+	var resp coreelf.BpfTcpSrvResp
+	copy(resp.Data[:], l.respPayload)
+	var sum uint32
+	for i := 0; i < int(l.respBytes); i++ {
+		if i%2 == 0 {
+			sum += uint32(resp.Data[i]) << 8
+		} else {
+			sum += uint32(resp.Data[i])
+		}
+		resp.CsumPrefix[i+1] = sum
+	}
+	zero := uint32(0)
+	if err := x.bpfobjs.TcpSrvRespMap.Put(&zero, &resp); err != nil {
+		return fmt.Errorf("tcp_srv_resp_map: %w", err)
 	}
 	return nil
 }
@@ -355,14 +573,14 @@ func (x *Xdperf) sweepTCPServerFlows(sw *tcpServerSweep, stale uint64) error {
 	return retireTCPServerFlows(m, victims, sw, stale)
 }
 
-// isStaleTCPServerFlow reports whether v is a LAST_ACK or SYN_RCVD entry
+// isStaleTCPServerFlow reports whether v is a closing or half-open entry
 // ready to retire: not busy in live sweeps (stale > 0) and idle for at least
-// stale (with stale == 0, every LAST_ACK or SYN_RCVD entry qualifies).
+// stale (with stale == 0, every qualifying entry retires).
 func isStaleTCPServerFlow(v coreelf.BpfTcpSrvFlow, now, stale uint64) bool {
 	if stale > 0 && v.Busy != 0 {
 		return false
 	}
-	if v.State != tcpSrvLastAck && v.State != tcpSrvSynRcvd {
+	if v.State != tcpSrvLastAck && v.State != tcpSrvSynRcvd && v.State != tcpSrvFinWait && v.State != tcpSrvTimeWait {
 		return false
 	}
 	if stale > 0 && (now < v.LastNs || now-v.LastNs < stale) {
@@ -440,10 +658,12 @@ func retireTCPServerFlows(m *ebpf.Map, victims []tcpSrvFlowVictim, sw *tcpServer
 			return err
 		}
 		switch cur.State {
-		case tcpSrvLastAck:
+		case tcpSrvLastAck, tcpSrvFinWait:
 			sw.closedImplicit.Add(1)
 		case tcpSrvSynRcvd:
 			sw.synTimeouts.Add(1)
+		case tcpSrvTimeWait:
+			// Already counted in st->closed on entering TS_TIME_WAIT.
 		}
 	}
 	return nil
@@ -491,6 +711,49 @@ func (x *Xdperf) showTCPServerStats(ctx context.Context, sw *tcpServerSweep) {
 	}
 }
 
+func newTCPServerSummary(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep, respond bool) *tcpServerSummary {
+	closedImp := sw.closedImplicit.Load()
+	srv := &tcpServerSummary{
+		SynRcvd:             s.SynRcvd,
+		SynackSent:          s.SynackSent,
+		Accepted:            s.Accepted,
+		Closed:              s.Closed + closedImp,
+		ClosedImplicit:      closedImp,
+		SynTimeouts:         sw.synTimeouts.Load(),
+		Active:              tcpServerActive(s, sw),
+		Bytes:               s.BytesRcvd,
+		DataSegments:        s.DataSegs,
+		AcksSent:            s.AcksSent,
+		DupAcksSent:         s.DupAcksSent,
+		OutOfOrder:          s.OutOfOrder,
+		FinRcvd:             s.FinRcvd,
+		FinSent:             s.FinSent,
+		RstRcvd:             s.RstRcvd,
+		Recycled:            s.Recycled,
+		RecycledEstablished: s.RecycledEst,
+		TableFull:           s.TableFull,
+		Stray:               s.Stray,
+		RstSent:             s.RstSent,
+		ResetEstablished:    s.ResetEst,
+		Unexpected:          s.Unexpected,
+		BadLength:           s.BadLen,
+		ChallengeAcks:       s.ChallengeAcks,
+		BusyDrops:           s.BusyDrops,
+		PawsDrops:           s.PawsDrops,
+		BuildErrors:         s.BuildErrors,
+	}
+	if respond {
+		r := s.ResponsesSent
+		rb := s.BytesSent
+		rtl := s.RespTooLarge
+		rrx := s.RespRetransmits
+		srv.Responses = &r
+		srv.ResponseBytes = &rb
+		srv.RespTooLarge = &rtl
+		srv.RespRetransmits = &rrx
+	}
+	return srv
+}
 // runTCPServer is the entry point of --tcp-server mode.
 func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	l, err := x.resolveTCPListen()
@@ -508,6 +771,9 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Uint16("mss", l.mss),
 		zap.Int("vlan_id", x.cfg.TCPVlanID),
 		zap.Bool("tunnel", x.cfg.TCPTunnel),
+		zap.Uint32("respond_req_bytes", l.reqBytes),
+		zap.Uint16("respond_resp_bytes", l.respBytes),
+		zap.Uint32("close_after", l.closeAfter),
 		zap.Int("ack_every", x.cfg.TCPAckEvery),
 		zap.Int("max_conns", x.cfg.TCPMaxConns),
 		zap.Duration("sweep_after", x.tcpServerSweepAfter()),
@@ -586,35 +852,7 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 	// Field names accepted / closed / bytes match the xdperf-sink JSON so the
 	// two receivers can be compared with the same scripts.
 	if x.summary != nil {
-		x.summary.TCPServer = &tcpServerSummary{
-			SynRcvd:             s.SynRcvd,
-			SynackSent:          s.SynackSent,
-			Accepted:            s.Accepted,
-			Closed:              s.Closed + sw.closedImplicit.Load(),
-			ClosedImplicit:      sw.closedImplicit.Load(),
-			SynTimeouts:         sw.synTimeouts.Load(),
-			Active:              tcpServerActive(s, sw),
-			Bytes:               s.BytesRcvd,
-			DataSegments:        s.DataSegs,
-			AcksSent:            s.AcksSent,
-			DupAcksSent:         s.DupAcksSent,
-			OutOfOrder:          s.OutOfOrder,
-			FinRcvd:             s.FinRcvd,
-			FinSent:             s.FinSent,
-			RstRcvd:             s.RstRcvd,
-			Recycled:            s.Recycled,
-			RecycledEstablished: s.RecycledEst,
-			TableFull:           s.TableFull,
-			Stray:               s.Stray,
-			RstSent:             s.RstSent,
-			ResetEstablished:    s.ResetEst,
-			Unexpected:          s.Unexpected,
-			BadLength:           s.BadLen,
-			ChallengeAcks:       s.ChallengeAcks,
-			BusyDrops:           s.BusyDrops,
-			PawsDrops:           s.PawsDrops,
-			BuildErrors:         s.BuildErrors,
-		}
+		x.summary.TCPServer = newTCPServerSummary(s, sw, l.respBytes > 0)
 	}
 	x.Logger.Info("tcp server final statistics",
 		zap.Uint64("syn_rcvd", s.SynRcvd),
@@ -643,6 +881,10 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Uint64("challenge_acks", s.ChallengeAcks),
 		zap.Uint64("busy_drops", s.BusyDrops),
 		zap.Uint64("paws_drops", s.PawsDrops),
+		zap.Uint64("responses", s.ResponsesSent),
+		zap.Uint64("response_bytes", s.BytesSent),
+		zap.Uint64("resp_too_large", s.RespTooLarge),
+		zap.Uint64("resp_retransmits", s.RespRetransmits),
 		zap.Uint64("build_errors", s.BuildErrors),
 	)
 	return x.writeSummary()

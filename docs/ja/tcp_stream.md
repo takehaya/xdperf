@@ -49,7 +49,7 @@ count に達すると、drain は行わず、短時間の linger の後に未完
 `--infinite` は `--pps` を無視して最高速で送信し (ただし `cps` 指定時は `--pps` 併用不可)、SIGINT/SIGTERM を受けるか全 TCP フローが完了するまで動作して接続を drain します (TCP のみの集合では `--count` を指定できません)。
 `--pps` は待機を含む TX イテレーション数の上限で、TCP だけの duration 実行には不要です。
 `--rx-device` と `--swap-resp` は TCP フローと併用できません。
-`--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp` は responder 専用で、`--tcp-server` がなければ明示指定を拒否します (環境変数も同様)。
+`--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp`、`--tcp-tunnel`、`--tcp-respond`、`--tcp-close-after`、`--tcp-respond-file` は responder 専用で、`--tcp-server` がなければ明示指定を拒否します (環境変数も同様)。
 
 ### 出力
 
@@ -106,8 +106,9 @@ Datapath Plugin のような、経路上で観測するプログラムの計数�
 SYN には SYN-ACK、データには ACK (受信データは破棄)、FIN には FIN+ACK を返します。
 相手は一方向に送信する `tcpflow.go` クライアントでも、
 socat や nc のように「一方向に送って閉じる」普通の Linux TCP クライアントでも構いません。
-レスポンダはデータを送り返さないため、応答を待つクライアント (iperf3 の制御コネクション、curl、`response_bytes` を指定した `tcpflow.go` など) は使えません。
-往復通信の相手には `xdperf-sink -respond` を使います。
+`--tcp-respond Q:R` を指定すると、リクエスト `Q` バイトごとに単一セグメントの固定レスポンス `R` バイト (`1 <= R <= min(effective_mss - 12, 2048)`) を返せるため、
+単一セグメント応答の `tcpflow.go` (`response_bytes` / `rounds`) や、`--tcp-close-after 1 --tcp-respond-file <path>` と組み合わせた `curl --http1.0` の対向にも使えます。
+`R > effective_mss - 12` (または `R > 2048`) の複数セグメント応答や、制御コネクションを持つ iperf3 の対向には `xdperf-sink -respond` を使います。
 
 ```bash
 # 受信側: 10.0.0.2:5201 で待つ (10.0.0.2 は eth0 に付いていること。ARP/NDP はカーネルが答える)
@@ -126,9 +127,12 @@ sudo xdperf run --tcp-server --device eth0 --tcp-listen :5201 --tcp-ack-every 2
 | `--tcp-max-conns` | 262144 | フローテーブル (LRU) の大きさ |
 | `--tcp-ack-every` | 1 | N 個の順序どおりのデータセグメントごとに ACK を返す。PSH / FIN 付き、重複、順序外のセグメントには常に即 ACK |
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |
-| `--tcp-sweep-after` | `max(65 * --tcp-rto, 2s)` | 最終 ACK が来ない LAST_ACK や完了しない SYN_RCVD のエントリを、最後のパケットからこの時間で片付ける (下記)。相手の FIN / SYN 再送間隔 (最大 `rto << 6`) より長くないと、生きているフローを消して RST を返してしまう |
+| `--tcp-sweep-after` | `max(65 * --tcp-rto, 2s)` | 完了しない `LAST_ACK` / `FIN_WAIT` / `SYN_RCVD` や待機中の `TIME_WAIT` のエントリを、最後のパケットからこの時間で片付ける (下記)。相手の FIN / SYN 再送間隔 (最大 `rto << 6`) より長くないと、生きているフローを消して RST を返してしまう |
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | 0 | 802.1Q VLAN ID と PCP |
 | `--tcp-tunnel` | off | 対称カプセル化 (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, 単一ラベル MPLS) 内側の TCP に XDP でそのまま折り返し応答する。非対称トンネル (SRv6, stateful GRE, GTP-U 拡張ヘッダ, 多段 MPLS) は `XDP_PASS` |
+| `--tcp-respond Q:R` | off | 単一セグメントの固定レスポンスモード。リクエスト `Q` バイトごとに `R` バイトを返す (`1 <= R <= min(effective_mss - 12, 2048)`、RFC 7323 Timestamps 用の 12B を確保、`k`/`m`/`g`・`K`/`M`/`G` 接尾辞対応)。リクエストは 1 つずつ逐次処理し、複数セグメント応答には `xdperf-sink -respond` を使う |
+| `--tcp-close-after N` | 0 | N 回目の送出レスポンス (`0..4294967295`) に `FIN` を相乗りさせてサーバ側から閉じる (`0` は相手から閉じるまで維持、`--tcp-respond` 必須) |
+| `--tcp-respond-file PATH` | off | レスポンス本体として送るちょうど `R` バイトの通常ファイル（`os.Stat` で通常ファイルかつサイズ一致を確認してから読み込む。省略時は全ゼロ、`--tcp-respond` 必須） |
 | `--duration` | | 指定時間で終了。無指定なら SIGINT / SIGTERM まで |
 
 1 秒ごとの表示と、終了時の `tcp server final statistics` (`accepted` / `closed` / `bytes` は `xdperf-sink` の JSON と同じ意味):
@@ -141,10 +145,12 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 
 - 待ち受けポート宛て以外は XDP_PASS なので、同じ NIC の他の通信や ARP / NDP には影響しません。待ち受けポート宛ては絶対にカーネルへ渡しません。
 - タイマーを持たないので、SYN-ACK や FIN+ACK の再送は「相手が SYN / FIN を再送してきたら応答する」形です。Linux クライアントは再送してくるので実用上の問題はありません。
-- 相手の最終 ACK がロスして LAST_ACK に残ったフローは、Go 側のスイーパが `--tcp-sweep-after` 後に「閉じた」と数えて削除します (`closed_implicit`)。完了しない SYN_RCVD も同様に `syn_timeouts` として削除します。終了時には経過時間に関係なく残りを数えます。
+- 相手の最終 ACK や FIN が来ずに `LAST_ACK` または `FIN_WAIT` に残ったフローは、Go 側のスイーパが `--tcp-sweep-after` 後に「閉じた」と数えて削除します (`closed_implicit`)。完了しない `SYN_RCVD` は `syn_timeouts` として削除し、`TIME_WAIT` は遷移時点で `closed` に計上済みのため加算せず削除します。終了時には経過時間に関係なく残りを回収します。
+- `--tcp-respond Q:R` では、`ESTABLISHED` で順序どおりのリクエストバイトを蓄積し、次の `Q` バイト境界に達するたびに `R` バイト (`--tcp-respond-file` の内容、省略時は全ゼロ) の単一セグメント応答 (`PSH|ACK`) を 1 回返します。リクエストは 1 つずつ扱います: 応答が未確認 (`resp_in_flight > 0`) の間は次のリクエストのバイトを受理せず、また応答が相手 MSS と MTU に収まる場合に 1 セグメントが `Q` 境界を超えて (`req_bytes + n > Q`、Linux の `tcp_retrans_collapse` による合体再送や複数リクエストの合体送信を含む) 届いたときも次の `Q` 境界までの `Q - req_bytes` バイトのみを受理して `ack = 境界` の応答を返し、残りのバイト (および末尾の `FIN`) は未受理のまま残して相手の再送で 1 リクエストずつ受理します。`Q` は 1 リクエストのサイズに合わせて指定します (`Q` が 1 リクエストセグメントより小さい場合、セグメント内の `Q` 境界を超えた残りのバイトは相手の再送を待って受理されます)。受信セグメントの `ack` を先に処理し、未確認応答が確認されれば次の `Q` 境界までデータを受理しますが、応答が依然として未確認のまま新規データを運ぶセグメント (`FIN` 同乗を含む) が届いた場合は `rcv_nxt`・`bytes_rcvd`・`req_bytes` を進めず、`ack = rcv_nxt` を載せた未確認応答 (`FIN` 相乗り済みなら `+FIN`) を再送して `resp_retransmits` に数えます。パイプラインされた追加リクエストは前の応答が確認される前に届くと受理されず相手の再送で処理されるため、単一セグメントの追加リクエスト 1 件につき相手の再送タイムアウト (RTO) 約 1 回分の時間がかかります (3 回以上の重複 ACK で高速再送に入る複数セグメント連続送信では、SACK 非交渉のため NewReno の損失回復ごとに 1 リクエスト `Q` ずつ進みます)。各応答を待ってから次を送るクライアント (`response_bytes` を指定した `tcpflow.go`、`xdperf-sink` 型の往復通信、`curl --http1.0`) には影響しません。レスポンダにはタイマーが無いため、自分の応答や `FIN` が未確認の間は相手の全送信分を確認する裸の ACK を返しません: 応答未確認中に重複データと同乗した順序どおりの `FIN` (合体再送されたリクエスト末尾 + `FIN`) を受けた場合は `FIN` を受理して未確認応答 + 自分の `FIN` (`seq = snd_una`、`ack = rcv_nxt`) を返し、データ無しの順序どおりの `FIN` では `ESTABLISHED` は応答直後の seq に自分の `FIN+ACK` を出して `LAST_ACK` に移り、`FIN_WAIT` は相手 `FIN` を含めた `ack` を載せた `FIN+ACK` を再送します。PAWS 棄却、challenge 応答 (確立後の重複 SYN・`seq != rcv_nxt` の RST)、`ack > snd_nxt` の異常経路でも、応答または自分の `FIN` が未確認の間は同じ `ack = rcv_nxt` を載せた未確認応答 (`+FIN`) または自分の `FIN+ACK` を返し、未確認のものが無いときだけ裸の ACK を返します。順序外データ (`seq > rcv_nxt`) にはペイロード無しの純粋な重複 ACK を返して高速再送を促します (`FIN_WAIT` で応答データのみ確認され自分の `FIN` が未確認の `ack == snd_nxt - 1` セグメントでは `FIN+ACK` 再送が優先されます)。`ack < snd_una` の古い純 ACK (データなし、`FIN` なし) は無視し、`ESTABLISHED` で `seq >= rcv_nxt` に届く純 ACK も通常は再送せず捨てて相手の完了セグメント再送や keepalive (`seq < rcv_nxt`) で回復しますが、応答送出時のスケール後受信ウィンドウが `R` 未満だった場合や `R` 未満の窓で再送を抑止した場合はフローに印を残し、未確認応答が残っている間にスケール後ウィンドウを `R` 以上へ開く最初の純 ACK で 1 回だけ応答を再送して印を消します (相手がゼロウィンドウ等で応答の `ack` だけを受理しペイロードを捨てた後のウィンドウ更新で回復するため。`R` 未満の窓を広告する間は再送せずフローを維持し、自分の `FIN` 送出後の `FIN_WAIT` / `LAST_ACK` では窓が `R` 以上であれば純重複 ACK でも再送します)。SYN の相手 MSS を解析し (未提示時、および長さ 4 以外の MSS オプション無視時は RFC 9293 に従い IPv4=536 / IPv6=1220)、`R` と送信 TCP オプションの和が相手 MSS を超える場合や、トンネルオーバーヘッド込みのフレーム長がデバイス MTU を超える場合は、`Q` 境界で切り詰めずにセグメント全体を受理したうえで応答を送らず `resp_too_large` に数えます (`--tcp-tunnel` 併用時は、各トンネル種別の最悪ケースのオーバーヘッド + Timestamps + `R` が MTU を超える種別名と、その種別で収まる最大の `R` を起動時に警告します)。統計カウンタ増分は返信フレームの構築成功後にのみ反映されるため、組み立てに失敗した場合は既存フローの状態と `accepted` を含む他の全統計カウンタを一切変更せず (カウンタが減少することもなく) `build_errors` のみを数えて破棄し、相手の再送で同じセグメントがそのまま再試行されます。
+- `--tcp-close-after N` は実際に送出した応答数を数え、N 回目の送出応答に `FIN` を相乗りさせて `FIN_WAIT` に入ります。`FIN_WAIT` 中に届いた順序どおりのデータも受理しますが新たな応答は出さず (自分の `FIN` が未確認の間は `FIN+ACK`、確認済みなら `ACK` を返し、同時クローズの相手 `FIN` にも `FIN+ACK` を返します)、相手の `FIN` と自分の `FIN` への `ACK` が揃った時点で `TIME_WAIT` (`closed++`) に移り、相手の再送 `FIN` には `ACK` を返します。`TIME_WAIT` エントリは `--tcp-sweep-after` (既定 `max(65 * 200ms, 2s) = 13s`、スイープ周期 1 秒) まで表に残るため、`--tcp-close-after` 使用時に LRU 追い出しを起こさずに維持できる接続レートはおおむね `tcp-max-conns / sweep-after` が上限になります (既定値では `262144 / 13s ≈ 20,165 CPS`、スイープ周期込みで `262144 / (13s + 1s) ≈ 18,725 CPS`。より高い CPS では `tcp-max-conns >= CPS * (sweep-after + 1s)` となるよう `--tcp-max-conns` を増やすか `--tcp-sweep-after` を短くします)。終了時の `tcp server final statistics` には `responses`・`response_bytes`・`resp_too_large`・`resp_retransmits` を出力し、`--summary-json` の `tcp_server` には `--tcp-respond` 有効時は 0 でもこの 4 項目を常に出力し、無効時は省略します (1 秒ごとの表示行は受信カウンタのみです)。
 - 状態の無いセグメント (未知の相手、掃除済み、LRU で追い出された) には RST を返します。Linux クライアントは固まらずにすぐエラーになります。
 - `--tcp-ack-every N` は PSH の無いセグメントを N 個ためてから ACK します。`tcpflow.go` クライアントはフロー最後とウィンドウが埋まるセグメントに PSH を付けるので停滞しませんが、PSH を付けない送信者が N 個未満で送信を止めると、相手の RTO まで ACK が出ません。N は 2〜4 程度に留めてください。
-- SYN に RFC 7323 Timestamps が付いていれば SYN-ACK と以降の非 RST 応答でエコーし、PAWS 検査を行います（古い TSval は `paws_drops` に数えて現在の ACK を返します）。SACK は返しません。広告ウィンドウは 65535、相手が Window Scale を提示していれば WS=7 を返します (受けたデータは捨てるので実質無制限)。
+- SYN に RFC 7323 Timestamps が付いていれば SYN-ACK と以降の非 RST 応答でエコーし、PAWS 検査を行います（古い TSval は `paws_drops` に数え、未確認の応答や自分の `FIN` があればそれを、無ければ現在の ACK を返します）。SACK は返しません。広告ウィンドウは 65535、相手が Window Scale を提示していれば WS=7 を返します (受けたデータは捨てるので実質無制限)。
 - フロー状態は LRU_HASH に置き、各エントリの `busy` に対する non-blocking な atomic trylock で同一フローへの並列更新を防ぎます。別 CPU が処理中のフローに同時に届いたパケットはスピンせず `busy_drops` として落とし、TCP の再送に委ねます（RSS が 4-tuple で同じキューに振る環境では通常 0 です）。
 
 `xdperf-sink` (カーネル TCP) と差し替えて同じ表に並べれば、「経路 (例: Cilium の NodePort) の限界」と「バックエンドの TCP スタックの限界」を切り分けられます。
@@ -171,9 +177,9 @@ VID 未指定 (0) では、`--tcp-tunnel` 未指定時にタグ付きフレー�
 - 送信元 IP は `--device` (または VLAN サブインターフェース) に付いている必要があります。ARP/NDP への応答はカーネルに任せます。
 - 混合 RX は内側 TCP のアドレスとポートで照合し、外側の VLAN ID は照合条件に含めません。
 - veth の対向では、live frames から作られた skb にフローハッシュが付かないため、全フローが GRO の同じバケットに入る。1 バケットに保持できるのは 8 フロー (`MAX_GRO_SKBS`) までなので、`ip_id: "flow"` でも 9 フロー以上はまとめられない (kind で 8 フローは 8 セグメント/skb、9 フローは 1)。RSS でハッシュが付く実 NIC ではこの制限は無い。
-- TCP フローでは `--rx-device` の分離と双方向データには未対応です。
+- TCP フローでは `--rx-device` の分離には未対応です。
   QinQ と各種トンネルの対応範囲は [混合送信ガイド](mixed_variants.md) を参照してください。
-  `--tcp-server` はサーバからのデータ送信 (固定レスポンス) に未対応です。
+  `--tcp-server --tcp-respond` のレスポンスは単一セグメント (`1 <= R <= min(effective_mss - 12, 2048)`) に限られ、それを超える複数セグメント応答には `xdperf-sink -respond` を使います。
 - veth 上で試す場合は [examples/tcpstream](../../examples/tcpstream/README.md) の注意 (対向側に XDP プログラムが必要、ring が小さいので再送が出る) を参照してください。
 
 ## 検証 (veth)

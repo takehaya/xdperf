@@ -241,6 +241,21 @@ func newApp(version string) *cli.App {
 			Usage:  "TCP responder: accept and reply inside symmetric outer tunnels (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, single-label MPLS)",
 		},
 		cli.StringFlag{
+			Name:   "tcp-respond",
+			EnvVar: "XDPERF_TCP_RESPOND",
+			Usage:  "TCP responder: single-segment response mode Q:R (send R bytes after every Q request bytes, 1 <= R <= min(effective_mss-12, 2048))",
+		},
+		cli.IntFlag{
+			Name:   "tcp-close-after",
+			EnvVar: "XDPERF_TCP_CLOSE_AFTER",
+			Usage:  "TCP responder: piggyback FIN on the N-th response (requires --tcp-respond)",
+		},
+		cli.StringFlag{
+			Name:   "tcp-respond-file",
+			EnvVar: "XDPERF_TCP_RESPOND_FILE",
+			Usage:  "TCP responder: file containing exact R bytes to send as the response payload (requires --tcp-respond)",
+		},
+		cli.StringFlag{
 			Name:   "otlp-attributes",
 			EnvVar: "XDPERF_OTLP_ATTRIBUTES",
 			Usage:  "additional OTLP resource attributes (key=value,key=value)",
@@ -325,6 +340,9 @@ func ParseArgs(ctx *cli.Context) (xdperf.Config, error) {
 	c.TCPMaxConns = ctx.Int("tcp-max-conns")
 	c.TCPAckEvery = ctx.Int("tcp-ack-every")
 	c.TCPTunnel = ctx.Bool("tcp-tunnel")
+	c.TCPRespond = ctx.String("tcp-respond")
+	c.TCPCloseAfter = ctx.Int("tcp-close-after")
+	c.TCPRespondFile = ctx.String("tcp-respond-file")
 	c.TCPSweepAfter = ctx.Duration("tcp-sweep-after")
 
 	// Parse count
@@ -348,7 +366,7 @@ func ParseArgs(ctx *cli.Context) (xdperf.Config, error) {
 		c.LoggerConfig.Verbose = 1
 	}
 
-	for _, flag := range []string{"tcp-mss", "tcp-rto", "tcp-vlan-id", "tcp-vlan-pcp", "tcp-tunnel"} {
+	for _, flag := range []string{"tcp-mss", "tcp-rto", "tcp-vlan-id", "tcp-vlan-pcp", "tcp-tunnel", "tcp-respond", "tcp-close-after", "tcp-respond-file"} {
 		if !c.TCPServer && ctx.IsSet(flag) {
 			return xdperf.Config{}, fmt.Errorf("--%s requires --tcp-server", flag)
 		}

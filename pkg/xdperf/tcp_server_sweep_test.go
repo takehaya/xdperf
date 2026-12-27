@@ -55,7 +55,7 @@ func TestSweepTCPServerFlowsCases(t *testing.T) {
 			2:  {coreelf.BpfTcpSrvFlow{State: tcpSrvSynRcvd, Iss: 2, LastNs: old}, false, false},
 			3:  {coreelf.BpfTcpSrvFlow{State: tcpSrvEstablished, Iss: 3, LastNs: old}, true, true},
 			4:  {coreelf.BpfTcpSrvFlow{State: 0, LastNs: old}, true, true},
-			5:  {coreelf.BpfTcpSrvFlow{State: tcpSrvLastAck + 1, LastNs: old}, true, true},
+			5:  {coreelf.BpfTcpSrvFlow{State: tcpSrvTimeWait + 1, LastNs: old}, true, true},
 			6:  {coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvLastAck, LastNs: old}, true, false},
 			7:  {coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvSynRcvd, LastNs: old}, true, false},
 			8:  {coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvEstablished, LastNs: old}, true, true},
@@ -65,6 +65,12 @@ func TestSweepTCPServerFlowsCases(t *testing.T) {
 			12: {coreelf.BpfTcpSrvFlow{State: tcpSrvLastAck, LastNs: t0 + uint64(time.Minute)}, true, false}, // in the future
 			13: {coreelf.BpfTcpSrvFlow{State: tcpSrvSynRcvd, LastNs: t0 + uint64(time.Minute)}, true, false},
 			14: {coreelf.BpfTcpSrvFlow{State: tcpSrvSynRcvd, LastNs: 0}, false, false},
+			15: {coreelf.BpfTcpSrvFlow{State: tcpSrvFinWait, Iss: 15, LastNs: old}, false, false},
+			16: {coreelf.BpfTcpSrvFlow{State: tcpSrvFinWait, Iss: 16, LastNs: t0 - uint64(time.Second)}, true, false},
+			17: {coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvFinWait, Iss: 17, LastNs: old}, true, false},
+			18: {coreelf.BpfTcpSrvFlow{State: tcpSrvTimeWait, Iss: 18, LastNs: old}, false, false},
+			19: {coreelf.BpfTcpSrvFlow{State: tcpSrvTimeWait, Iss: 19, LastNs: t0 - uint64(time.Second)}, true, false},
+			20: {coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvTimeWait, Iss: 20, LastNs: old}, true, false},
 		}
 		const bulk = 5000 // old LAST_ACK entries on ports 1000.. (more than one batch)
 		for p := uint16(1000); p < 1000+bulk; p++ {
@@ -74,7 +80,7 @@ func TestSweepTCPServerFlowsCases(t *testing.T) {
 			for _, e := range entries {
 				if !e.live || (!live && !e.last) {
 					switch e.flow.State {
-					case tcpSrvLastAck:
+					case tcpSrvLastAck, tcpSrvFinWait:
 						closed++
 					case tcpSrvSynRcvd:
 						syn++
@@ -137,6 +143,8 @@ func TestSweepTCPServerFlowsCases(t *testing.T) {
 		const old = uint64(time.Minute)
 		lastAck := coreelf.BpfTcpSrvFlow{State: tcpSrvLastAck, Iss: 100, LastNs: old}
 		synRcvd := coreelf.BpfTcpSrvFlow{State: tcpSrvSynRcvd, Iss: 200, LastNs: old}
+		finWait := coreelf.BpfTcpSrvFlow{State: tcpSrvFinWait, Iss: 300, LastNs: old}
+		timeWait := coreelf.BpfTcpSrvFlow{State: tcpSrvTimeWait, Iss: 400, LastNs: old}
 		raceCases := []struct {
 			name       string
 			stale      uint64
@@ -148,6 +156,9 @@ func TestSweepTCPServerFlowsCases(t *testing.T) {
 		}{
 			{"unchanged live last_ack", stale, lastAck, &coreelf.BpfTcpSrvFlow{State: tcpSrvLastAck, Iss: 100, LastNs: old}, true, 1, 0},
 			{"unchanged live syn_rcvd", stale, synRcvd, &coreelf.BpfTcpSrvFlow{State: tcpSrvSynRcvd, Iss: 200, LastNs: old}, true, 0, 1},
+			{"unchanged live fin_wait", stale, finWait, &coreelf.BpfTcpSrvFlow{State: tcpSrvFinWait, Iss: 300, LastNs: old}, true, 1, 0},
+			{"unchanged live time_wait", stale, timeWait, &coreelf.BpfTcpSrvFlow{State: tcpSrvTimeWait, Iss: 400, LastNs: old}, true, 0, 0},
+			{"fin_wait moved to time_wait", stale, finWait, &coreelf.BpfTcpSrvFlow{State: tcpSrvTimeWait, Iss: 300, LastNs: old}, false, 0, 0},
 			{"deleted before retire", stale, lastAck, nil, true, 0, 0},
 			{"busy live skipped", stale, lastAck, &coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvLastAck, Iss: 100, LastNs: old}, false, 0, 0},
 			{"busy final deleted", 0, lastAck, &coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvLastAck, Iss: 100, LastNs: old}, true, 1, 0},
@@ -194,6 +205,12 @@ func TestIsStaleTCPServerFlow(t *testing.T) {
 		{"last_ack 1ns shy of stale", coreelf.BpfTcpSrvFlow{State: tcpSrvLastAck, LastNs: now - stale + 1}, stale, false},
 		{"last_ack in future", coreelf.BpfTcpSrvFlow{State: tcpSrvLastAck, LastNs: now + 1}, stale, false},
 		{"syn_rcvd at exact stale boundary", coreelf.BpfTcpSrvFlow{State: tcpSrvSynRcvd, LastNs: now - stale}, stale, true},
+		{"fin_wait at exact stale boundary", coreelf.BpfTcpSrvFlow{State: tcpSrvFinWait, LastNs: now - stale}, stale, true},
+		{"fin_wait 1ns shy of stale", coreelf.BpfTcpSrvFlow{State: tcpSrvFinWait, LastNs: now - stale + 1}, stale, false},
+		{"time_wait at exact stale boundary", coreelf.BpfTcpSrvFlow{State: tcpSrvTimeWait, LastNs: now - stale}, stale, true},
+		{"time_wait 1ns shy of stale", coreelf.BpfTcpSrvFlow{State: tcpSrvTimeWait, LastNs: now - stale + 1}, stale, false},
+		{"busy fin_wait live skipped", coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvFinWait, LastNs: 0}, stale, false},
+		{"busy time_wait final retired", coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvTimeWait, LastNs: now + 1}, 0, true},
 		{"established stale", coreelf.BpfTcpSrvFlow{State: tcpSrvEstablished, LastNs: 0}, stale, false},
 		{"busy live skipped", coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvLastAck, LastNs: 0}, stale, false},
 		{"busy final retired", coreelf.BpfTcpSrvFlow{Busy: 1, State: tcpSrvLastAck, LastNs: now + 1}, 0, true},

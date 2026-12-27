@@ -30,7 +30,9 @@ func TestTCPResponderOnlyFlags(t *testing.T) {
 	for flag, values := range map[string][]string{
 		"tcp-mss": {"0", "1000"}, "tcp-rto": {"0s", "200ms"},
 		"tcp-vlan-id": {"0", "110"}, "tcp-vlan-pcp": {"0", "3"},
-		"tcp-tunnel": {"false", "true"},
+		"tcp-tunnel":  {"false", "true"},
+		"tcp-respond": {"", "64:256"}, "tcp-close-after": {"0", "1"},
+		"tcp-respond-file": {"", "resp.bin"},
 	} {
 		for _, value := range values {
 			t.Run(flag+"="+value, func(t *testing.T) {
@@ -45,8 +47,11 @@ func TestTCPResponderOnlyFlags(t *testing.T) {
 						t.Fatalf("env=%v: explicit responder flag accepted: %v", env, err)
 					}
 					_, err := parseRunArgs(append(args, "--tcp-server")...)
-					if (err != nil) != (flag == "tcp-rto" && value == "0s") {
-						t.Fatalf("env=%v: responder validation: %v", env, err)
+					wantErr := (flag == "tcp-rto" && value == "0s") ||
+						(flag == "tcp-close-after" && value == "1") ||
+						(flag == "tcp-respond-file" && value == "resp.bin")
+					if (err != nil) != wantErr {
+						t.Fatalf("env=%v: responder validation: %v (wantErr=%v)", env, err, wantErr)
 					}
 				}
 			})

@@ -1,12 +1,16 @@
 package xdperf
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -275,4 +279,331 @@ func setupListenTopology(t *testing.T) {
 	add(vlan("tl0.7a", tl0, 7, netlink.VLAN_PROTOCOL_8021AD), "203.0.113.1/24")
 	add(vlan("tl0.8", tl0, 8, netlink.VLAN_PROTOCOL_8021Q), "198.18.0.1/24")
 	add(vlan("other0.7", other0, 7, netlink.VLAN_PROTOCOL_8021Q), "198.18.2.1/24")
+}
+
+func TestResolveTCPServerRespond(t *testing.T) {
+	dir := t.TempDir()
+	validPayload := []byte("HTTP/1.0 200 OK\r\nContent-Length: 18\r\n\r\nhello from xdperf\n")
+	validFile := filepath.Join(dir, "valid.bin")
+	if err := os.WriteFile(validFile, validPayload, 0600); err != nil {
+		t.Fatal(err)
+	}
+	shortFile := filepath.Join(dir, "short.bin")
+	if err := os.WriteFile(shortFile, validPayload[:len(validPayload)-1], 0600); err != nil {
+		t.Fatal(err)
+	}
+	longFile := filepath.Join(dir, "long.bin")
+	if err := os.WriteFile(longFile, append(append([]byte(nil), validPayload...), '!'), 0600); err != nil {
+		t.Fatal(err)
+	}
+	missingFile := filepath.Join(dir, "missing.bin")
+
+	cases := []struct {
+		name        string
+		mtu         int
+		cfg         Config
+		wantErrSub  string
+		wantQ       uint32
+		wantR       uint16
+		wantClose   uint32
+		wantPayload []byte
+	}{
+		{
+			name:       "R exceeds MSS",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPRespond: "64:1449"},
+			wantErrSub: "exceeds effective MSS 1448",
+		},
+		{
+			name:       "R too large with Timestamps on default MSS",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPRespond: "64:1440"},
+			wantErrSub: "Timestamps",
+		},
+		{
+			name:       "R too large with Timestamps on explicit MSS",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPMSS: 1460, TCPRespond: "64:1450"},
+			wantErrSub: "Timestamps",
+		},
+		{
+			name:       "R too large with Timestamps when explicit MSS exceeds MTU",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPMSS: 2000, TCPRespond: "64:1450"},
+			wantErrSub: "Timestamps",
+		},
+		{
+			name:      "R fits default MSS minus 12B Timestamps",
+			mtu:       1500,
+			cfg:       Config{TCPListen: ":5201", TCPRespond: "64:1436"},
+			wantQ:     64,
+			wantR:     1436,
+			wantClose: 0,
+		},
+		{
+			name:       "v6 R too large with Timestamps",
+			mtu:        1500,
+			cfg:        Config{TCPListen: "[::]:5201", TCPRespond: "64:1420"},
+			wantErrSub: "Timestamps",
+		},
+		{
+			name:      "v6 R fits default MSS minus 12B Timestamps",
+			mtu:       1500,
+			cfg:       Config{TCPListen: "[::]:5201", TCPRespond: "64:1416"},
+			wantQ:     64,
+			wantR:     1416,
+			wantClose: 0,
+		},
+		{
+			name:      "R=2048 fits jumbo MTU with Timestamps",
+			mtu:       9000,
+			cfg:       Config{TCPListen: ":5201", TCPMSS: 2060, TCPRespond: "1K:2048", TCPCloseAfter: 3},
+			wantQ:     1000,
+			wantR:     2048,
+			wantClose: 3,
+		},
+		{
+			name:       "missing file",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPRespond: fmt.Sprintf("64:%d", len(validPayload)), TCPRespondFile: missingFile},
+			wantErrSub: "stat --tcp-respond-file",
+		},
+		{
+			name:       "file shorter than R",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPRespond: fmt.Sprintf("64:%d", len(validPayload)), TCPRespondFile: shortFile},
+			wantErrSub: "want exact R=",
+		},
+		{
+			name:       "file longer than R",
+			mtu:        1500,
+			cfg:        Config{TCPListen: ":5201", TCPRespond: fmt.Sprintf("64:%d", len(validPayload)), TCPRespondFile: longFile},
+			wantErrSub: "want exact R=",
+		},
+		{
+			name:        "valid file",
+			mtu:         1500,
+			cfg:         Config{TCPListen: ":5201", TCPRespond: fmt.Sprintf("64:%d", len(validPayload)), TCPCloseAfter: 1, TCPRespondFile: validFile},
+			wantQ:       64,
+			wantR:       uint16(len(validPayload)),
+			wantClose:   1,
+			wantPayload: validPayload,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := resolveListenForTest(t, noSuchLink, tc.mtu, tc.cfg)
+			if tc.wantErrSub != "" {
+				if r.err == "" || !strings.Contains(r.err, tc.wantErrSub) {
+					t.Fatalf("error = %q, want substring %q", r.err, tc.wantErrSub)
+				}
+				return
+			}
+			if r.err != "" {
+				t.Fatalf("unexpected error: %s", r.err)
+			}
+			if r.l.reqBytes != tc.wantQ || r.l.respBytes != tc.wantR || r.l.closeAfter != tc.wantClose {
+				t.Fatalf("got Q=%d R=%d close=%d, want Q=%d R=%d close=%d",
+					r.l.reqBytes, r.l.respBytes, r.l.closeAfter, tc.wantQ, tc.wantR, tc.wantClose)
+			}
+			if !bytes.Equal(r.l.respPayload, tc.wantPayload) {
+				t.Fatalf("payload = %q, want %q", r.l.respPayload, tc.wantPayload)
+			}
+		})
+	}
+}
+
+func TestResolveTCPServerRespondFileChecks(t *testing.T) {
+	dir := t.TempDir()
+	const rLen = 16
+	spec := fmt.Sprintf("64:%d", rLen)
+	validBytes := []byte("0123456789abcdef")
+
+	validFile := filepath.Join(dir, "valid.bin")
+	if err := os.WriteFile(validFile, validBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	symValid := filepath.Join(dir, "sym-valid.bin")
+	if err := os.Symlink(validFile, symValid); err != nil {
+		t.Fatal(err)
+	}
+	missingFile := filepath.Join(dir, "no-such-file.bin")
+	subDir := filepath.Join(dir, "subdir")
+	if err := os.Mkdir(subDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(dir, "pipe.fifo")
+	if err := unix.Mkfifo(fifoPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("missing_file_fails_stat", func(t *testing.T) {
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":5201", TCPRespond: spec, TCPRespondFile: missingFile})
+		if !strings.Contains(r.err, "stat --tcp-respond-file") {
+			t.Fatalf("error = %q, want stat failure", r.err)
+		}
+	})
+
+	t.Run("char_device_rejected_as_not_regular", func(t *testing.T) {
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":5201", TCPRespond: spec, TCPRespondFile: "/dev/null"})
+		if !strings.Contains(r.err, "not a regular file") {
+			t.Fatalf("error = %q, want not a regular file", r.err)
+		}
+	})
+
+	t.Run("directory_rejected_as_not_regular", func(t *testing.T) {
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":5201", TCPRespond: spec, TCPRespondFile: subDir})
+		if !strings.Contains(r.err, "not a regular file") {
+			t.Fatalf("error = %q, want not a regular file", r.err)
+		}
+	})
+
+	t.Run("fifo_rejected_without_blocking", func(t *testing.T) {
+		done := make(chan resolvedListen, 1)
+		t.Cleanup(func() {
+			// Unblock any reader that opened the FIFO without os.Stat first.
+			if fd, err := unix.Open(fifoPath, unix.O_WRONLY|unix.O_NONBLOCK, 0); err == nil {
+				_ = unix.Close(fd)
+			}
+		})
+		go func() {
+			done <- resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":5201", TCPRespond: spec, TCPRespondFile: fifoPath})
+		}()
+		select {
+		case r := <-done:
+			if !strings.Contains(r.err, "not a regular file") {
+				t.Fatalf("error = %q, want not a regular file", r.err)
+			}
+		case <-time.After(200 * time.Millisecond):
+			t.Fatal("resolveTCPServerRespond blocked opening FIFO instead of checking os.Stat first")
+		}
+	})
+
+	t.Run("symlink_to_regular_file_succeeds", func(t *testing.T) {
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":5201", TCPRespond: spec, TCPRespondFile: symValid})
+		if r.err != "" || !bytes.Equal(r.l.respPayload, validBytes) {
+			t.Fatalf("err=%q payload=%q", r.err, r.l.respPayload)
+		}
+	})
+}
+
+func TestResolveTCPServerRespondTunnelWarning(t *testing.T) {
+	// On MTU 1500 with inner IPv4 (20B IP + 20B TCP + 12B TS = 52B), worst-case
+	// enabled tunnel overheads are: QinQ 4B, MPLS 8B, IPIP 44B, GTP-U 60B,
+	// GRE 66B, VXLAN 78B, GENEVE 142B.
+	// Largest R that fits in the worst case = 1500 - 52 - overhead:
+	// GENEVE 1306, VXLAN 1370, GRE 1382, GTP-U 1388, IPIP 1404, MPLS 1440, QinQ 1444.
+	t.Run("tunnel_disabled_large_r_no_warning", func(t *testing.T) {
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{
+			TCPListen: ":5201", TCPTunnel: false, TCPRespond: "64:1400",
+		})
+		if r.err != "" {
+			t.Fatalf("unexpected error: %s", r.err)
+		}
+		if len(r.logs) != 0 {
+			t.Fatalf("expected no tunnel warning when --tcp-tunnel is false, got %+v", r.logs)
+		}
+	})
+
+	t.Run("fits_every_tunnel_kind_no_warning", func(t *testing.T) {
+		// 52 + 1306 + 142 == 1500 -> fits all kinds, 0 warnings.
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{
+			TCPListen: ":5201", TCPTunnel: true, TCPRespond: "64:1306",
+		})
+		if r.err != "" {
+			t.Fatalf("unexpected error: %s", r.err)
+		}
+		if len(r.logs) != 0 {
+			t.Fatalf("expected no warning when R=1306 fits largest tunnel overhead, got %+v", r.logs)
+		}
+	})
+
+	t.Run("exceeds_geneve_only_warns_worst_case_and_max_r", func(t *testing.T) {
+		// 52 + 1350 = 1402 -> 98B headroom (< 142B GENEVE, >= 78B VXLAN).
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{
+			TCPListen: ":5201", TCPTunnel: true, TCPRespond: "64:1350",
+		})
+		if r.err != "" {
+			t.Fatalf("must warn, not fail: err=%s", r.err)
+		}
+		if len(r.logs) != 1 || r.logs[0].Level != zapcore.WarnLevel {
+			t.Fatalf("logs = %+v, want 1 warning", r.logs)
+		}
+		if !strings.Contains(r.logs[0].Message, "worst-case") {
+			t.Fatalf("warning message %q should state it uses the worst-case overhead", r.logs[0].Message)
+		}
+		ctxMap := r.logs[0].ContextMap()
+		raw := fmt.Sprint(r.logs[0].Message, ctxMap)
+		if !strings.Contains(raw, "GENEVE") || strings.Contains(raw, "VXLAN") {
+			t.Fatalf("warning %s should name GENEVE and not VXLAN", raw)
+		}
+		maxByKind, ok := ctxMap["max_resp_bytes_by_kind"].(map[string]int)
+		if !ok || len(maxByKind) != 1 || maxByKind["GENEVE"] != 1500-52-142 {
+			t.Fatalf("max_resp_bytes_by_kind = %#v, want map[GENEVE:1306]", ctxMap["max_resp_bytes_by_kind"])
+		}
+	})
+
+	t.Run("exceeds_multiple_tunnels_warns_worst_case_and_max_r_for_each", func(t *testing.T) {
+		// 52 + 1400 = 1452 -> 48B headroom: exceeds GTP-U(60), GRE(66), VXLAN(78), GENEVE(142);
+		// fits QinQ(4), MPLS(8), IPIP(44).
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{
+			TCPListen: ":5201", TCPTunnel: true, TCPRespond: "64:1400",
+		})
+		if r.err != "" {
+			t.Fatalf("must warn, not fail: err=%s", r.err)
+		}
+		if len(r.logs) != 1 || r.logs[0].Level != zapcore.WarnLevel {
+			t.Fatalf("logs = %+v, want 1 warning", r.logs)
+		}
+		if !strings.Contains(r.logs[0].Message, "worst-case") {
+			t.Fatalf("warning message %q should state it uses the worst-case overhead", r.logs[0].Message)
+		}
+		ctxMap := r.logs[0].ContextMap()
+		raw := fmt.Sprint(r.logs[0].Message, ctxMap)
+		wantMax := map[string]int{
+			"GTP-U":  1500 - 52 - 60,  // 1388
+			"GRE":    1500 - 52 - 66,  // 1382
+			"VXLAN":  1500 - 52 - 78,  // 1370
+			"GENEVE": 1500 - 52 - 142, // 1306
+		}
+		for wantKind := range wantMax {
+			if !strings.Contains(raw, wantKind) {
+				t.Errorf("warning %s missing exceeding kind %q", raw, wantKind)
+			}
+		}
+		for _, fitKind := range []string{"QinQ", "MPLS", "IPIP"} {
+			if strings.Contains(raw, fitKind) {
+				t.Errorf("warning %s named fitting kind %q", raw, fitKind)
+			}
+		}
+		maxByKind, ok := ctxMap["max_resp_bytes_by_kind"].(map[string]int)
+		if !ok || len(maxByKind) != len(wantMax) {
+			t.Fatalf("max_resp_bytes_by_kind = %#v, want %#v", ctxMap["max_resp_bytes_by_kind"], wantMax)
+		}
+		for k, wantR := range wantMax {
+			if maxByKind[k] != wantR {
+				t.Errorf("max_resp_bytes_by_kind[%q] = %d, want %d", k, maxByKind[k], wantR)
+			}
+		}
+	})
+
+	t.Run("ipv6_inner_adjusts_largest_r_by_20b", func(t *testing.T) {
+		// Inner IPv6: 40B IP + 20B TCP + 12B TS = 72B. At R=1351:
+		// VXLAN max R = 1500 - 72 - 78 = 1350 (< 1351), GENEVE max R = 1500 - 72 - 142 = 1286 (< 1351),
+		// GRE max R = 1500 - 72 - 66 = 1362 (>= 1351).
+		r := resolveListenForTest(t, noSuchLink, 1500, Config{
+			TCPListen: "[::]:5201", TCPTunnel: true, TCPRespond: "64:1351",
+		})
+		if r.err != "" {
+			t.Fatalf("must warn, not fail: err=%s", r.err)
+		}
+		if len(r.logs) != 1 || r.logs[0].Level != zapcore.WarnLevel {
+			t.Fatalf("logs = %+v, want 1 warning", r.logs)
+		}
+		maxByKind, ok := r.logs[0].ContextMap()["max_resp_bytes_by_kind"].(map[string]int)
+		if !ok || len(maxByKind) != 2 || maxByKind["VXLAN"] != 1350 || maxByKind["GENEVE"] != 1286 {
+			t.Fatalf("IPv6 max_resp_bytes_by_kind = %#v, want VXLAN=1350 GENEVE=1286", r.logs[0].ContextMap()["max_resp_bytes_by_kind"])
+		}
+	})
 }

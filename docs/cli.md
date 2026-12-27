@@ -36,7 +36,7 @@ A required option such as `--device` can be supplied through its environment var
 
 Values use the same formats and validation as CLI flags, including count/PPS suffixes and Go durations.
 Set booleans to `true` or `false`; a CLI flag such as `--recv=false` overrides an environment value of `true`.
-Explicit `--tcp-mss`, `--tcp-rto`, `--tcp-vlan-id`, `--tcp-vlan-pcp`, or `--tcp-tunnel` requires `--tcp-server`, including when supplied through `XDPERF_TCP_*`.
+Explicit `--tcp-mss`, `--tcp-rto`, `--tcp-vlan-id`, `--tcp-vlan-pcp`, `--tcp-tunnel`, `--tcp-respond`, `--tcp-close-after`, or `--tcp-respond-file` requires `--tcp-server`, including when supplied through `XDPERF_TCP_*`.
 Even explicit zero or default values are rejected without the responder.
 
 ```shell
@@ -233,15 +233,26 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 | `--tcp-server` | `false` | XDP responder; implies receive-only mode |
 | `--tcp-listen` | `:5201` | Responder address `[ip]:<port\|lo-hi>[,<port\|lo-hi>...]`; omitted IP = any IPv4, `[::]:...` = any IPv6 |
 | `--tcp-max-conns` | `262144` | Responder LRU flow-table size |
-| `--tcp-sweep-after` | `max(65*rto, 2s)` | Retire idle SYN_RCVD/LAST_ACK entries |
+| `--tcp-sweep-after` | `max(65*rto, 2s)` | Retire idle `SYN_RCVD`, `LAST_ACK`, `FIN_WAIT`, and `TIME_WAIT` entries |
 | `--tcp-ack-every` | `1` | ACK every N in-order data segments (1..255); PSH/FIN/out-of-order get immediate ACKs |
 | `--tcp-mss` | MTU-sized, 1448 IPv4 / 1428 IPv6 | Responder only: advertised MSS, minimum 64 |
 | `--tcp-rto` | `200ms` | Responder only: stale-flow retention timeout basis |
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | Responder only: 802.1Q VID and PCP; with a nonzero VID, tag replies even to untagged frames (veth/rx offload). VID 0 passes tagged frames to the kernel unless `--tcp-tunnel` is set |
 | `--tcp-tunnel` | `false` | Responder only: parse and reply inside symmetric outer tunnels (QinQ, VXLAN, GENEVE, GTP-U, stateless GRE, IPIP/SIT, single-label MPLS); asymmetric tunnels pass via `XDP_PASS` |
+| `--tcp-respond` | disabled | Responder only: single-segment response mode `Q:R` (send `R` bytes after every `Q` request bytes, `1 <= R <= min(effective_mss - 12, 2048)`, reserving 12 bytes for RFC 7323 Timestamps; supports case-insensitive `k`/`m`/`g` suffixes; requests are served one at a time; reports `responses`, `response_bytes`, `resp_too_large`, and `resp_retransmits`; use `xdperf-sink -respond` for larger responses; see below and [design_xdp_tcp.md](ja/design_xdp_tcp.md) section 12) |
+| `--tcp-close-after` | `0` | Responder only: piggyback `FIN` on the N-th sent response (`0..4294967295`; `0` = keep open until peer closes; requires `--tcp-respond`). Active-close flows stay in `TIME_WAIT` until `--tcp-sweep-after`, bounding the sustained rate before LRU eviction to about `tcp-max-conns / sweep-after` (see below) |
+| `--tcp-respond-file` | disabled | Responder only: regular file of exact `R` bytes (checked via `os.Stat` before reading) to send as the response payload (default all-zero; requires `--tcp-respond`) |
 
 The responder accepts duration without PPS and rejects `--swap-resp`,
 `--rx-device`, `--count`, and `--infinite`.
+With `--tcp-respond Q:R`, `--tcp-tunnel` warns at startup using the worst-case overhead of each enabled tunnel kind plus Timestamps, naming any kinds that exceed device MTU together with the largest `R` that fits each named kind.
+At runtime, `R` plus sent TCP options must fit the peer's SYN MSS (default 536 IPv4 / 1220 IPv6 when omitted or when a malformed-length MSS option is ignored) and the reply frame must fit device MTU; otherwise the segment is accepted as a whole without sending a response and `resp_too_large` is counted.
+Requests are served one at a time: while a response is unacknowledged, new request bytes are not accepted and resend the outstanding response carrying `ack = rcv_nxt`; when the response fits and an accepted segment crosses a `Q` boundary, only the bytes up to that boundary are accepted and acknowledged so collapsed or coalesced requests are answered one `Q` at a time on peer retransmission (roughly one peer RTO per extra single-segment request, or one `Q` per fast-retransmit/NewReno recovery episode for multi-segment streams), while clients that wait for each response (`tcpflow.go` with `response_bytes`, `xdperf-sink` request/response, `curl --http1.0`) are unaffected.
+`Q` should match the request size; when `Q` is smaller than one request segment, the rest of the segment waits for the peer's retransmission.
+Out-of-order data gets a pure duplicate ACK (except when a `FIN_WAIT` segment acks only response data and triggers a `FIN+ACK` resend); an in-order `FIN` carrying duplicate data while a response is unacknowledged answers with the response plus our `FIN`, and abnormal PAWS-reject, challenge-ACK, and `ack > snd_nxt` replies also carry the unacknowledged response or our `FIN` instead of a bare ACK whenever one is unacknowledged.
+Pure ACKs before `snd_una` are ignored, and pure ACKs at `seq >= rcv_nxt` in `ESTABLISHED` do not resend unless the unacknowledged response was sent into or withheld from a scaled window `< R` (in which case the first pure ACK opening the window to `>= R` resends it once); duplicate data, `seq < rcv_nxt` keepalives, and pure dup ACKs in `FIN_WAIT`/`LAST_ACK` resend when the scaled window is `>= R` (`resp_retransmits`).
+Counter increments are staged until the reply builds, so a failed build changes no existing flow's state and no counter except `build_errors`; see [design_xdp_tcp.md](ja/design_xdp_tcp.md) section 12.
+With `--tcp-close-after`, each completed connection leaves a `TIME_WAIT` entry until the sweeper retires it after `--tcp-sweep-after` (default `max(65*rto, 2s)` = `13s` at `--tcp-rto 200ms`, checked every `1s`), so the sustained connection rate without LRU eviction is bounded by about `tcp-max-conns / sweep-after` (at defaults, `262144 / 13s ≈ 20,165 CPS`, or `262144 / (13s + 1s) ≈ 18,725 CPS` including the `1s` sweep interval; size `--tcp-max-conns >= CPS * (sweep-after + 1s)` or lower `--tcp-sweep-after` for higher active-close CPS).
 
 Mixed mode uses `--count` as a TX worker frame limit across packets and TCP, including SYN, data, FIN, retransmissions, probes, and RST.
 RX replies, idle iterations, and build failures do not consume the budget.
@@ -552,7 +563,7 @@ The `tcp.start_dropped_*` counters distinguish late workers, busy owned slots, q
 `tcp.reason`, `tcp.load_seconds`, `tcp.drain_linger_seconds`, `tcp.started_cps`, `tcp.established_cps`, and `tcp.done_cps` match the final connection-rate log.
 CPS uses the load-period snapshot divided by `load_seconds`, excluding establishments and completions during drain.
 `mixed` contains the existing dispatch, packet/TCP TX, RX reply, and RX diagnostic counters.
-For `--tcp-server`, `tcp_server` contains its final counters, including `accepted`, `closed`, `closed_implicit`, `active`, `bytes` (received payload), and errors; the top-level packet counters and rates are zero because this mode uses a separate statistics map.
+For `--tcp-server`, `tcp_server` contains its final counters, including `accepted`, `closed`, `closed_implicit`, `active`, `bytes` (received payload), and errors; when `--tcp-respond` is set, `responses`, `response_bytes`, `resp_too_large`, and `resp_retransmits` are always emitted (including when zero), and when `--tcp-respond` is off they are omitted; the top-level packet counters and rates are zero because this mode uses a separate statistics map.
 `pacing` is included for packet-only runs with `--pps` or a plugin schedule. `late_mean_ns` and `late_max_ns` compare each packet's release in XDP with its scheduled time; delays in the driver, the NIC and on the wire are not included.
 `pacing.late_overflow` is present and true only when the sum of the delays reached its limit (a run far above the rate it can reach); `late_mean_ns` is then a lower bound.
 `pacing.stall_reactions` counts how often a stuck worker made the other workers end their calls (see [`--pps`](#--pps)). Above zero, something changed the host's XDP dispatcher during the run or a worker lost its CPU, and packets left late.
