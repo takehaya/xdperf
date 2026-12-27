@@ -256,10 +256,15 @@ func (c *Config) validateSender() error {
 		}
 	}
 
-	// parallelism and count check (only when count is specified)
-	// count は全体の投げるパケットの数
-	// parallelism は並列数
-	// なので、 count > 0 の場合は count >= parallelism である必要があります
+	// In infinite mode only packet variants have a pool. Reject an
+	// unexpected TCP-only count before comparing it to the worker count.
+	if !c.Infinite {
+		return c.validateCountParallelism()
+	}
+	return nil
+}
+
+func (c *Config) validateCountParallelism() error {
 	if c.Count > 0 && c.Count < uint64(c.Parallelism) {
 		return fmt.Errorf("count must be greater than or equal to parallelism")
 	}

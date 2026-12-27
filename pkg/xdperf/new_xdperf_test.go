@@ -249,8 +249,8 @@ func TestNewXdperfErrorsBeforeLoad(t *testing.T) {
 			want: "failed get device xdpnx0: route ip+net: no such network interface",
 		},
 		{
-			// The live-frame check runs before the plugin manager starts.
-			name: "loopback sender", cfg: Config{Sender: true, Device: "lo", PluginPath: emptyDir, PluginName: "simpleudp.go"},
+			name: "loopback sender", plugin: "vxlan.c",
+			cfg:  Config{Sender: true, Device: "lo", Count: 10, Parallelism: 1, PluginPath: builtPlugins, PluginName: "vxlan.c", PluginLanguage: "c", PluginConfig: vxlanPluginConfig()},
 			want: "device lo does not support native XDP / ndo_xdp_xmit required for live-frame TX",
 		},
 		{
@@ -407,5 +407,29 @@ func TestNewXdperfErrorAfterLoad(t *testing.T) {
 	checkInOrder(t, logs(), "calculated diff_map size", "xdperf xdp code loader initialized")
 	if after := bpfFDs(t); after != before {
 		t.Errorf("BPF file descriptors: %d before, %d after the error", before, after)
+	}
+}
+
+// Loopback cannot send live frames. Invalid bounds must fail even before
+// that probe, which may itself require BPF privileges.
+func TestNewXdperfInfiniteBeforeProbe(t *testing.T) {
+	needPlugin(t, "vxlan.c")
+	cfg := Config{
+		Sender: true, Device: "lo", Infinite: true, Parallelism: 1,
+		PluginPath: builtPlugins, PluginName: "vxlan.c", PluginLanguage: "c",
+		PluginConfig: vxlanPluginConfig(), WasmCacheDir: t.TempDir(),
+	}
+	xd, logs, err := newXdperfLogged(t, cfg)
+	if xd != nil {
+		xd.Close()
+		t.Fatal("unexpected client")
+	}
+	if err == nil || err.Error() != "--infinite requires --count to be specified (used as packet pool size)" {
+		t.Fatalf("got %v", err)
+	}
+	lines := logs()
+	checkInOrder(t, lines, "after GenerateTemplate success")
+	if slices.Contains(messages(lines), "calculated diff_map size") {
+		t.Fatal("reached BPF loading with invalid bounds")
 	}
 }

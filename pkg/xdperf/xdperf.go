@@ -148,11 +148,6 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed get device %s: %w", cfg.Device, err)
 	}
-	if cfg.Sender {
-		if err := checkLiveFrameTXSupport(dev); err != nil {
-			return nil, err
-		}
-	}
 	xd.Device, xd.RxDevice = dev, dev
 	// An explicit CPU list overrides parallelism for both map sizing and polling.
 	xd.cpus, err = numa.SelectCPUs(cfg.CPUMode, cfg.Parallelism, cfg.Device)
@@ -169,9 +164,11 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 		if err != nil {
 			return nil, err
 		}
-		// Keep the sampled grid for initialization. A second draw could
-		// produce more distinct addresses than the loaded maps can hold.
-		if err := xd.prepareMixed(xd.pluginResponse); err != nil {
+		if err := xd.prepareClient(xd.pluginResponse); err != nil {
+			return nil, err
+		}
+		// On kernels without netdev features the probe loads a BPF program.
+		if err := checkLiveFrameTXSupport(dev); err != nil {
 			return nil, err
 		}
 	}
@@ -206,6 +203,16 @@ func NewXdperf(cfg Config) (_ *Xdperf, err error) {
 	}
 
 	return xd, nil
+}
+
+// prepareClient validates run bounds as soon as the plugin determines
+// whether a packet pool is needed. Keep the sampled grid for initialization:
+// a second draw could exceed the map sizes chosen for the first.
+func (x *Xdperf) prepareClient(resp *guest.GeneratorProcessResponse) error {
+	if err := x.prepareMixed(resp); err != nil {
+		return err
+	}
+	return x.cfg.validateRunBounds(x.mixed)
 }
 
 // startPlugin starts the plugin manager and loads the plugin. Once the manager

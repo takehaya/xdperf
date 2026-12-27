@@ -530,3 +530,40 @@ func TestTCPConnectionsIgnoresDerivedBudgetErrors(t *testing.T) {
 		}
 	}
 }
+
+func TestClientRunBoundsBeforeLoad(t *testing.T) {
+	const missing = "--infinite requires --count to be specified (used as packet pool size)"
+	const forbidden = "--infinite with TCP-only variants does not accept --count"
+	variants := mixedResponse().VariablePacketTemplate.Variants
+	for _, tt := range []struct {
+		name     string
+		variants []guest.PacketVariant
+		infinite bool
+		count    uint64
+		want     string
+	}{
+		{"raw", nil, true, 0, missing},
+		{"implicit packet", variants[:1], true, 0, missing},
+		{"mixed", variants, true, 0, missing},
+		{"TCP only", variants[1:], true, 10000, forbidden},
+		{"TCP only before pool size", variants[1:], true, 1, forbidden},
+		{"small pool", variants, true, 1, "count must be greater than or equal to parallelism"},
+		{"missing packet bounds", variants, false, 0, "either --count or --duration must be specified"},
+		{"TCP only no pool", variants[1:], true, 0, ""},
+		{"mixed with pool", variants, true, 2, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			resp := mixedResponse()
+			resp.VariablePacketTemplate.Variants = tt.variants
+			if tt.variants == nil {
+				resp.TemplateType = guest.GeneratorTemplateTypeRaw
+			}
+			x := &Xdperf{cfg: mixedConfig()}
+			x.cfg.Infinite, x.cfg.Count, x.cfg.Parallelism = tt.infinite, tt.count, 2
+			err := x.prepareClient(resp)
+			if (err == nil) != (tt.want == "") || err != nil && err.Error() != tt.want {
+				t.Fatalf("before load: %v, want %q", err, tt.want)
+			}
+		})
+	}
+}

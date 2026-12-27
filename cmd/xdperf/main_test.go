@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
 	"github.com/takehaya/xdperf/pkg/logger"
 	"github.com/takehaya/xdperf/pkg/xdperf"
 	"github.com/urfave/cli"
@@ -370,5 +371,19 @@ func TestSummaryJSONArgs(t *testing.T) {
 		if err != nil || cfg.SummaryJSON != "flag.json" {
 			t.Fatalf("flag: cfg=%+v err=%v", cfg, err)
 		}
+	}
+}
+
+func TestInfiniteCountDefersPoolCheck(t *testing.T) {
+	clearConfigEnv(t)
+	if ebpf.MustPossibleCPU() < 2 {
+		t.Skip("needs two possible CPUs for the parallelism check")
+	}
+	cfg, err := parseRunArgs("--device", "lo", "--send", "--infinite", "--count", "1", "--parallelism", "2")
+	if err != nil {
+		t.Fatalf("the plugin determines whether --count is allowed: %v", err)
+	}
+	if cfg.Count != 1 || cfg.Parallelism != 2 || !cfg.Infinite {
+		t.Fatalf("lost bounds: count=%d parallelism=%d infinite=%t", cfg.Count, cfg.Parallelism, cfg.Infinite)
 	}
 }

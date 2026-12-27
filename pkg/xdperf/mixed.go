@@ -867,7 +867,9 @@ func (c *Config) validateRunBounds(mixed *mixedPlan) error {
 			if c.Count == 0 {
 				return fmt.Errorf("--infinite requires --count to be specified (used as packet pool size)")
 			}
-		} else if c.Count > 0 {
+			return c.validateCountParallelism()
+		}
+		if c.Count > 0 {
 			return fmt.Errorf("--infinite with TCP-only variants does not accept --count")
 		}
 		return nil

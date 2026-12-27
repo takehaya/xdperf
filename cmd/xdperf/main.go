@@ -414,13 +414,10 @@ func ParseArgs(ctx *cli.Context) (xdperf.Config, error) {
 		}
 	}
 
-	// Post-validation: check count >= parallelism after duration calculation
-	if c.Sender && !tcpMode && c.Count > 0 && c.Count < uint64(c.Parallelism) {
-		err := fmt.Errorf("calculated count (%d) must be greater than or equal to parallelism (%d)", c.Count, c.Parallelism)
-		if !c.CountFromDuration {
-			return xdperf.Config{}, err
-		}
-		c.DurationCountError = err
+	// Explicit counts are checked by Config, once the plugin has returned
+	// for infinite runs. Only a duration can introduce a new count here.
+	if c.CountFromDuration && c.Count > 0 && c.Count < uint64(c.Parallelism) {
+		c.DurationCountError = fmt.Errorf("calculated count (%d) must be greater than or equal to parallelism (%d)", c.Count, c.Parallelism)
 	}
 
 	// plugin config load
