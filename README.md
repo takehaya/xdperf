@@ -91,8 +91,8 @@ sudo xdperf run --device ens4 --count 100k --parallelism 10 \
 
 `--plugin tcpflow.go` opens real TCP connections entirely from XDP (SYN, data, retransmissions, FIN) against any
 TCP server, iperf3-style, without using a kernel socket on the sender. See
-[docs/ja/tcp_stream.md](docs/ja/tcp_stream.md) and the design notes in
-[docs/ja/design_xdp_tcp.md](docs/ja/design_xdp_tcp.md).
+[docs/en/tcp_stream.md](docs/en/tcp_stream.md) and the design notes in
+[docs/en/design_xdp_tcp.md](docs/en/design_xdp_tcp.md).
 
 ```bash
 # receiver: any TCP sink; xdperf-sink counts connections and bytes
@@ -135,7 +135,7 @@ sudo xdperf run --device eth0 --plugin mixed.go --count 100000 --pps 2000 \
 
 The peer must provide a TCP sink at port 5201.
 See the [sample plugin](plugins/mixed.go/README.md) and
-[Japanese mixed-traffic guide](docs/ja/mixed_variants.md) for TCP templates,
+[mixed-traffic guide](docs/en/mixed_variants.md) for TCP templates,
 tunnels, timestamps, payload patterns, per-flow parameters, RX diagnostics,
 and startup behavior. Use `tcpflow.go` for TCP-only traffic; standalone `--tcp` has been removed.
 For veth tests with several workers, set `VETH_QUEUES` when creating the pair;
@@ -169,7 +169,7 @@ sudo xdperf run --device eth0 --count 1m --show-nic-stats
 ### Metrics Export (OTLP)
 
 Export TX/RX statistics to an OpenTelemetry Collector over OTLP/gRPC, in both
-send and receive mode. See [docs/cli.md](./docs/cli.md#--otlp-endpoint----otlp-interval----otlp-insecure----otlp-attributes) for the metric list and collector setup, or the Japanese guide at [docs/ja/otlp_metrics.md](./docs/ja/otlp_metrics.md) for a full walkthrough including a Prometheus + Grafana pipeline.
+send and receive mode. See [docs/cli.md](./docs/cli.md#--otlp-endpoint----otlp-interval----otlp-insecure----otlp-attributes) for the metric list and collector setup, or the guide at [docs/en/otlp_metrics.md](./docs/en/otlp_metrics.md) for a full walkthrough including a Prometheus + Grafana pipeline.
 
 ```shell
 # Push metrics every 10s to a local collector
@@ -268,7 +268,7 @@ make packetdefs-check
 make packetdefs-test
 ```
 
-See the [generation design](docs/ja/design_c_to_go_shared_defs.md) for the
+See the [generation design](docs/en/design_c_to_go_shared_defs.md) for the
 manifest, fixed Docker environment, and ABI checks.
 
 ### Multi kernel version test

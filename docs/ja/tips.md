@@ -1,4 +1,4 @@
-# tips
+# トラブルシューティングと性能チューニング
 
 前半の性能値とログは当時の実装の検討記録であり、現在の性能を保証するものではない。
 現在の単独 TCP は [TCP ガイド](tcp_stream.md)、混合モードは [混合送信ガイド](mixed_variants.md) を参照する。
@@ -130,7 +130,7 @@ $ sudo ./out/bin/xdperf run --device=ens4 --count 10k --parallelism 15 --infinit
 ちなみに1coreあたりの性能だと3Mppsぐらいだった。
 
 ```shell
-buntu@takehaya-main:~/private/xdperf$ sudo ./out/bin/xdperf run --device=ens4 --count 1k --parallelism 1 --infinite --cfg '{"dst_port": 10001, "src_ip": "192.168.1.1", "dst_ip": "192.168.1.2", "payload_size": 1500}' --batch-size 64
+ubuntu@takehaya-main:~/private/xdperf$ sudo ./out/bin/xdperf run --device=ens4 --count 1k --parallelism 1 --infinite --cfg '{"dst_port": 10001, "src_ip": "192.168.1.1", "dst_ip": "192.168.1.2", "payload_size": 1500}' --batch-size 64
 // 略
 3,556,608 xmit/s, 10,249.85 Mbps
 3,586,404 xmit/s, 10,335.56 Mbps
@@ -251,11 +251,11 @@ sudo sed -i 's/mitigations=off/mitigations=off iommu=pt/' /etc/default/grub
 sudo update-grub
 sudo reboot
 
-# txのリングを描くと、むしろキャッシュに乗らなくなるので下げた方がいい
+# tx のリングを大きくすると、むしろキャッシュに乗らなくなるので下げた方がいい
 sudo ethtool -G enp138s0f0np0 tx 256
 ```
 
-以下に実際の結果のビフォーアフターを載せておく。なお、パケットのランダマイズとかは全然聞いてないという実装でマイクロベンチの参考として利用するのが望ましい。
+以下に実際の結果のビフォーアフターを載せておく。なお、この実装はパケットのランダム化をまったく行わないので、マイクロベンチの参考として利用するのが望ましい。
 
 ### 1core(before)
 ```shell

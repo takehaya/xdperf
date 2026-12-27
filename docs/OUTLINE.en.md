@@ -17,6 +17,7 @@ that links to the Japanese page.
 - [TCP stream transmission](docs/en/tcp_stream.md) | Open TCP connections from XDP with `tcpflow.go`, the XDP responder, repeated connections and request/response exchanges
 - [Mixing packets and TCP flows](docs/en/mixed_variants.md) | The `mixed.go` sample, writing the SDK response, TCP templates, tunnels and end conditions
 - [OTLP metrics](docs/en/otlp_metrics.md) | Sending statistics to an OpenTelemetry Collector, the metrics, and a Prometheus and Grafana pipeline | see: docs/cli.md
+- [Measuring departure times](docs/en/tx_schedule_measurement.md) | What to expect and measure, choosing a method, `bench_pacing.sh` on two hosts, checking your own schedule, ConnectX-7 results
 - [Troubleshooting and performance tuning](docs/en/tips.md) | Why packets are not sent, tuning on virtio-net and ice, NUMA, XDP attach modes, multi-queue veth
 
 ## Part 2: Design
@@ -27,6 +28,7 @@ that links to the Japanese page.
 - [TCP flow templates and encapsulation](docs/en/design_tcp_flow_template.md) | Field ownership, the patch table, matching replies, and measurements of each stage
 - [Faster mixed-mode startup](docs/en/design_mixed_startup.md) | Shortening startup, the regressions the measurements found and their fixes, final results
 - [Go definitions generated from shared C headers](docs/en/design_c_to_go_shared_defs.md) | Generating types from BTF, checking layouts, and the VXLAN plugin
+- [Departure-time scheduling](docs/en/design_tx_schedule.md) | The gap table, splitting it across workers, renewing `BPF_PROG_RUN` calls, and stalls when the XDP dispatcher is rewritten
 
 ## Part 3: Benchmarks
 

@@ -22,5 +22,5 @@ check retransmission offsets and checksums.
 The `mixed.go` configuration uses `timestamps: true`, base64 `payload_pattern`
 and `flow_variable_params`. Variable offsets start at the Ethernet frame;
 currently only inner source IP ranges are accepted. Setup adds the per-flow
-source addresses. See the [design](../../docs/ja/design_tcp_flow_template.md)
+source addresses. See the [design](../../docs/en/design_tcp_flow_template.md)
 and the shared [configuration generator and report checks](../common/py/).

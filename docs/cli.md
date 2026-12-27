@@ -105,7 +105,7 @@ SIGQUIT, and then prints one CSV row.
 Started with `&` in a script or under `nohup`, stdin is `/dev/null`, so it stops
 right after starting. Give it a stdin that stays open, such as bash's
 `exec 3> >(xdperf check timing ...)`, and close that descriptor to stop it.
-See the [measurement guide](ja/tx_schedule_measurement.md) (Japanese) for the columns.
+See the [measurement guide](en/tx_schedule_measurement.md) for the columns.
 
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
@@ -241,7 +241,7 @@ See [tcpflow.go settings](../plugins/tcpflow.go/README.md) for window, MSS, RTO,
 | `--tcp-vlan-id` / `--tcp-vlan-pcp` | `0` / `0` | Set the outer VID and the PCP for restored tags. A nonzero VID also tags replies to untagged frames (veth/RX offload). VID 0 passes tagged frames to the kernel unless `--tcp-tunnel` is set |
 | `--tcp-vlan-proto` | `802.1q` | Restore a stripped outer tag with TPID `802.1q` (0x8100) or `802.1ad` (0x88a8). Values are case-insensitive, including in `XDPERF_TCP_VLAN_PROTO`. Tags already present retain their TPID and priority. |
 | `--tcp-tunnel` | `false` | Answer the inner TCP destination in QinQ, VXLAN, GENEVE, GTP-U, GRE v0 with an optional symmetric key, IPIP/SIT or single-label MPLS. Unsupported envelopes pass to the kernel. |
-| `--tcp-respond` | disabled | Responder only: single-segment response mode `Q:R` (send `R` bytes after every `Q` request bytes, `1 <= R <= min(effective_mss - 12, 2048)`, reserving 12 bytes for RFC 7323 Timestamps; supports case-insensitive `k`/`m`/`g` suffixes; requests are served one at a time; reports `responses`, `response_bytes`, `resp_too_large`, `resp_retransmits` and `resp_wnd_suppressed`; use `xdperf-sink -respond` for larger responses; on veth (with kernel-TCP peers) or in generic mode, keep `R` no larger than the last request segment's payload (with a one-segment request, `R <= Q`); see below and [design_xdp_tcp.md](ja/design_xdp_tcp.md) section 12) |
+| `--tcp-respond` | disabled | Responder only: single-segment response mode `Q:R` (send `R` bytes after every `Q` request bytes, `1 <= R <= min(effective_mss - 12, 2048)`, reserving 12 bytes for RFC 7323 Timestamps; supports case-insensitive `k`/`m`/`g` suffixes; requests are served one at a time; reports `responses`, `response_bytes`, `resp_too_large`, `resp_retransmits` and `resp_wnd_suppressed`; use `xdperf-sink -respond` for larger responses; on veth (with kernel-TCP peers) or in generic mode, keep `R` no larger than the last request segment's payload (with a one-segment request, `R <= Q`); see below and [design_xdp_tcp.md](en/design_xdp_tcp.md) section 12) |
 | `--tcp-close-after` | `0` | Responder only: piggyback `FIN` on the N-th sent response (`0..4294967295`; `0` = keep open until peer closes; requires `--tcp-respond`). Active-close flows stay in `TIME_WAIT` until `--tcp-sweep-after`, bounding the sustained rate before LRU eviction to about `tcp-max-conns / sweep-after` (see below) |
 | `--tcp-respond-file` | disabled | Responder only: regular file of exact `R` bytes (checked via `os.Stat` before reading) to send as the response payload (default all-zero; requires `--tcp-respond`) |
 
@@ -289,7 +289,7 @@ Requests are served one at a time: while a response is unacknowledged, new reque
 `Q` should match the request size; when `Q` is smaller than one request segment, the rest of the segment waits for the peer's retransmission.
 Out-of-order data gets a pure duplicate ACK (except when a `FIN_WAIT` segment acks only response data and triggers a `FIN+ACK` resend); an in-order `FIN` carrying duplicate data while a response is unacknowledged answers with the response plus our `FIN`, and abnormal PAWS-reject, challenge-ACK, and `ack > snd_nxt` replies also carry the unacknowledged response or our `FIN` instead of a bare ACK whenever one is unacknowledged.
 Pure ACKs before `snd_una` are ignored, and pure ACKs at `seq >= rcv_nxt` in `ESTABLISHED` do not resend unless the unacknowledged response was sent into or withheld from a scaled window `< R` (in which case the first pure ACK opening the window to `>= R` resends it once); duplicate data, `seq < rcv_nxt` keepalives, and pure dup ACKs in `FIN_WAIT`/`LAST_ACK` resend when the scaled window is `>= R` (`resp_retransmits`).
-Counter increments are staged until the reply builds, so a failed build changes no existing flow's state and no counter except `build_errors`; see [design_xdp_tcp.md](ja/design_xdp_tcp.md) section 12.
+Counter increments are staged until the reply builds, so a failed build changes no existing flow's state and no counter except `build_errors`; see [design_xdp_tcp.md](en/design_xdp_tcp.md) section 12.
 The response is built in place: the frame of the segment that completes the request is grown or trimmed with `bpf_xdp_adjust_tail`, so when `R` exceeds that segment's payload the receive buffer needs tailroom for `R` minus the payload of the segment that completed the request, not `R - Q`. Physical NIC RX buffers in native XDP mode (2 KiB or page-sized) and `BPF_PROG_RUN` live frames have enough room, whereas in generic XDP mode the tailroom depends on the driver, and on veth the kernel copies cloned TCP segments from a kernel stack (`curl`, `socat`) into a buffer sized to the packet, leaving less than 64 bytes of tailroom. Growing past the available tailroom fails with `build_errors` (delivering a response only if a retransmission happens to land in a larger buffer), so a request split over several segments can fail even with `R <= Q` (for example `2k:1k` on veth when the last segment carries 600 B). On veth with kernel-TCP clients or in generic XDP mode, keep `R` no larger than the last request segment's payload (with a one-segment request, `R <= Q`), use native XDP on a physical NIC, or use `xdperf-sink -respond`.
 On veth or in generic XDP mode (including when selected by `--xdp-mode auto`), the responder warns once at startup if `R` exceeds 64 bytes.
 With `--tcp-close-after`, each completed connection leaves a `TIME_WAIT` entry until the sweeper retires it after `--tcp-sweep-after` (default `max(65*rto, 2s)` = `13s` at `--tcp-rto 200ms`, checked every `1s`), so the sustained connection rate without LRU eviction is bounded by about `tcp-max-conns / sweep-after` (at defaults, `262144 / 13s ≈ 20,165 CPS`, or `262144 / (13s + 1s) ≈ 18,725 CPS` including the `1s` sweep interval; size `--tcp-max-conns >= CPS * (sweep-after + 1s)` or lower `--tcp-sweep-after` for higher active-close CPS).
@@ -316,12 +316,12 @@ Use `--recv` to count packet replies; TCP replies are always processed.
 The CSV columns are `flow,src_port,state,tx_pkts,tx_data,tx_rtx,rx_pkts,rx_replies,bytes_acked`.
 `tx_pkts + rx_replies` counts frames handed to XDP_TX, before any downstream
 loss; `tx_data + tx_rtx` counts data segments including retransmissions.
-UDP is absent from this ledger. See the [TCP guide](ja/tcp_stream.md) for details.
+UDP is absent from this ledger. See the [TCP guide](en/tcp_stream.md) for details.
 
-See the [mixed-traffic guide](ja/mixed_variants.md) for `base_packet`,
+See the [mixed-traffic guide](en/mixed_variants.md) for `base_packet`,
 encapsulation, timestamps, payload patterns, and per-flow variable parameters.
 It also describes deferred BPF loading and startup costs.
-The [RX diagnostic table](ja/tcp_stream.md#混合モードの-rx-診断) explains the
+The [RX diagnostic table](en/tcp_stream.md#rx-diagnostics-in-mixed-mode) explains the
 `rx_parse_failed`, `rx_port_outside`, `rx_tuple_mismatch`, `rx_neighbor`,
 `rx_other`, and `rx_invalid_tcp` counters; these are classifications, not a
 measurement of lost replies.
@@ -411,7 +411,7 @@ Another process that stays in `bpf_prog_run` for long, such as a second schedule
 Do not change XDP programs or start other XDPerf runs beside a scheduled run when its spacing matters, and check `pacing.late_max_ns` afterwards.
 A run starts about 100 ms after setup, which leaves time to enter `bpf_prog_run`.
 For bursts, Poisson arrivals or other patterns, let the plugin return a schedule; see [Departure times](../plugins/README.md#departure-times).
-To check the actual spacing, see the [measurement guide](ja/tx_schedule_measurement.md) (Japanese).
+To check the actual spacing, see the [measurement guide](en/tx_schedule_measurement.md).
 Runs with TCP flow variants still send in batches: there, `--pps` limits TX iterations.
 
 **Note:** Sets containing packets require `--count` or `--duration` with `--pps`.

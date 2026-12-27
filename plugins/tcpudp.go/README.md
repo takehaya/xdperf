@@ -64,4 +64,4 @@ Use `--duration` with `--pps` for a timed run, or `--infinite --count N` to use 
 
 This plugin supplies both variant types from Wasm.
 Standalone `--tcp` has been removed; use `tcpflow.go` for TCP-only traffic.
-See the [variant guide](../../docs/ja/mixed_variants.md) for SDK details.
+See the [variant guide](../../docs/en/mixed_variants.md) for SDK details.

@@ -15,6 +15,7 @@ Part、章、項目は docs/OUTLINE.en.md と同じ順に並べ、同じ位置�
 - [TCP ストリームの送信](docs/ja/tcp_stream.md) | `tcpflow.go` で XDP から TCP 接続を確立する手順、XDP レスポンダ、接続の繰り返し、往復通信
 - [パケットと TCP フローの混合送信](docs/ja/mixed_variants.md) | `mixed.go` のサンプル、SDK での応答の記述方法、TCP のひな型、トンネル、終了条件
 - [OTLP によるメトリクスの送信](docs/ja/otlp_metrics.md) | 統計情報を OpenTelemetry Collector に送るための設定、メトリクスの一覧、Prometheus と Grafana への接続
+- [送信時刻の測定](docs/ja/tx_schedule_measurement.md) | 期待する結果と見る値、測定方法の選び方、2 台での `bench_pacing.sh`、自作スケジュールの確認、ConnectX-7 での測定例
 - [トラブルシューティングと性能チューニング](docs/ja/tips.md) | パケットが送信されない原因、virtio-net と ice での調整、NUMA、XDP のアタッチモード、veth のマルチキュー
 
 ## Part 2: 設計
@@ -25,6 +26,7 @@ Part、章、項目は docs/OUTLINE.en.md と同じ順に並べ、同じ位置�
 - [TCP フローのひな型とカプセル化](docs/ja/design_tcp_flow_template.md) | フィールドの所有権、修正表、受信側での照合、段階ごとの測定記録
 - [混合モードの起動時間の短縮](docs/ja/design_mixed_startup.md) | 起動時間を短縮するための設計、測定で判明した性能の回帰とその修正、最終結果
 - [C の共有ヘッダからの Go 定義の生成](docs/ja/design_c_to_go_shared_defs.md) | BTF からの型生成、レイアウトの照合、VXLAN プラグインへの適用
+- [送信時刻のスケジュールの設計](docs/ja/design_tx_schedule.md) | 送信間隔の表、worker への分配、`BPF_PROG_RUN` の呼び直し、XDP dispatcher の書き換えによる停止への対策
 
 ## Part 3: ベンチマーク
 

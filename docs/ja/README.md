@@ -80,6 +80,7 @@ sudo xdperf run --device eth0 --send=false --recv
 - [TCP ストリームの送信](tcp_stream.md)
 - [パケットと TCP フローの混合送信](mixed_variants.md)
 - [OTLP によるメトリクスの送信](otlp_metrics.md)
+- [送信時刻の測定](tx_schedule_measurement.md)
 - [トラブルシューティングと性能チューニング](tips.md)
 
 ### 設計
@@ -90,6 +91,7 @@ sudo xdperf run --device eth0 --send=false --recv
 - [TCP フローのひな型とカプセル化](design_tcp_flow_template.md)
 - [混合モードの起動時間の短縮](design_mixed_startup.md)
 - [C の共有ヘッダからの Go 定義の生成](design_c_to_go_shared_defs.md)
+- [送信時刻のスケジュールの設計](design_tx_schedule.md)
 
 ### ベンチマーク
 

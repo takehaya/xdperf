@@ -26,5 +26,5 @@ plugin's configuration name for the SDK's `tcp_flow.encapsulation`.
 `TestTCPEncapBPF` covers GENEVE, nested VXLAN, the 256-byte limit and transmit
 updates for IPIP/GRE/SRv6/GTP-U/MPLS. Linux interoperability for those other
 tunnels and asymmetric replies is covered by [tcp-tunnels](../tcp-tunnels/README.md).
-See the [mixed variants guide](../../docs/ja/mixed_variants.md) for supported
+See the [mixed variants guide](../../docs/en/mixed_variants.md) for supported
 formats and limits. Configuration and report checks live in [common/py](../common/py/).

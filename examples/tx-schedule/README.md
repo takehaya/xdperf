@@ -14,7 +14,7 @@ Every case also expects all packets to arrive.
 The limits are loose, and maxima are not checked, because a shared machine can
 stall for milliseconds. Timestamps come from software, so the numbers say
 nothing about precision. For that, use two hosts with a real NIC: see the
-[measurement guide](../../docs/ja/tx_schedule_measurement.md) (Japanese).
+[measurement guide](../../docs/en/tx_schedule_measurement.md).
 
 ## Run
 

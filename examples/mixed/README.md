@@ -26,7 +26,7 @@ The checks also cover CSV flow order and completion, TCP packet accounting,
 zero receive/dispatch errors, positive drain opportunities, a TCP opportunity
 share within 0.03 of 0.25, and the actual TCP TX ratio within `1e-6`.
 The opportunity share describes scheduling iterations, rather than a packet
-or byte ratio. See the [mixed variants guide](../../docs/ja/mixed_variants.md).
+or byte ratio. See the [mixed variants guide](../../docs/en/mixed_variants.md).
 
 The scenario uses [shared lifecycle helpers](../common/tcp_plugin_scenario.sh)
 and standard-library Python CLIs in [common/py](../common/py/).

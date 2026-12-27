@@ -79,6 +79,7 @@ To write a plugin, see the [plugin development guide](../../plugins/README.md).
 - [TCP stream transmission](tcp_stream.md)
 - [Mixing packets and TCP flows](mixed_variants.md)
 - [OTLP metrics](otlp_metrics.md)
+- [Measuring departure times](tx_schedule_measurement.md)
 - [Troubleshooting and performance tuning](tips.md)
 
 ### Design
@@ -89,6 +90,7 @@ To write a plugin, see the [plugin development guide](../../plugins/README.md).
 - [TCP flow templates and encapsulation](design_tcp_flow_template.md)
 - [Faster mixed-mode startup](design_mixed_startup.md)
 - [Go definitions generated from shared C headers](design_c_to_go_shared_defs.md)
+- [Departure-time scheduling](design_tx_schedule.md)
 
 ### Benchmarks
 

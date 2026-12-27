@@ -9,7 +9,7 @@ that counts connections and bytes (normal kernel stack), and
 `xdperf run --tcp-server`, the XDP responder that answers SYN / data / FIN
 from XDP without a socket either. The `linux*` cases go the other way: a
 kernel TCP client (`socat`) streams into the XDP responder.
-Design notes: [docs/ja/design_xdp_tcp.md](../../docs/ja/design_xdp_tcp.md).
+Design notes: [docs/en/design_xdp_tcp.md](../../docs/en/design_xdp_tcp.md).
 
 ## Topology
 

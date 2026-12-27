@@ -74,7 +74,7 @@ selection depends on the sending CPU modulo the peer RX queue count, so
 choose CPU IDs as well as enough queues to avoid collisions. XDPerf warns
 when workers exceed its own veth’s active RX queue count, used as an estimate
 for the peer; it does not inspect the peer across namespaces.
-See the [veth tuning notes](../docs/ja/tips.md) for `ethtool -L` and active
+See the [veth tuning notes](../docs/en/tips.md) for `ethtool -L` and active
 versus allocated queue counts.
 
 ## How it works
