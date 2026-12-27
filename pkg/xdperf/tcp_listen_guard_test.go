@@ -279,17 +279,31 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 			linuxTCPFinWait1, linuxTCPFinWait2, linuxTCPClosing, linuxTCPLastAck,
 		}
 		for _, st := range closingStates {
+			// Unowned (inode 0 after close()) closing sockets only warn.
 			rep := checkTCPListenHostState(l, nil, []procTCPSocket{
 				{localIP: net.IPv4(192, 0, 2, 1), localPort: 5201, state: st, inode: 0},
 			}, ephLo, ephHi)
 			if len(rep.openPorts) != 0 || !reflect.DeepEqual(rep.closingPorts, []uint16{5201}) {
-				t.Errorf("closing state %#02x should warn without blocking: %+v", st, rep)
+				t.Errorf("unowned closing state %#02x should warn without blocking: %+v", st, rep)
 			}
 			warn := tcpListenHostClosingWarning(l, "eth0", rep.closingPorts)
 			for _, want := range []string{"5201", "closing host TCP socket(s)", "192.0.2.1"} {
 				if !strings.Contains(warn, want) {
 					t.Errorf("closing warning %q missing %q", warn, want)
 				}
+			}
+
+			// Owned (inode != 0, e.g. half-closed after shutdown(SHUT_WR)) closing sockets block startup.
+			repOwned := checkTCPListenHostState(l, nil, []procTCPSocket{
+				{localIP: net.IPv4(192, 0, 2, 1), localPort: 5201, state: st, inode: 4242},
+			}, ephLo, ephHi)
+			if !reflect.DeepEqual(repOwned.openPorts, []uint16{5201}) || len(repOwned.closingPorts) != 0 ||
+				!reflect.DeepEqual(repOwned.openPortInodes[5201], []uint64{4242}) {
+				t.Errorf("owned closing state %#02x should block startup: %+v", st, repOwned)
+			}
+			errOwned := tcpListenHostOpenError(l, "eth0", repOwned, map[uint64][]string{4242: {"socat"}})
+			if errOwned == nil || !strings.Contains(errOwned.Error(), "5201 (socat)") {
+				t.Errorf("owned closing state %#02x error = %v, want 5201 (socat)", st, errOwned)
 			}
 		}
 
@@ -415,7 +429,7 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 		msg := err.Error()
 		for _, want := range []string{
 			"22 (sshd), 45120 (curl)",
-			"--tcp-listen :1-21,23-45119,45121-65535",
+			"--tcp-listen :1-21,23-32767,61000-65535",
 			"Port(s) 45120 are inside the host ephemeral port range 32768-60999 (outgoing host connections)",
 			"which --tcp-listen overlaps",
 			"exclude 32768-60999 from --tcp-listen",
@@ -425,6 +439,41 @@ func TestCheckTCPListenHostGuardPure(t *testing.T) {
 			if !strings.Contains(msg, want) {
 				t.Errorf("ephemeral conflict error %q missing %q", msg, want)
 			}
+		}
+		if strings.Contains(msg, "45119") || strings.Contains(msg, "45121") {
+			t.Errorf("ephemeral conflict example kept ephemeral ports: %q", msg)
+		}
+
+		// Pasting the printed example must neither fail on a later outgoing
+		// ephemeral connection nor overlap ip_local_port_range.
+		pasted := mustTestListen(t, ":1-21,23-32767,61000-65535")
+		repPasted := checkTCPListenHostState(pasted, devV4, []procTCPSocket{
+			{localIP: net.IPv4(192, 0, 2, 1), localPort: 22, state: linuxTCPEstablished, inode: 10},
+			{localIP: net.IPv4(192, 0, 2, 1), localPort: 50123, state: linuxTCPEstablished, inode: 21},
+		}, ephLo, ephHi)
+		if len(repPasted.openPorts) != 0 || repPasted.ephemeralOverlap != 0 {
+			t.Fatalf("pasted example still conflicted or overlapped ephemeral range: %+v", repPasted)
+		}
+
+		// Listen range wholly inside ip_local_port_range becomes empty once the
+		// ephemeral range is excluded, and ephemeralHi=65535 does not wrap uint16.
+		lInside := mustTestListen(t, ":40000-50000")
+		repInside := checkTCPListenHostState(lInside, devV4, []procTCPSocket{
+			{localIP: net.IPv4(192, 0, 2, 1), localPort: 45120, state: linuxTCPEstablished, inode: 20},
+		}, ephLo, ephHi)
+		errInside := tcpListenHostOpenError(lInside, "eth0", repInside, nil)
+		if errInside == nil || strings.Contains(errInside.Error(), "for example") ||
+			!strings.Contains(errInside.Error(), "Removing port(s) 45120 and ephemeral range 32768-60999 leaves --tcp-listen empty") {
+			t.Fatalf("wholly-ephemeral error = %v", errInside)
+		}
+
+		repHi65535 := checkTCPListenHostState(l, devV4, []procTCPSocket{
+			{localIP: net.IPv4(192, 0, 2, 1), localPort: 22, state: linuxTCPEstablished, inode: 10},
+			{localIP: net.IPv4(192, 0, 2, 1), localPort: 50000, state: linuxTCPEstablished, inode: 20},
+		}, 32768, 65535)
+		errHi65535 := tcpListenHostOpenError(l, "eth0", repHi65535, nil)
+		if errHi65535 == nil || !strings.Contains(errHi65535.Error(), "--tcp-listen :1-21,23-32767") {
+			t.Fatalf("ephemeralHi=65535 error = %v, want :1-21,23-32767", errHi65535)
 		}
 	})
 }
@@ -444,26 +493,46 @@ func TestGuardStackedLinksFakeLinkTable(t *testing.T) {
 	// Unrelated / excluded interfaces:
 	//   mgmt0 (idx 20, master brmgmt 21) + mgmt0.5 (vlan 5, idx 22, parent 20)
 	//   eth1  (idx 11, master br0 4) — sibling slave port on br0, not an upper of eth0
-	//   vethc (idx 12, parent 2)     — container veth whose cross-netns peer has ifindex 2
-	eth0 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 2, Name: "eth0", MasterIndex: 3}}
-	bond0 := &netlink.Bond{LinkAttrs: netlink.LinkAttrs{Index: 3, Name: "bond0", MasterIndex: 4}}
-	br0 := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Index: 4, Name: "br0"}}
-	eth0V10 := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 5, Name: "eth0.10", ParentIndex: 2, MasterIndex: 9}, VlanId: 10}
-	qinq := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 6, Name: "eth0.10.200", ParentIndex: 5}, VlanId: 200}
-	bondV30 := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 7, Name: "bond0.30", ParentIndex: 3}, VlanId: 30}
-	mv0 := &netlink.Macvlan{LinkAttrs: netlink.LinkAttrs{Index: 8, Name: "mv0", ParentIndex: 4}}
-	br10 := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Index: 9, Name: "br10"}}
-	iv0 := &netlink.IPVlan{LinkAttrs: netlink.LinkAttrs{Index: 10, Name: "iv0", ParentIndex: 2}}
+	//   vethc (idx 12, parent 2)     — same-netns veth whose peer has ifindex 2
+	//   net1  (idx 13, parent 2, NetNsID 0) — moved macvlan whose lower link in another netns has ifindex 2
+	//   nk0   (idx 14, parent 2, NetNsID 1) — netkit whose peer in another netns has ifindex 2
+	//   mvlan (idx 15, parent 4, NetNsID 0) — moved VLAN whose lower link in another netns has ifindex 4
+	sameNSAttrs := func(idx int, name string, parent, master int) netlink.LinkAttrs {
+		la := netlink.NewLinkAttrs()
+		la.Index = idx
+		la.Name = name
+		la.ParentIndex = parent
+		la.MasterIndex = master
+		return la
+	}
+	crossNSAttrs := func(idx int, name string, parent, nsID int) netlink.LinkAttrs {
+		la := sameNSAttrs(idx, name, parent, 0)
+		la.NetNsID = nsID
+		return la
+	}
 
-	eth1 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 11, Name: "eth1", MasterIndex: 4}}
-	vethc := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Index: 12, Name: "vethc", ParentIndex: 2}}
-	mgmt0 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 20, Name: "mgmt0", MasterIndex: 21}}
-	brmgmt := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Index: 21, Name: "brmgmt"}}
-	mgmtV5 := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 22, Name: "mgmt0.5", ParentIndex: 20}, VlanId: 5}
+	eth0 := &netlink.Dummy{LinkAttrs: sameNSAttrs(2, "eth0", 0, 3)}
+	bond0 := &netlink.Bond{LinkAttrs: sameNSAttrs(3, "bond0", 0, 4)}
+	br0 := &netlink.Bridge{LinkAttrs: sameNSAttrs(4, "br0", 0, 0)}
+	eth0V10 := &netlink.Vlan{LinkAttrs: sameNSAttrs(5, "eth0.10", 2, 9), VlanId: 10}
+	qinq := &netlink.Vlan{LinkAttrs: sameNSAttrs(6, "eth0.10.200", 5, 0), VlanId: 200}
+	bondV30 := &netlink.Vlan{LinkAttrs: sameNSAttrs(7, "bond0.30", 3, 0), VlanId: 30}
+	mv0 := &netlink.Macvlan{LinkAttrs: sameNSAttrs(8, "mv0", 4, 0)}
+	br10 := &netlink.Bridge{LinkAttrs: sameNSAttrs(9, "br10", 0, 0)}
+	iv0 := &netlink.IPVlan{LinkAttrs: sameNSAttrs(10, "iv0", 2, 0)}
+
+	eth1 := &netlink.Dummy{LinkAttrs: sameNSAttrs(11, "eth1", 0, 4)}
+	vethc := &netlink.Veth{LinkAttrs: sameNSAttrs(12, "vethc", 2, 0)}
+	net1 := &netlink.Macvlan{LinkAttrs: crossNSAttrs(13, "net1", 2, 0)}
+	nk0 := &netlink.Netkit{LinkAttrs: crossNSAttrs(14, "nk0", 2, 1)}
+	mvlan := &netlink.Vlan{LinkAttrs: crossNSAttrs(15, "mvlan", 4, 0), VlanId: 10}
+	mgmt0 := &netlink.Dummy{LinkAttrs: sameNSAttrs(20, "mgmt0", 0, 21)}
+	brmgmt := &netlink.Bridge{LinkAttrs: sameNSAttrs(21, "brmgmt", 0, 0)}
+	mgmtV5 := &netlink.Vlan{LinkAttrs: sameNSAttrs(22, "mgmt0.5", 20, 0), VlanId: 5}
 
 	links := []netlink.Link{
 		eth0, bond0, br0, eth0V10, qinq, bondV30, mv0, br10, iv0,
-		eth1, vethc, mgmt0, brmgmt, mgmtV5,
+		eth1, vethc, net1, nk0, mvlan, mgmt0, brmgmt, mgmtV5,
 	}
 	stackedAddrs := map[string]net.IP{
 		"eth0":        net.IPv4(192, 0, 2, 1),
@@ -479,6 +548,9 @@ func TestGuardStackedLinksFakeLinkTable(t *testing.T) {
 	unrelatedAddrs := map[string]net.IP{
 		"eth1":    net.IPv4(10, 255, 1, 1),
 		"vethc":   net.IPv4(10, 255, 2, 1),
+		"net1":    net.IPv4(10, 255, 3, 1),
+		"nk0":     net.IPv4(10, 255, 4, 1),
+		"mvlan":   net.IPv4(10, 255, 6, 1),
 		"mgmt0":   net.IPv4(10, 255, 0, 10),
 		"brmgmt":  net.IPv4(10, 255, 0, 11),
 		"mgmt0.5": net.IPv4(10, 255, 5, 10),
@@ -545,7 +617,14 @@ func TestGuardStackedLinksFakeLinkTable(t *testing.T) {
 
 func TestGuardWarnsWhenInputsCannotBeRead(t *testing.T) {
 	l := mustTestListen(t, ":5201")
-	eth0 := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 2, Name: "eth0"}}
+	eth0Attrs := netlink.NewLinkAttrs()
+	eth0Attrs.Index = 2
+	eth0Attrs.Name = "eth0"
+	eth0 := &netlink.Dummy{LinkAttrs: eth0Attrs}
+	unreadableTCP6Path := filepath.Join(t.TempDir(), "tcp6-dir")
+	if err := os.Mkdir(unreadableTCP6Path, 0700); err != nil {
+		t.Fatal(err)
+	}
 
 	baseEnv := func() tcpListenGuardEnv {
 		return tcpListenGuardEnv{
@@ -574,10 +653,19 @@ func TestGuardWarnsWhenInputsCannotBeRead(t *testing.T) {
 			wantMsg: "could not read /proc/net/tcp",
 		},
 		{
-			name: "missing_proc_net_tcp6",
+			name: "missing_proc_net_tcp6_ipv6_disabled_no_warning",
 			mutate: func(e *tcpListenGuardEnv) {
 				e.readTCP6 = func() ([]procTCPSocket, error) {
 					return readOneProcNetTCP("/nonexistent/thread-self/net/tcp6", "/nonexistent/proc/net/tcp6", true)
+				}
+			},
+			wantMsg: "",
+		},
+		{
+			name: "unreadable_existing_proc_net_tcp6_warns",
+			mutate: func(e *tcpListenGuardEnv) {
+				e.readTCP6 = func() ([]procTCPSocket, error) {
+					return readOneProcNetTCP("/nonexistent/thread-self/net/tcp6", unreadableTCP6Path, true)
 				}
 			},
 			wantMsg: "could not read /proc/net/tcp6",
@@ -634,6 +722,12 @@ func TestGuardWarnsWhenInputsCannotBeRead(t *testing.T) {
 				t.Fatalf("expected warning rather than fatal error, got %v", err)
 			}
 			entries := logs.AllUntimed()
+			if tc.wantMsg == "" {
+				if len(entries) != 0 {
+					t.Fatalf("logs = %+v, want no warnings", entries)
+				}
+				return
+			}
 			if len(entries) != 1 || !strings.Contains(entries[0].Message, tc.wantMsg) {
 				t.Fatalf("logs = %+v, want 1 warning containing %q", entries, tc.wantMsg)
 			}

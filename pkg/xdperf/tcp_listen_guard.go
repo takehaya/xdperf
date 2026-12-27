@@ -58,12 +58,13 @@ type tcpListenHostCheck struct {
 	ephemeralHi      uint16
 }
 
-// Live states (including CLOSE_WAIT, where the local process still owns the
-// socket, and SYN_RECV / NEW_SYN_RECV handshakes) block startup because
-// xdp_rx_tcp_server would cut them with a stray RST via XDP_TX. Post-close
-// teardown states (FIN_WAIT1, FIN_WAIT2, CLOSING, LAST_ACK) have no owning
-// process once closed and clear on final FIN/ACK or tcp_fin_timeout (~60s), so
-// they warn instead of blocking lab reruns; CLOSE and TIME_WAIT are ignored.
+// Live states (including CLOSE_WAIT and SYN_RECV / NEW_SYN_RECV handshakes)
+// and owned sockets in closing states (inode != 0, such as a half-closed
+// FIN_WAIT1 or FIN_WAIT2 after shutdown(SHUT_WR) that still receives data)
+// block startup because xdp_rx_tcp_server would cut them with a stray RST via
+// XDP_TX. Unowned sockets in closing states (FIN_WAIT1, FIN_WAIT2, CLOSING,
+// LAST_ACK with inode 0 after close()) only warn so orphan teardown sockets do
+// not block lab reruns; CLOSE and TIME_WAIT are ignored.
 func isLinuxTCPLiveState(st uint8) bool {
 	return st == linuxTCPEstablished || st == linuxTCPSynSent ||
 		st == linuxTCPSynRecv || st == linuxTCPCloseWait || st == linuxTCPNewSynRecv
@@ -189,6 +190,10 @@ func listenSocketMatchesTargetAddr(l *tcpListen, deviceIPs []net.IP, s procTCPSo
 	return socketMatchesTargetAddr(l, deviceIPs, s.localIP)
 }
 
+func blocksTCPListenStartup(s procTCPSocket) bool {
+	return isLinuxTCPLiveState(s.state) || (isLinuxTCPClosingState(s.state) && s.inode != 0)
+}
+
 // checkTCPListenHostState compares l against parsed host TCP sockets and the
 // ephemeral port range [ephLo, ephHi] without touching /proc or netlink.
 func checkTCPListenHostState(l *tcpListen, deviceIPs []net.IP, sockets []procTCPSocket, ephLo, ephHi uint16) tcpListenHostCheck {
@@ -197,10 +202,17 @@ func checkTCPListenHostState(l *tcpListen, deviceIPs []net.IP, sockets []procTCP
 		if !hasTCPListenPort(&l.ports, s.localPort) {
 			continue
 		}
+		if s.state == linuxTCPListen {
+			if listenSocketMatchesTargetAddr(l, deviceIPs, s) {
+				res.listenPorts = append(res.listenPorts, s.localPort)
+			}
+			continue
+		}
+		if !socketMatchesTargetAddr(l, deviceIPs, s.localIP) {
+			continue
+		}
 		switch {
-		case s.state == linuxTCPListen && listenSocketMatchesTargetAddr(l, deviceIPs, s):
-			res.listenPorts = append(res.listenPorts, s.localPort)
-		case isLinuxTCPLiveState(s.state) && socketMatchesTargetAddr(l, deviceIPs, s.localIP):
+		case blocksTCPListenStartup(s):
 			res.openPorts = append(res.openPorts, s.localPort)
 			if s.inode != 0 {
 				if res.openPortInodes == nil {
@@ -208,7 +220,7 @@ func checkTCPListenHostState(l *tcpListen, deviceIPs []net.IP, sockets []procTCP
 				}
 				res.openPortInodes[s.localPort] = append(res.openPortInodes[s.localPort], s.inode)
 			}
-		case isLinuxTCPClosingState(s.state) && socketMatchesTargetAddr(l, deviceIPs, s.localIP):
+		case isLinuxTCPClosingState(s.state):
 			res.closingPorts = append(res.closingPorts, s.localPort)
 		}
 	}
@@ -256,11 +268,17 @@ func collectBitmapPortRanges(bm *[2048]uint32, limit int) ([]string, int) {
 }
 
 // suggestTCPListenExcluding derives a --tcp-listen argument from l minus
-// excludePorts and returns the total remaining range count (0 when empty).
-func suggestTCPListenExcluding(l *tcpListen, excludePorts []uint16) (string, int) {
+// excludePorts and, when clearLo > 0 && clearLo <= clearHi, minus
+// [clearLo, clearHi]. It returns the total remaining range count (0 when empty).
+func suggestTCPListenExcluding(l *tcpListen, excludePorts []uint16, clearLo, clearHi uint16) (string, int) {
 	bm := l.ports
 	for _, p := range excludePorts {
 		bm[p>>5] &^= 1 << (p & 31)
+	}
+	if clearLo > 0 && clearLo <= clearHi {
+		for p := uint32(clearLo); p <= uint32(clearHi); p++ {
+			bm[p>>5] &^= 1 << (p & 31)
+		}
 	}
 	ranges, total := collectBitmapPortRanges(&bm, maxSuggestedListenRanges)
 	if len(ranges) == 0 {
@@ -295,6 +313,19 @@ func formatGuardPorts(ports []uint16, portInodes map[uint16][]uint64, inodeProcs
 	return strings.Join(parts, ", ")
 }
 
+func ephemeralPortsInSlice(ports []uint16, lo, hi uint16) []uint16 {
+	if lo == 0 || lo > hi {
+		return nil
+	}
+	var out []uint16
+	for _, p := range ports {
+		if p >= lo && p <= hi {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func tcpListenHostOpenError(l *tcpListen, devName string, rep tcpListenHostCheck, inodeProcs map[uint64][]string) error {
 	if len(rep.openPorts) == 0 {
 		return nil
@@ -304,25 +335,29 @@ func tcpListenHostOpenError(l *tcpListen, devName string, rep tcpListenHostCheck
 		target = devName
 	}
 	plainPorts := formatGuardPorts(rep.openPorts, nil, nil)
-	example, numRanges := suggestTCPListenExcluding(l, rep.openPorts)
+	ephPorts := ephemeralPortsInSlice(rep.openPorts, rep.ephemeralLo, rep.ephemeralHi)
+
+	var clearLo, clearHi uint16
+	excluded := fmt.Sprintf("port(s) %s", plainPorts)
+	excludeTarget := "the port(s)"
+	if len(ephPorts) > 0 {
+		clearLo, clearHi = rep.ephemeralLo, rep.ephemeralHi
+		excluded = fmt.Sprintf("port(s) %s and ephemeral range %d-%d", plainPorts, clearLo, clearHi)
+		excludeTarget = fmt.Sprintf("the port(s) and %d-%d", clearLo, clearHi)
+	}
+	example, numRanges := suggestTCPListenExcluding(l, rep.openPorts, clearLo, clearHi)
 
 	var remedy string
 	switch {
 	case numRanges == 0:
-		remedy = fmt.Sprintf("Removing port(s) %s leaves --tcp-listen empty; choose unused port(s) or a dedicated listen address", plainPorts)
+		remedy = fmt.Sprintf("Removing %s leaves --tcp-listen empty; choose unused port(s) or a dedicated listen address", excluded)
 	case example == "":
-		remedy = fmt.Sprintf("Excluding port(s) %s splits --tcp-listen into %d ranges (too long to print); remove those port(s) from --tcp-listen",
-			plainPorts, numRanges)
+		remedy = fmt.Sprintf("Excluding %s splits --tcp-listen into %d ranges (too long to print); remove those port(s) from --tcp-listen",
+			excluded, numRanges)
 	default:
-		remedy = fmt.Sprintf("Exclude the port(s) from --tcp-listen (for example --tcp-listen %s)", example)
+		remedy = fmt.Sprintf("Exclude %s from --tcp-listen (for example --tcp-listen %s)", excludeTarget, example)
 	}
 
-	var ephPorts []uint16
-	for _, p := range rep.openPorts {
-		if rep.ephemeralLo > 0 && p >= rep.ephemeralLo && p <= rep.ephemeralHi {
-			ephPorts = append(ephPorts, p)
-		}
-	}
 	if len(ephPorts) > 0 {
 		remedy += fmt.Sprintf(". Port(s) %s are inside the host ephemeral port range %d-%d (outgoing host connections), "+
 			"which --tcp-listen overlaps; exclude %d-%d from --tcp-listen, use a dedicated listen address, "+
@@ -456,9 +491,10 @@ func readOneProcNetTCP(primary, fallback string, ipv6 bool) ([]procTCPSocket, er
 }
 
 // stackedDeviceLinks returns root, its MasterIndex chain (bridge, bond, team),
-// and every non-veth link whose ParentIndex is root or any reached link (VLANs
-// of any VID, QinQ, macvlan, ipvlan), recursively. Veth sets ParentIndex to its
-// peer's ifindex (possibly in another netns), not a lower device.
+// and every same-netns non-veth link whose ParentIndex is root or any reached
+// link (VLANs of any VID, QinQ, macvlan, ipvlan), recursively. Veth sets
+// ParentIndex to its peer's ifindex, and links whose lower device lives in
+// another netns (such as a moved macvlan/VLAN or netkit) carry NetNsID >= 0.
 func stackedDeviceLinks(root netlink.Link, links []netlink.Link) []netlink.Link {
 	if root == nil {
 		return nil
@@ -470,7 +506,7 @@ func stackedDeviceLinks(root netlink.Link, links []netlink.Link) []netlink.Link 
 		if a.Index > 0 {
 			byIdx[a.Index] = l
 		}
-		if a.ParentIndex > 0 && !isVeth(l) {
+		if a.ParentIndex > 0 && a.NetNsID < 0 && !isVeth(l) {
 			children[a.ParentIndex] = append(children[a.ParentIndex], l)
 		}
 	}
@@ -596,7 +632,9 @@ func (x *Xdperf) guardTCPListenHostWith(l *tcpListen, env tcpListenGuardEnv) err
 		x.Logger.Warn("could not read /proc/net/tcp; host IPv4 TCP socket check skipped", zap.Error(err))
 	}
 	s6, err := env.readTCP6()
-	if err != nil {
+	// /proc/net/tcp6 is absent when IPv6 is disabled (ipv6.disable=1), in which
+	// case there are no IPv6 or dual-stack sockets to miss.
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		x.Logger.Warn("could not read /proc/net/tcp6; host IPv6 TCP socket check skipped", zap.Error(err))
 	}
 	var deviceIPs []net.IP
