@@ -551,8 +551,10 @@ type mixedGrid struct {
 }
 
 // balanceGridFlows reserves the 1D flows before sharing the rest between
-// grids. When the flow cap shrinks a grid, its freed ports cost one flow
-// each in a repeating 1D group. Recheck the cap after each hand-off.
+// grids. Keep each grid's port share as its ceiling because an extra port
+// costs one flow per address and could force another grid to shrink further.
+// Only repeating 1D groups can take ports freed by the flow cap. Each port
+// costs them one flow, so recheck the cap after each hand-off.
 func balanceGridFlows(groups []mixedGroup, alloc []int, grids []mixedGrid, num2D, capacity int) error {
 	for i := range grids {
 		grids[i].wantPorts = uint32(alloc[i])
