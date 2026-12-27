@@ -2515,7 +2515,7 @@ func TestTcpServerRespondSingleSegmentAndLoss(t *testing.T) {
 		{"v6_odd_137", true, 137},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			objs := loadTCPObjs(t)
+			objs := sharedTCPServerObjs(t)
 			want := deterministicPayload(tc.rLen)
 			setupServerRespond(t, objs, tc.v6, false, 300, want, 0)
 			iss := handshake(t, objs, tc.v6)
@@ -2574,7 +2574,7 @@ func TestTcpServerRespondSingleSegmentAndLoss(t *testing.T) {
 	}
 
 	t.Run("vxlan ipv6 LCO with odd response payload", func(t *testing.T) {
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		want := deterministicPayload(137)
 		setupServerRespond(t, objs, false, true, 64, want, 0)
 
@@ -2610,7 +2610,7 @@ func TestTcpServerRespondSingleSegmentAndLoss(t *testing.T) {
 
 func TestTcpServerRespondCloseAfterAndTimeWait(t *testing.T) {
 	t.Run("close_after_2_and_time_wait_recycle", func(t *testing.T) {
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		want := deterministicPayload(100)
 		setupServerRespond(t, objs, false, false, 64, want, 2)
 		iss := handshake(t, objs, false)
@@ -2674,7 +2674,7 @@ func TestTcpServerRespondCloseAfterAndTimeWait(t *testing.T) {
 	})
 
 	t.Run("simultaneous_close_and_time_wait_rst", func(t *testing.T) {
-		objs := loadTCPObjs(t)
+		objs := sharedTCPServerObjs(t)
 		want := deterministicPayload(80)
 		setupServerRespond(t, objs, false, false, 64, want, 1)
 		iss := handshake(t, objs, false)
@@ -2877,6 +2877,263 @@ func TestTcpServerRespondBugFixes(t *testing.T) {
 		}
 		if st := srvStats(t, objs); st.ResponsesSent != 2 {
 			t.Fatalf("responses_sent = %d, want 2", st.ResponsesSent)
+		}
+	})
+}
+
+func nonPeriodicPayload(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte((i*37 + (i>>6)*53 + (i>>8)*13 + 0x5a) & 0xff)
+	}
+	return b
+}
+
+func TestTcpServerRespondPayloadBoundaries(t *testing.T) {
+	lengths := []int{2, 4, 8, 16, 32, 63, 64, 65, 2047, 2048}
+	for _, v6 := range []bool{false, true} {
+		ipHdrLen := 20
+		if v6 {
+			ipHdrLen = 40
+		}
+		for _, rLen := range lengths {
+			name := fmt.Sprintf("v4_%d", rLen)
+			if v6 {
+				name = fmt.Sprintf("v6_%d", rLen)
+			}
+			t.Run(name, func(t *testing.T) {
+				objs := sharedTCPServerObjs(t)
+				want := nonPeriodicPayload(rLen)
+				setupServerRespond(t, objs, v6, false, 64, want, 0)
+				if rLen > 1400 {
+					zero := uint32(0)
+					var cfg BpfTcpSrvCfg
+					if err := objs.TcpSrvCfgMap.Lookup(&zero, &cfg); err != nil {
+						t.Fatal(err)
+					}
+					cfg.Mtu = 9000
+					cfg.Mss = 2060
+					if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
+						t.Fatal(err)
+					}
+				}
+				iss := handshake(t, objs, v6)
+
+				ret, out := runProg(t, objs.XdpRxTcpServer, buildSeg(t, toServer(v6, 101, iss+1, tcpACK|tcpPSH, 64)))
+				if ret != xdpTx {
+					t.Fatalf("ret = %d, want XDP_TX", ret)
+				}
+				wantFrameLen := 14 + ipHdrLen + 20 + rLen
+				if len(out) != wantFrameLen {
+					t.Fatalf("frame len = %d, want %d", len(out), wantFrameLen)
+				}
+				d := decode(t, out)
+				if !tcpChecksumOK(d) {
+					t.Fatal("invalid TCP checksum")
+				}
+				if tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 {
+					t.Fatalf("flags=%#x seq=%d ack=%d", tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+				}
+				if !bytes.Equal(d.tcp.Payload, want) {
+					t.Fatalf("payload mismatch for len %d (got %d bytes)", rLen, len(d.tcp.Payload))
+				}
+			})
+		}
+	}
+}
+
+func TestTcpServerRespondCloseAndOptions(t *testing.T) {
+	t.Run("four_way_active_close", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		want := nonPeriodicPayload(100)
+		setupServerRespond(t, objs, false, false, 64, want, 1)
+		iss := handshake(t, objs, false)
+
+		// 1. Request triggers 100B response + piggybacked FIN -> TS_FIN_WAIT.
+		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("resp+FIN: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+
+		// 2. Peer sends pure ACK of our response + FIN (FIN-WAIT-2): quietly accepted, not yet closed.
+		if ret, _ := srvRun(t, objs, toServer(false, 165, iss+102, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("pure ACK of our FIN: ret %d, want XDP_DROP", ret)
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsFinWait || f.RespInFlight != 0 || f.SndUna != iss+102 {
+			t.Fatalf("after pure ACK of FIN: ok=%v %+v", ok, f)
+		}
+		if st := srvStats(t, objs); st.Closed != 0 {
+			t.Fatalf("closed = %d before peer FIN, want 0", st.Closed)
+		}
+
+		// 3. Peer sends its FIN|ACK -> bare ACK, moves to TS_TIME_WAIT, closed=1.
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+102, tcpFIN|tcpACK, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+102 || d.tcp.Ack != 166 || len(d.tcp.Payload) != 0 {
+			t.Fatalf("peer FIN: ret %d flags %#x seq %d ack %d len %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsTimeWait || f.RcvNxt != 166 {
+			t.Fatalf("after peer FIN: ok=%v %+v", ok, f)
+		}
+		if st := srvStats(t, objs); st.Closed != 1 || st.FinRcvd != 1 || st.FinSent != 1 {
+			t.Fatalf("4-way close stats: %+v", st)
+		}
+	})
+
+	t.Run("request_plus_fin_in_one_segment", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		want := nonPeriodicPayload(100)
+		setupServerRespond(t, objs, false, false, 64, want, 0)
+		iss := handshake(t, objs, false)
+
+		// Peer sends 64B request + FIN in one segment -> 100B response + FIN, TS_LAST_ACK, ack=166.
+		ret, d := srvRun(t, objs, toServer(false, 101, iss+1, tcpFIN|tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 166 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("req+FIN: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsLastAck || f.FinSent != 1 || f.RespInFlight != 100 || f.RcvNxt != 166 {
+			t.Fatalf("flow after req+FIN: ok=%v %+v", ok, f)
+		}
+
+		// Lost response+FIN: retransmitted peer FIN retransmits 100B response + FIN without double-counting.
+		ret, d = srvRun(t, objs, toServer(false, 165, iss+1, tcpFIN|tcpACK, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 166 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("retransmit resp+FIN: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+		if st := srvStats(t, objs); st.ResponsesSent != 1 || st.Closed != 0 {
+			t.Fatalf("stats after retransmit: %+v", st)
+		}
+
+		// Final ACK of response + FIN deletes the LAST_ACK entry and counts closed=1.
+		if ret, _ := srvRun(t, objs, toServer(false, 166, iss+102, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("final ACK: ret %d, want XDP_DROP", ret)
+		}
+		if _, ok := srvFlow(t, objs, false); ok {
+			t.Fatal("LAST_ACK entry not deleted after final ACK")
+		}
+		if st := srvStats(t, objs); st.Closed != 1 || st.ResponsesSent != 1 || st.BytesSent != 100 {
+			t.Fatalf("final stats: %+v", st)
+		}
+	})
+
+	t.Run("respond_with_timestamps", func(t *testing.T) {
+		for _, v6 := range []bool{false, true} {
+			objs := sharedTCPServerObjs(t)
+			want := nonPeriodicPayload(137)
+			setupServerRespond(t, objs, v6, false, 64, want, 1)
+
+			syn := toServer(v6, 100, 0, tcpSYN, 0)
+			syn.opts = []layers.TCPOption{tsOpt(1000, 0)}
+			ret, d := srvRun(t, objs, syn)
+			if ret != xdpTx || tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.DataOffset != 10 {
+				t.Fatalf("v6=%v SYN-ACK: ret %d flags %#x doff %d", v6, ret, tcpFlags(d.tcp), d.tcp.DataOffset)
+			}
+			synTSVal, synTSEcr, ok := findTSOpt(d.tcp)
+			if !ok || synTSEcr != 1000 {
+				t.Fatalf("v6=%v SYN-ACK TS: ok=%v tsecr=%d", v6, ok, synTSEcr)
+			}
+			iss := d.tcp.Seq
+
+			hAck := toServer(v6, 101, iss+1, tcpACK, 0)
+			hAck.opts = []layers.TCPOption{tsOpt(1010, synTSVal)}
+			if ret, _ := srvRun(t, objs, hAck); ret != xdpDrop {
+				t.Fatalf("v6=%v handshake ACK: ret %d", v6, ret)
+			}
+
+			req := toServer(v6, 101, iss+1, tcpACK|tcpPSH, 64)
+			req.opts = []layers.TCPOption{tsOpt(1025, synTSVal)}
+			ret, d = srvRun(t, objs, req)
+			if ret != xdpTx || d.tcp.DataOffset != 8 || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 {
+				t.Fatalf("v6=%v TS resp: ret %d doff %d flags %#x seq %d ack %d",
+					v6, ret, d.tcp.DataOffset, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+			}
+			respTSVal, respTSEcr, ok := findTSOpt(d.tcp)
+			if !ok || respTSEcr != 1025 || !bytes.Equal(d.tcp.Payload, want) {
+				t.Fatalf("v6=%v TS resp opt/payload: ok=%v tsecr=%d len=%d", v6, ok, respTSEcr, len(d.tcp.Payload))
+			}
+
+			// Retransmitted request with newer TSval echoes updated TSecr alongside the 137B payload.
+			reqRtx := toServer(v6, 101, iss+1, tcpACK|tcpPSH, 64)
+			reqRtx.opts = []layers.TCPOption{tsOpt(1035, synTSVal)}
+			ret, d = srvRun(t, objs, reqRtx)
+			if ret != xdpTx || d.tcp.DataOffset != 8 || !bytes.Equal(d.tcp.Payload, want) {
+				t.Fatalf("v6=%v TS rtx: ret %d doff %d", v6, ret, d.tcp.DataOffset)
+			}
+			if _, rtxTSEcr, ok := findTSOpt(d.tcp); !ok || rtxTSEcr != 1035 {
+				t.Fatalf("v6=%v TS rtx tsecr=%d ok=%v, want 1035", v6, rtxTSEcr, ok)
+			}
+
+			fin := toServer(v6, 165, iss+139, tcpFIN|tcpACK, 0)
+			fin.opts = []layers.TCPOption{tsOpt(1045, respTSVal)}
+			ret, d = srvRun(t, objs, fin)
+			if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.DataOffset != 8 || d.tcp.Ack != 166 {
+				t.Fatalf("v6=%v TS peer FIN: ret %d flags %#x doff %d ack %d",
+					v6, ret, tcpFlags(d.tcp), d.tcp.DataOffset, d.tcp.Ack)
+			}
+			if _, finTSEcr, ok := findTSOpt(d.tcp); !ok || finTSEcr != 1045 {
+				t.Fatalf("v6=%v TS peer FIN tsecr=%d ok=%v, want 1045", v6, finTSEcr, ok)
+			}
+		}
+	})
+
+	t.Run("respond_with_vlan_reinserted", func(t *testing.T) {
+		for _, v6 := range []bool{false, true} {
+			objs := sharedTCPServerObjs(t)
+			want := nonPeriodicPayload(137)
+			setupServerRespond(t, objs, v6, false, 64, want, 0)
+			zero := uint32(0)
+			var cfg BpfTcpSrvCfg
+			if err := objs.TcpSrvCfgMap.Lookup(&zero, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			cfg.VlanId = testVlanID
+			cfg.VlanPcp = 5
+			if err := objs.TcpSrvCfgMap.Put(&zero, &cfg); err != nil {
+				t.Fatal(err)
+			}
+
+			ipHdrLen := 20
+			if v6 {
+				ipHdrLen = 40
+			}
+
+			// Untagged SYN (rx-vlan-offload) -> SYN-ACK with 802.1Q tag re-inserted.
+			ret, d := srvRun(t, objs, toServer(v6, 100, 0, tcpSYN, 0))
+			if ret != xdpTx || d.vlan == nil || d.vlan.VLANIdentifier != testVlanID || d.vlan.Priority != 5 {
+				t.Fatalf("v6=%v VLAN SYN-ACK: ret %d vlan=%+v", v6, ret, d.vlan)
+			}
+			iss := d.tcp.Seq
+			if ret, _ := srvRun(t, objs, toServer(v6, 101, iss+1, tcpACK, 0)); ret != xdpDrop {
+				t.Fatalf("v6=%v VLAN handshake ACK: ret %d", v6, ret)
+			}
+
+			// Untagged 64B request -> 137B response with 802.1Q tag pushed after payload write.
+			ret, out := runProg(t, objs.XdpRxTcpServer, buildSeg(t, toServer(v6, 101, iss+1, tcpACK|tcpPSH, 64)))
+			if ret != xdpTx || len(out) != 14+4+ipHdrLen+20+137 {
+				t.Fatalf("v6=%v VLAN untagged req: ret %d len %d, want %d", v6, ret, len(out), 14+4+ipHdrLen+20+137)
+			}
+			d = decode(t, out)
+			if d.vlan == nil || d.vlan.VLANIdentifier != testVlanID || d.vlan.Priority != 5 {
+				t.Fatalf("v6=%v VLAN tag missing on response: %+v", v6, d.vlan)
+			}
+			if !bytes.Equal(d.eth.SrcMAC, macB) || !bytes.Equal(d.eth.DstMAC, macA) {
+				t.Fatalf("v6=%v MACs corrupted after push_vlan: %s -> %s", v6, d.eth.SrcMAC, d.eth.DstMAC)
+			}
+			if tcpFlags(d.tcp) != tcpACK|tcpPSH || d.tcp.Seq != iss+1 || d.tcp.Ack != 165 || !bytes.Equal(d.tcp.Payload, want) {
+				t.Fatalf("v6=%v VLAN response TCP/payload invalid: flags=%#x seq=%d ack=%d len=%d",
+					v6, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack, len(d.tcp.Payload))
+			}
+
+			// Tagged 64B round-2 request -> response keeps single 802.1Q tag (no double tag).
+			taggedReq := toServer(v6, 165, iss+138, tcpACK|tcpPSH, 64)
+			taggedReq.vlan = testVlanID
+			ret, out = runProg(t, objs.XdpRxTcpServer, buildSeg(t, taggedReq))
+			if ret != xdpTx || len(out) != 14+4+ipHdrLen+20+137 {
+				t.Fatalf("v6=%v VLAN tagged req: ret %d len %d", v6, ret, len(out))
+			}
+			d = decode(t, out)
+			if d.vlan == nil || d.vlan.VLANIdentifier != testVlanID || !bytes.Equal(d.tcp.Payload, want) {
+				t.Fatalf("v6=%v VLAN tagged response invalid: vlan=%+v len=%d", v6, d.vlan, len(d.tcp.Payload))
+			}
 		}
 	})
 }
