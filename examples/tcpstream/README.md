@@ -46,8 +46,18 @@ flowchart LR
 | `v6manysrv` | `[fd00:110::2]:5201` | XDP on both ends, `MANY_FLOWS` (64) concurrent flows of `MANY_BYTES` (64m), window `BIG_WINDOW` (64) |
 | `v4cpssrv` | `192.168.110.2:5201` | one worker, target rate `CPS` (2000) connections/s for `CPS_SECONDS` (3); at least 80% of the target must start |
 | `v4cpspollsrv` | `192.168.110.2:5201` | the same with `--tcp-poll-interval 2ms`: each TX run has to make up several starts |
+| `v4respsrv` / `v6respsrv` | `192.168.110.2:5201` / `[fd00:110::2]:5201` | `tcpflow.go` (`FLOWS` connections, `RESP_ROUNDS` (10) rounds of `RESP_REQ` (128) request bytes and `RESP_BYTES` (521) response bytes) against `--tcp-server --tcp-respond Q:R` |
+| `linux4respsrv` | `socat` → `192.168.110.2:5201` | `LINUX_RESP_CONNS` (4) kernel-TCP connections sending `RESP_REQ` (128) bytes into `--tcp-server --tcp-respond Q:R --tcp-close-after 1 --tcp-respond-file <file>` (`R` = `LINUX_RESP_BYTES`, 95), comparing received bytes with `cmp` |
 
 The `v4cps*` cases pass when enough connections started and none failed.
+The `v4respsrv` / `v6respsrv` cases pass when every round completes on the
+client (`rounds_done == FLOWS*RESP_ROUNDS`, `response_bytes == FLOWS*RESP_ROUNDS*RESP_BYTES`)
+and the responder's `--summary-json` reports matching `responses`,
+`response_bytes`, `bytes`, `accepted` and `closed`, with `resp_too_large == 0`.
+`linux4respsrv` passes when every connection receives the exact bytes of
+`--tcp-respond-file` until server close and the responder's `--summary-json`
+reports `responses == accepted == closed == LINUX_RESP_CONNS` and
+`response_bytes == LINUX_RESP_CONNS*LINUX_RESP_BYTES`.
 Every other `tcpflow.go` case sends `FLOWS` (16) connections of `BYTES` (1m) (the two large cases use their own sizes, see above) and passes
 when the sender reports `done == FLOWS`, `failed == 0`,
 `bytes_acked == FLOWS*BYTES` and the receiver (sink or responder) reports the
@@ -95,6 +105,15 @@ sudo ./teardown.sh
   netem on the XDP side never drops anything. The loss cases add it where
   the kernel stack sends (netem on egress) and receives (tc `gact` random
   drop on ingress, after the pass-through XDP program).
+- **Kernel-originated `sk_buff` tailroom with `--tcp-respond` (`linux4respsrv`).**
+  XDP live-frames (`v4respsrv`, `v6respsrv`) and physical NIC RX rings back
+  each packet with a page-sized buffer, so `bpf_xdp_adjust_tail` can grow a
+  small request `Q` into a larger response `R`. On `veth`, a local kernel TCP
+  client (`socat`, `curl`) transmits an `sk_buff` sized to the request `Q`,
+  leaving only `skb_tailroom` (slab rounding slack) for `bpf_xdp_adjust_tail`;
+  `R` larger than `Q + skb_tailroom` fails frame construction (`build_errors`).
+  `linux4respsrv` therefore uses a small 95-byte HTTP/1.0 response file
+  (`LINUX_RESP_BYTES=95` <= `RESP_REQ=128`).
 - **Losses.** The veth `xdp_ring` holds 256 frames; a burst from the sender
   overflows it (visible as `RX dropped` on the receive veth) and the tagged
   path drains more slowly than the untagged one. Expect retransmissions in

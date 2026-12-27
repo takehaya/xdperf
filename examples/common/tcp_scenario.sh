@@ -28,9 +28,18 @@
 #                                  connections/s for CPS_SECONDS (3)
 #     v4cpspollsrv                 the same, sleeping 2 ms between TX runs, so that each
 #                                  run has to make up several starts
+#     v4respsrv v6respsrv          tcpflow.go (response_bytes / rounds) -> --tcp-server
+#                                  --tcp-respond Q:R over IPv4 and IPv6
+#     linux4respsrv                socat -> --tcp-server --tcp-respond Q:R
+#                                  --tcp-close-after 1 --tcp-respond-file, byte-compared
 #   LOSS_PCT (1) — loss for the *loss cases
 #   BIG_BYTES (5g) / MANY_FLOWS (64) / MANY_BYTES (64m) / BIG_WINDOW (64) —
 #   sizes of the large cases (they ignore FLOWS / BYTES / WINDOW)
+#   RESP_REQ (128) / RESP_BYTES (521) / RESP_ROUNDS (10) —
+#   request/response sizes and rounds per flow for v4respsrv / v6respsrv
+#   LINUX_RESP_BYTES (95) / LINUX_RESP_CONNS (4) — response file size and
+#   connection count for linux4respsrv (keep LINUX_RESP_BYTES <= RESP_REQ on
+#   veth: kernel-originated skbs have only slab tailroom for bpf_xdp_adjust_tail)
 
 COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -57,7 +66,7 @@ BYTES="${BYTES:-1m}"
 WINDOW="${WINDOW:-16}"
 PARALLELISM="${PARALLELISM:-1}"
 DST_PORT="${DST_PORT:-5201}"
-CASES="${CASES:-v4 v6 v4vlan v6vlan v4srv v6srv v4vlansrv v6vlansrv v4ack2srv linux4 linux6 v4loss linux4loss v4bigsrv v6manysrv v4cpssrv v4cpspollsrv}"
+CASES="${CASES:-v4 v6 v4vlan v6vlan v4srv v6srv v4vlansrv v6vlansrv v4ack2srv linux4 linux6 v4loss linux4loss v4bigsrv v6manysrv v4cpssrv v4cpspollsrv v4respsrv v6respsrv linux4respsrv}"
 LOSS_PCT="${LOSS_PCT:-1}"
 BIG_BYTES="${BIG_BYTES:-5g}"
 MANY_FLOWS="${MANY_FLOWS:-64}"
@@ -65,13 +74,22 @@ MANY_BYTES="${MANY_BYTES:-64m}"
 BIG_WINDOW="${BIG_WINDOW:-64}"
 CPS="${CPS:-2000}"
 CPS_SECONDS="${CPS_SECONDS:-3}"
+RESP_REQ="${RESP_REQ:-128}"
+RESP_BYTES="${RESP_BYTES:-521}"
+RESP_ROUNDS="${RESP_ROUNDS:-10}"
+LINUX_RESP_BYTES="${LINUX_RESP_BYTES:-95}"
+LINUX_RESP_CONNS="${LINUX_RESP_CONNS:-4}"
 
 SINK_BIN="${SINK_BIN:-${REPO_ROOT}/out/bin/xdperf-sink}"
 SINK_PID_FILE="${SINK_PID_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-sink.pid}"
 SINK_LOG="${SINK_LOG:-${XDPERF_EXAMPLE_RUNDIR}/tcp-sink.log}"
 TX_LOG="${TX_LOG:-${XDPERF_EXAMPLE_RUNDIR}/tcp-tx.log}"
+TX_SUMMARY="${TX_SUMMARY:-${XDPERF_EXAMPLE_RUNDIR}/tcp-tx-summary.json}"
 SRV_PID_FILE="${SRV_PID_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-srv.pid}"
 SRV_LOG="${SRV_LOG:-${XDPERF_EXAMPLE_RUNDIR}/tcp-srv.log}"
+SRV_SUMMARY="${SRV_SUMMARY:-${XDPERF_EXAMPLE_RUNDIR}/tcp-srv-summary.json}"
+RESP_FILE="${RESP_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-resp-payload.bin}"
+RESP_GOT_FILE="${RESP_GOT_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-resp-got.bin}"
 PASS_PID_FILE="${PASS_PID_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-pass.pid}"
 PASS_LOG="${PASS_LOG:-${XDPERF_EXAMPLE_RUNDIR}/tcp-pass.log}"
 
@@ -116,6 +134,7 @@ teardown_tcp_topology() {
     stop_sink
     stop_xdp_server
     stop_pass_prog
+    rm -f "${TX_SUMMARY}" "${SRV_SUMMARY}" "${RESP_FILE}" "${RESP_GOT_FILE}"
     delete_netns "${NS_TX}"
     delete_netns "${NS_RX}"
     print_success "Topology removed"
@@ -207,6 +226,12 @@ tx_field() {
 # Extract a numeric field from the responder's "tcp server final statistics" log line
 srv_field() {
     grep "tcp server final statistics" "${SRV_LOG}" | tail -n 1 | grep -o "\"$1\": [0-9]*" | awk '{print $2}'
+}
+
+# Extract a field from a section of an xdperf --summary-json file
+summary_field() {
+    python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]][sys.argv[3]])' \
+        "$1" "$2" "$3" 2>/dev/null || true
 }
 
 # Send SIGINT to the process in a pid file (if it is still <comm>) and wait
@@ -482,8 +507,7 @@ run_linux_client_case() {
     # socat exits once its data is in the socket buffer; the kernel keeps
     # sending (and, with loss, retransmitting) the tail and the FIN after
     # that. Wait until no connection to the port is left short of TIME_WAIT.
-    local i
-    for i in $(seq 1 300); do
+    for _ in $(seq 1 300); do
         [ -z "$(ip netns exec "${NS_TX}" ss -Htn state all exclude time-wait "dport = :${DST_PORT}")" ] && break
         sleep 0.1
     done
@@ -508,6 +532,190 @@ run_linux_client_case() {
     # truncated frames (IP length beyond the frame) must never reach the responder
     [ "${srv_badlen:-1}" -eq 0 ] || { print_error "responder: bad_length=${srv_badlen}"; ok=0; }
     if [ "$ok" -eq 1 ]; then
+        print_success "case ${name}: PASS"
+        return 0
+    fi
+    print_error "case ${name}: FAIL (logs: ${TX_LOG}, ${SRV_LOG})"
+    return 1
+}
+
+# Request/response rounds from tcpflow.go into --tcp-server --tcp-respond Q:R.
+# Usage: run_tcp_respond_case <name> <listen> <tcp-dst> [client args...]
+run_tcp_respond_case() {
+    local name="$1" listen="$2" dst="$3"
+    shift 3
+    local q r expected_rounds expected_req_bytes expected_resp_bytes
+    q="$(to_number "${RESP_REQ}")"
+    r="$(to_number "${RESP_BYTES}")"
+    expected_rounds=$(( FLOWS * RESP_ROUNDS ))
+    expected_req_bytes=$(( expected_rounds * q ))
+    expected_resp_bytes=$(( expected_rounds * r ))
+
+    print_info "case ${name}: ${FLOWS} flows x ${RESP_ROUNDS} rounds (${q}B req / ${r}B resp) -> ${dst} (XDP responder --tcp-respond ${q}:${r})"
+    rm -f "${TX_SUMMARY}" "${SRV_SUMMARY}"
+    start_xdp_server "$listen" --tcp-respond "${q}:${r}" --summary-json "${SRV_SUMMARY}" || return 1
+
+    local dst_ip="${dst%:*}" config
+    dst_ip="${dst_ip#[}"; dst_ip="${dst_ip%]}"
+    config="{\"dst_ip\":\"${dst_ip}\",\"tcp_port\":${dst##*:},\"flows\":${FLOWS},\"bytes\":\"${q}\",\"response_bytes\":\"${r}\",\"rounds\":${RESP_ROUNDS},\"window_segs\":${WINDOW}}"
+    if ! ip netns exec "${NS_TX}" "${XDPERF_BIN}" run --device "${VETH_TX}" \
+        --plugin tcpflow.go --plugin-path "${PLUGIN_PATH}" --plugin-config "$config" \
+        --parallelism "${PARALLELISM}" --summary-json "${TX_SUMMARY}" "$@" > "${TX_LOG}" 2>&1; then
+        print_error "xdperf TCP request/response flow failed (log: ${TX_LOG})"
+        tail -n 20 "${TX_LOG}"
+        stop_xdp_server
+        return 1
+    fi
+    sleep 0.5
+    stop_xdp_server
+
+    local tx_done tx_failed tx_acked tx_rounds tx_resp_bytes tx_timeouts tx_short tx_early
+    tx_done="$(summary_field "${TX_SUMMARY}" tcp "done")"
+    tx_failed="$(summary_field "${TX_SUMMARY}" tcp failed)"
+    tx_acked="$(summary_field "${TX_SUMMARY}" tcp bytes_acked)"
+    tx_rounds="$(summary_field "${TX_SUMMARY}" tcp rounds_done)"
+    tx_resp_bytes="$(summary_field "${TX_SUMMARY}" tcp response_bytes)"
+    tx_timeouts="$(summary_field "${TX_SUMMARY}" tcp response_timeouts)"
+    tx_short="$(summary_field "${TX_SUMMARY}" tcp short_responses)"
+    tx_early="$(summary_field "${TX_SUMMARY}" tcp peer_closed_early)"
+
+    local srv_accepted srv_closed srv_bytes srv_responses srv_resp_bytes srv_too_large srv_unexpected srv_badlen srv_build_err
+    srv_accepted="$(summary_field "${SRV_SUMMARY}" tcp_server accepted)"
+    srv_closed="$(summary_field "${SRV_SUMMARY}" tcp_server closed)"
+    srv_bytes="$(summary_field "${SRV_SUMMARY}" tcp_server bytes)"
+    srv_responses="$(summary_field "${SRV_SUMMARY}" tcp_server responses)"
+    srv_resp_bytes="$(summary_field "${SRV_SUMMARY}" tcp_server response_bytes)"
+    srv_too_large="$(summary_field "${SRV_SUMMARY}" tcp_server resp_too_large)"
+    srv_unexpected="$(summary_field "${SRV_SUMMARY}" tcp_server unexpected)"
+    srv_badlen="$(summary_field "${SRV_SUMMARY}" tcp_server bad_length)"
+    srv_build_err="$(summary_field "${SRV_SUMMARY}" tcp_server build_errors)"
+
+    echo "  sender:    done=${tx_done} failed=${tx_failed} bytes_acked=${tx_acked} rounds_done=${tx_rounds} response_bytes=${tx_resp_bytes}"
+    echo "  responder: accepted=${srv_accepted} closed=${srv_closed} bytes=${srv_bytes} responses=${srv_responses} response_bytes=${srv_resp_bytes} resp_too_large=${srv_too_large}"
+
+    local ok=1
+    [ "${tx_done:-0}" -eq "${FLOWS}" ] || { print_error "sender: done=${tx_done} != ${FLOWS}"; ok=0; }
+    [ "${tx_failed:-1}" -eq 0 ] || { print_error "sender: failed=${tx_failed}"; ok=0; }
+    [ "${tx_acked:-0}" -eq "${expected_req_bytes}" ] || { print_error "sender: bytes_acked=${tx_acked} != ${expected_req_bytes}"; ok=0; }
+    [ "${tx_rounds:-0}" -eq "${expected_rounds}" ] || { print_error "sender: rounds_done=${tx_rounds} != ${expected_rounds}"; ok=0; }
+    [ "${tx_resp_bytes:-0}" -eq "${expected_resp_bytes}" ] || { print_error "sender: response_bytes=${tx_resp_bytes} != ${expected_resp_bytes}"; ok=0; }
+    [ "${tx_timeouts:-1}" -eq 0 ] || { print_error "sender: response_timeouts=${tx_timeouts}"; ok=0; }
+    [ "${tx_short:-1}" -eq 0 ] || { print_error "sender: short_responses=${tx_short}"; ok=0; }
+    [ "${tx_early:-1}" -eq 0 ] || { print_error "sender: peer_closed_early=${tx_early}"; ok=0; }
+    [ "${srv_accepted:-0}" -eq "${FLOWS}" ] || { print_error "responder: accepted=${srv_accepted} != ${FLOWS}"; ok=0; }
+    [ "${srv_closed:-0}" -eq "${FLOWS}" ] || { print_error "responder: closed=${srv_closed} != ${FLOWS}"; ok=0; }
+    [ "${srv_bytes:-0}" -eq "${expected_req_bytes}" ] || { print_error "responder: bytes=${srv_bytes} != ${expected_req_bytes}"; ok=0; }
+    [ "${srv_responses:-0}" -eq "${expected_rounds}" ] || { print_error "responder: responses=${srv_responses} != ${expected_rounds}"; ok=0; }
+    [ "${srv_resp_bytes:-0}" -eq "${expected_resp_bytes}" ] || { print_error "responder: response_bytes=${srv_resp_bytes} != ${expected_resp_bytes}"; ok=0; }
+    [ "${srv_too_large:-1}" -eq 0 ] || { print_error "responder: resp_too_large=${srv_too_large}"; ok=0; }
+    [ "${srv_unexpected:-1}" -eq 0 ] || { print_error "responder: unexpected=${srv_unexpected}"; ok=0; }
+    [ "${srv_badlen:-1}" -eq 0 ] || { print_error "responder: bad_length=${srv_badlen}"; ok=0; }
+    [ "${srv_build_err:-1}" -eq 0 ] || { print_error "responder: build_errors=${srv_build_err}"; ok=0; }
+    if [ "$ok" -eq 1 ]; then
+        rm -f "${TX_SUMMARY}" "${SRV_SUMMARY}"
+        print_success "case ${name}: PASS"
+        return 0
+    fi
+    print_error "case ${name}: FAIL (logs: ${TX_LOG}, ${SRV_LOG})"
+    return 1
+}
+
+# Kernel TCP client (socat) -> XDP responder with --tcp-respond Q:R
+# --tcp-close-after 1 --tcp-respond-file <file>. Each connection sends Q bytes,
+# reads until the responder closes, and compares the received bytes against the
+# response file byte-for-byte with cmp.
+# Usage: run_linux_respond_case <name> <listen> <socat target>
+run_linux_respond_case() {
+    local name="$1" listen="$2" target="$3"
+    local q r conns expected_req_bytes expected_resp_bytes
+    q="$(to_number "${RESP_REQ}")"
+    r="$(to_number "${LINUX_RESP_BYTES}")"
+    conns="${LINUX_RESP_CONNS}"
+    expected_req_bytes=$(( conns * q ))
+    expected_resp_bytes=$(( conns * r ))
+
+    print_info "case ${name}: socat ${conns} connections (${q}B req -> ${r}B file resp + server close) -> ${target}"
+    if ! command -v socat >/dev/null 2>&1; then
+        print_info "SKIP ${name}: socat not installed"
+        return 0
+    fi
+
+    rm -f "${SRV_SUMMARY}" "${RESP_FILE}" "${RESP_GOT_FILE}"
+    python3 -c '
+import sys
+n = int(sys.argv[2])
+prefix = b"HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n"
+body_len = max(n - (len(prefix) + len(b"Content-Length: 0\r\n\r\n")), 0)
+hdr = prefix + f"Content-Length: {body_len}\r\n\r\n".encode()
+if len(hdr) <= n:
+    hdr = prefix + f"Content-Length: {n - len(hdr)}\r\n\r\n".encode()
+body = bytes((i * 37 + 13) & 0xff for i in range(n))
+open(sys.argv[1], "wb").write((hdr + body)[:n])
+' "${RESP_FILE}" "${r}"
+
+    start_pass_prog || return 1
+    if ! start_xdp_server "$listen" --tcp-respond "${q}:${r}" --tcp-close-after 1 \
+        --tcp-respond-file "${RESP_FILE}" --summary-json "${SRV_SUMMARY}"; then
+        stop_pass_prog
+        rm -f "${RESP_FILE}"
+        return 1
+    fi
+
+    local ok=1 conn rc
+    : > "${TX_LOG}"
+    for conn in $(seq 1 "${conns}"); do
+        rm -f "${RESP_GOT_FILE}"
+        rc=0
+        # shut-none keeps the client write side open until the responder sends
+        # its piggybacked FIN (--tcp-close-after 1) so active close is exercised.
+        ip netns exec "${NS_TX}" bash -c "head -c ${q} /dev/zero | socat -t 5 - '${target},shut-none'" \
+            > "${RESP_GOT_FILE}" 2>> "${TX_LOG}" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            print_error "socat connection ${conn}/${conns} failed (rc=${rc}, log: ${TX_LOG})"
+            cat "${TX_LOG}"
+            ok=0
+            break
+        fi
+        if ! cmp -s "${RESP_FILE}" "${RESP_GOT_FILE}"; then
+            print_error "connection ${conn}/${conns}: received $(wc -c < "${RESP_GOT_FILE}" 2>/dev/null || echo 0)B != ${RESP_FILE} (${r}B)"
+            ok=0
+            break
+        fi
+    done
+
+    for _ in $(seq 1 300); do
+        [ -z "$(ip netns exec "${NS_TX}" ss -Htn state all exclude time-wait "dport = :${DST_PORT}")" ] && break
+        sleep 0.1
+    done
+    sleep 0.2
+    stop_xdp_server
+    stop_pass_prog
+
+    local srv_accepted srv_closed srv_bytes srv_responses srv_resp_bytes srv_too_large srv_unexpected srv_badlen srv_build_err
+    srv_accepted="$(summary_field "${SRV_SUMMARY}" tcp_server accepted)"
+    srv_closed="$(summary_field "${SRV_SUMMARY}" tcp_server closed)"
+    srv_bytes="$(summary_field "${SRV_SUMMARY}" tcp_server bytes)"
+    srv_responses="$(summary_field "${SRV_SUMMARY}" tcp_server responses)"
+    srv_resp_bytes="$(summary_field "${SRV_SUMMARY}" tcp_server response_bytes)"
+    srv_too_large="$(summary_field "${SRV_SUMMARY}" tcp_server resp_too_large)"
+    srv_unexpected="$(summary_field "${SRV_SUMMARY}" tcp_server unexpected)"
+    srv_badlen="$(summary_field "${SRV_SUMMARY}" tcp_server bad_length)"
+    srv_build_err="$(summary_field "${SRV_SUMMARY}" tcp_server build_errors)"
+
+    echo "  client:    connections=${conns} payload_cmp=$([ "$ok" -eq 1 ] && echo exact || echo mismatch) (${r}B each)"
+    echo "  responder: accepted=${srv_accepted} closed=${srv_closed} bytes=${srv_bytes} responses=${srv_responses} response_bytes=${srv_resp_bytes} resp_too_large=${srv_too_large}"
+
+    [ "${srv_accepted:-0}" -eq "${conns}" ] || { print_error "responder: accepted=${srv_accepted} != ${conns}"; ok=0; }
+    [ "${srv_closed:-0}" -eq "${conns}" ] || { print_error "responder: closed=${srv_closed} != ${conns}"; ok=0; }
+    [ "${srv_bytes:-0}" -eq "${expected_req_bytes}" ] || { print_error "responder: bytes=${srv_bytes} != ${expected_req_bytes}"; ok=0; }
+    [ "${srv_responses:-0}" -eq "${conns}" ] || { print_error "responder: responses=${srv_responses} != ${conns}"; ok=0; }
+    [ "${srv_resp_bytes:-0}" -eq "${expected_resp_bytes}" ] || { print_error "responder: response_bytes=${srv_resp_bytes} != ${expected_resp_bytes}"; ok=0; }
+    [ "${srv_too_large:-1}" -eq 0 ] || { print_error "responder: resp_too_large=${srv_too_large}"; ok=0; }
+    [ "${srv_unexpected:-1}" -eq 0 ] || { print_error "responder: unexpected=${srv_unexpected}"; ok=0; }
+    [ "${srv_badlen:-1}" -eq 0 ] || { print_error "responder: bad_length=${srv_badlen}"; ok=0; }
+    [ "${srv_build_err:-1}" -eq 0 ] || { print_error "responder: build_errors=${srv_build_err}"; ok=0; }
+    if [ "$ok" -eq 1 ]; then
+        rm -f "${SRV_SUMMARY}" "${RESP_FILE}" "${RESP_GOT_FILE}"
         print_success "case ${name}: PASS"
         return 0
     fi
@@ -553,6 +761,9 @@ run_tcp_test() {
                 add_loss "${NS_TX}" "${VETH_TX}"
                 run_linux_client_case linux4loss "${RX_IP4}:${DST_PORT}" "TCP4:${RX_IP4}:${DST_PORT}" || failed=1
                 del_loss "${NS_TX}" "${VETH_TX}" ;;
+            v4respsrv) run_tcp_respond_case v4respsrv "${RX_IP4}:${DST_PORT}" "${RX_IP4}:${DST_PORT}" || failed=1 ;;
+            v6respsrv) run_tcp_respond_case v6respsrv "[${RX_IP6}]:${DST_PORT}" "[${RX_IP6}]:${DST_PORT}" || failed=1 ;;
+            linux4respsrv) run_linux_respond_case linux4respsrv "${RX_IP4}:${DST_PORT}" "TCP4:${RX_IP4}:${DST_PORT}" || failed=1 ;;
             *) print_error "unknown case: $c"; failed=1 ;;
         esac
     done
