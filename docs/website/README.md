@@ -26,6 +26,16 @@ Set `MDBOOK_SITE_URL=/xdperf/` to build with the URL path that Pages uses.
 - `custom.css`, `home.css`, `sidebar-fold.js`, `figures.js`, `lang-switch.js`:
   the theme. `favicon.png` and `logo.png` are scaled down from `docs/imgs/logo.png`.
 
+mdBook writes its own interface in English. For the Japanese book,
+`lang-switch.js` replaces the labels of the menu bar, navigation, search box
+and copy buttons, and `build.py` writes a Japanese 404 page and replaces the
+English text of the built `404.html` title and `searcher.js` messages
+(`built_text` in `STRINGS`). The build reports text it can no longer find, and
+labels of `lang-switch.js` that mdBook no longer writes, so an mdBook upgrade
+cannot drop them silently. The site root opens the browser's preferred
+language, English when none matches; the root `404.html` is the English one
+and sends a missing Japanese path to the Japanese 404 page.
+
 ## Origin
 
 The builder derives from bpf-ninja's `docs/website/` at commit ea250bc6

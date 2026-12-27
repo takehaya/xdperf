@@ -2,7 +2,7 @@
 
 XDPerf は実行中の統計 (送受信パケット数・バイト数・エラー数・NIC カウンタ) を OTLP/gRPC で OpenTelemetry Collector に push できます。ベンチ結果を Prometheus + Grafana などに時系列として残したいときに使います。
 
-英語のフラグリファレンスは [docs/cli.md](cli.md#--otlp-endpoint----otlp-interval----otlp-insecure----otlp-attributes) を参照してください。
+フラグの説明は [CLI リファレンス](cli.md#--otlp-endpoint----otlp-interval----otlp-insecure----otlp-attributes) を参照してください。
 
 ## 有効化
 

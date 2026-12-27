@@ -62,6 +62,7 @@
         'Page navigation': 'ページの移動',
         'Previous chapter': '前のページ',
         'Next chapter': '次のページ',
+        'Copy to clipboard': 'クリップボードにコピーする',
     };
     for (const el of document.querySelectorAll('[title], [aria-label]')) {
         for (const attr of ['title', 'aria-label']) {
