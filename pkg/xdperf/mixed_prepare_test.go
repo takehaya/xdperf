@@ -213,20 +213,17 @@ func TestPrepareMixedErrors(t *testing.T) {
 			r.VariablePacketTemplate.TCPPortBase = 65533
 			tcp(r).WindowSegs = 65536
 		}, want: "TCP variant 1 window_segs must be in 1..65535 (0 = default)"},
-		// Known mismatch: unlike the other errors, the 2D checks number the TCP
-		// group, not the variant, so variant 1 after the packet variant is
-		// reported as "TCP variant 0". These two rows record the current text
-		// and change when that is fixed.
+		// The packet occupies variant 0, so variant 1 is TCP group 0.
 		{name: "2D source IP range", cfg: func(c *Config) { c.Duration = time.Second }, resp: func(r *guest.GeneratorProcessResponse) {
 			withBase(r)
 			tcp(r).Connections = u32p(0)
 			r.VariablePacketTemplate.Variants[1].Params = srcIPParam(0xc0000201, 0xc0000201+299)
-		}, want: "TCP variant 0: 2D source IP range (300) exceeds maximum 256 source IPs per group"},
+		}, want: "TCP group 0: 2D source IP range (300) exceeds maximum 256 source IPs per group"},
 		{name: "2D source IP not unicast", cfg: func(c *Config) { c.Duration = time.Second }, resp: func(r *guest.GeneratorProcessResponse) {
 			withBase(r)
 			tcp(r).Connections = u32p(0)
 			r.VariablePacketTemplate.Variants[1].Params = []guest.VariableParams{{ByteStart: 26, ByteSize: 1, ByteRange: guest.TemplateRange{Start: 223, End: 224}, PatternType: guest.ValuePatternTypeSequential}}
-		}, want: "TCP variant 0: TCP base requires unicast IP addresses and a nonzero destination port"},
+		}, want: "TCP group 0: TCP base requires unicast IP addresses and a nonzero destination port"},
 		{name: "count above int64", cfg: func(c *Config) { c.Count = math.MaxInt64 + 1 },
 			want: "mixed --count must be <= 9223372036854775807"},
 	} {
@@ -248,6 +245,15 @@ func TestPrepareMixedErrors(t *testing.T) {
 				t.Fatalf("error left state behind: cfg=%+v mixed=%+v bytes=%v exchange=%v", x.cfg, x.mixed, x.tcpVariantBytes, x.tcpExchange)
 			}
 		})
+	}
+}
+
+func TestFillGridPortsInsufficientBudget(t *testing.T) {
+	grids := []mixedGrid{{}, {ips: make([]net.IP, 2), wantPorts: 1}}
+	err := fillGridPorts(grids, 1, 1)
+	const want = "TCP group 1: insufficient flow budget for 2 source IPs"
+	if err == nil || err.Error() != want {
+		t.Fatalf("got %v, want %q", err, want)
 	}
 }
 
