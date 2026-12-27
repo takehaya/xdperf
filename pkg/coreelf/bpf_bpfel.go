@@ -377,11 +377,26 @@ type BpfTcpSrvReply struct {
 	Tagged      uint8
 	OuterVlans  uint8
 	Pad2        uint8
-	Key         BpfTcpSrvKey
-	_           [4]byte
-	NewFlow     BpfTcpSrvFlow
-	SavedStats  BpfTcpSrvStats
-	Scratch     [64]uint8
+	D           struct {
+		_       structs.HostLayout
+		Seq     uint32
+		Ack     uint32
+		Tsval   uint32
+		Tsecr   uint32
+		Stats   uint32
+		RxBytes uint32
+		Mss     uint16
+		RespLen uint16
+		Flags   uint8
+		SynOpts uint8
+		TsOk    uint8
+		Wscale  uint8
+		Gone    uint8
+		Pad     [3]uint8
+	}
+	Key     BpfTcpSrvKey
+	NewFlow BpfTcpSrvFlow
+	Scratch [64]uint8
 }
 
 type BpfTcpSrvResp struct {
