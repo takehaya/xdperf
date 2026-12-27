@@ -258,7 +258,7 @@ Keep both tags in the frame if their VIDs are equal.
 An address on a stacked VLAN such as `eth0.100.200` can trigger the ARP/NDP warning even when neighbor resolution works.
 The address check only inspects the device and its direct VLAN children.
 
-For tunneled TCP, set `--tcp-listen` to the **inner destination IP and port**. The responder does not check the outer destination IP.
+For tunneled TCP, set `--tcp-listen` to the **inner destination IP and port**. The responder uses both outer IP addresses to distinguish flows. Neither address is a listen filter.
 For example, if a VXLAN endpoint at `10.0.0.2` carries SYNs to `192.168.0.2:5201`, use `--tcp-listen 192.168.0.2:5201`.
 An inner address can be absent from the outer device. For L2 tunnels the responder passes inner ARP and IPv6 ND to the kernel.
 Provide a kernel tunnel interface that can answer them or configure static neighbors on the peer.
