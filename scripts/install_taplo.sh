@@ -25,15 +25,23 @@ dest="${HOME}/.local/bin"
 
 if [ "$("${dest}/taplo" --version 2>/dev/null)" = "taplo ${TAPLO_VERSION}" ]; then
     echo "taplo ${TAPLO_VERSION} is already installed in ${dest}"
-    exit 0
+else
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "${tmp}"' EXIT
+
+    curl -fsSL --retry 3 -o "${tmp}/${archive}" "${url}"
+    echo "${sha256}  ${tmp}/${archive}" | sha256sum --check --quiet -
+    gzip -dc "${tmp}/${archive}" > "${tmp}/taplo"
+    mkdir -p "${dest}"
+    install -m 0755 "${tmp}/taplo" "${dest}/taplo"
+    echo "installed taplo ${TAPLO_VERSION} in ${dest}"
 fi
 
-tmp="$(mktemp -d)"
-trap 'rm -rf "${tmp}"' EXIT
-
-curl -fsSL --retry 3 -o "${tmp}/${archive}" "${url}"
-echo "${sha256}  ${tmp}/${archive}" | sha256sum --check --quiet -
-gzip -dc "${tmp}/${archive}" > "${tmp}/taplo"
-mkdir -p "${dest}"
-install -m 0755 "${tmp}/taplo" "${dest}/taplo"
-echo "installed taplo ${TAPLO_VERSION} in ${dest}"
+# Lefthook runs taplo from PATH, which may select a different installation.
+found=$(taplo --version 2>/dev/null) || found=""
+if [ "${found}" != "taplo ${TAPLO_VERSION}" ]; then
+    binary=$(command -v taplo || true)
+    echo "Expected taplo ${TAPLO_VERSION}. Found ${binary:-no taplo on PATH} (${found:-version unknown})." >&2
+    echo "Put ${dest} first on PATH." >&2
+    exit 1
+fi
