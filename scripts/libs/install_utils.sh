@@ -6,9 +6,7 @@ command_exists() {
     command -v "$1" >/dev/null 2>&1
 }
 
-# Function to install a tool
-# how to use:
-#   install_tool "lefthook" "go install github.com/evilmartians/lefthook@latest"
+# This checks presence only. Tools with version requirements need their own check.
 install_tool() {
     local tool="$1"
     local install_cmd="$2"
