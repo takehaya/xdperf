@@ -3484,6 +3484,309 @@ func TestTcpServerRespondRound1Fixes(t *testing.T) {
 	})
 }
 
+func TestTcpServerRespondTunnelOuterHeadersAndFinWait(t *testing.T) {
+	outerSrcMAC := net.HardwareAddr{0x02, 0xaa, 0x00, 0x00, 0x00, 0x01}
+	outerDstMAC := net.HardwareAddr{0x02, 0xbb, 0x00, 0x00, 0x00, 0x02}
+	outerSrc4 := net.IP{10, 0, 0, 1}
+	outerDst4 := net.IP{10, 0, 0, 2}
+	outerSrc6 := net.ParseIP("2001:db8::1")
+	outerDst6 := net.ParseIP("2001:db8::2")
+
+	t.Run("vxlan_ipv4_outer_lengths_on_payload_reply", func(t *testing.T) {
+		objs := sharedTCPServerObjs(t)
+		const rLen = 137
+		want := nonPeriodicPayload(rLen)
+		setupServerRespond(t, objs, false, true, 64, want, 0)
+
+		wrapVXLAN4 := func(inner []byte) []byte {
+			vx := []byte{0x08, 0, 0, 0, 0, 0x01, 0x2d, 0} // VNI 301
+			return wrapEth(outerDstMAC, outerSrcMAC, 0x0800,
+				wrapIPv4(outerSrc4, outerDst4, 17, wrapUDP(55555, 4789, append(vx, inner...))))
+		}
+
+		syn := toServer(false, 100, 0, tcpSYN, 0)
+		syn.opts = []layers.TCPOption{mssOpt(1460)}
+		ret, out := runProg(t, objs.XdpRxTcpServer, wrapVXLAN4(buildSeg(t, syn)))
+		if ret != xdpTx {
+			t.Fatalf("SYN: ret %d", ret)
+		}
+		iss := decode(t, out[50:]).tcp.Seq
+		if ret, _ := runProg(t, objs.XdpRxTcpServer, wrapVXLAN4(buildSeg(t, toServer(false, 101, iss+1, tcpACK, 0)))); ret != xdpDrop {
+			t.Fatalf("handshake ACK: ret %d", ret)
+		}
+
+		// Derive expected outer lengths from the inner Ethernet frame size.
+		const (
+			wantInnerIPTotLen   = 20 + 20 + rLen              // IPv4(20) + TCP(20) + payload(137) = 177
+			wantInnerFrameSize  = 14 + wantInnerIPTotLen      // Ethernet(14) + 177 = 191
+			wantOuterUDPLen     = 8 + 8 + wantInnerFrameSize  // UDP(8) + VXLAN(8) + 191 = 207
+			wantOuterIPv4TotLen = 20 + wantOuterUDPLen        // outer IPv4(20) + 207 = 227
+			wantWireLen         = 14 + wantOuterIPv4TotLen    // outer Ethernet(14) + 227 = 241
+		)
+
+		ret, out = runProg(t, objs.XdpRxTcpServer, wrapVXLAN4(buildSeg(t, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64))))
+		if ret != xdpTx {
+			t.Fatalf("VXLAN4 respond: ret %d", ret)
+		}
+		if len(out) != wantWireLen {
+			t.Fatalf("wire frame len = %d, want %d", len(out), wantWireLen)
+		}
+		if !bytes.Equal(out[0:6], outerSrcMAC) || !bytes.Equal(out[6:12], outerDstMAC) {
+			t.Fatal("outer MACs not swapped")
+		}
+		if gotTot := int(binary.BigEndian.Uint16(out[16:18])); gotTot != wantOuterIPv4TotLen {
+			t.Fatalf("outer IPv4 tot_len = %d, want %d", gotTot, wantOuterIPv4TotLen)
+		}
+		if !bytes.Equal(out[26:30], outerDst4.To4()) || !bytes.Equal(out[30:34], outerSrc4.To4()) {
+			t.Fatalf("outer IPv4 addrs not swapped: src=%v dst=%v", net.IP(out[26:30]), net.IP(out[30:34]))
+		}
+		if ip4Csum(out[14:34]) != 0 {
+			t.Fatal("outer IPv4 header checksum invalid")
+		}
+		if binary.BigEndian.Uint16(out[34:36]) != 55555 || binary.BigEndian.Uint16(out[36:38]) != 4789 {
+			t.Fatalf("outer UDP ports not preserved")
+		}
+		if gotULen := int(binary.BigEndian.Uint16(out[38:40])); gotULen != wantOuterUDPLen {
+			t.Fatalf("outer UDP length = %d, want %d", gotULen, wantOuterUDPLen)
+		}
+		if binary.BigEndian.Uint16(out[40:42]) != 0 {
+			t.Fatalf("outer IPv4 UDP checksum = %#x, want 0", binary.BigEndian.Uint16(out[40:42]))
+		}
+		if len(out[50:]) != wantInnerFrameSize {
+			t.Fatalf("inner frame size = %d, want %d", len(out[50:]), wantInnerFrameSize)
+		}
+		inner := decode(t, out[50:])
+		if !bytes.Equal(inner.eth.DstMAC, macA) || !bytes.Equal(inner.eth.SrcMAC, macB) {
+			t.Fatal("inner Ethernet MACs not swapped")
+		}
+		if int(inner.ip4.Length) != wantInnerIPTotLen || !bytes.Equal(inner.tcp.Payload, want) {
+			t.Fatalf("inner IPv4 len=%d payload=%d, want %d/%d", inner.ip4.Length, len(inner.tcp.Payload), wantInnerIPTotLen, rLen)
+		}
+	})
+
+	t.Run("vxlan_ipv6_outer_lengths_and_udp_csum_on_payload_reply", func(t *testing.T) {
+		for _, innerV6 := range []bool{false, true} {
+			objs := sharedTCPServerObjs(t)
+			const rLen = 137
+			want := nonPeriodicPayload(rLen)
+			setupServerRespond(t, objs, innerV6, true, 64, want, 0)
+
+			wrapVXLAN6 := func(inner []byte) []byte {
+				vx := []byte{0x08, 0, 0, 0, 0, 0x01, 0x2e, 0} // VNI 302
+				return wrapEth(outerDstMAC, outerSrcMAC, 0x86dd,
+					wrapIPv6(outerSrc6, outerDst6, 17, wrapUDP(49152, 4789, append(vx, inner...))))
+			}
+
+			syn := toServer(innerV6, 100, 0, tcpSYN, 0)
+			syn.opts = []layers.TCPOption{mssOpt(1460)}
+			ret, out := runProg(t, objs.XdpRxTcpServer, wrapVXLAN6(buildSeg(t, syn)))
+			if ret != xdpTx {
+				t.Fatalf("innerV6=%v SYN: ret %d", innerV6, ret)
+			}
+			iss := decode(t, out[70:]).tcp.Seq
+			if ret, _ := runProg(t, objs.XdpRxTcpServer, wrapVXLAN6(buildSeg(t, toServer(innerV6, 101, iss+1, tcpACK, 0)))); ret != xdpDrop {
+				t.Fatalf("innerV6=%v handshake ACK: ret %d", innerV6, ret)
+			}
+
+			innerIPHdr := 20
+			if innerV6 {
+				innerIPHdr = 40
+			}
+			wantInnerFrameSize := 14 + innerIPHdr + 20 + rLen
+			wantOuterUDPLen := 8 + 8 + wantInnerFrameSize
+			wantOuterIPv6PayloadLen := wantOuterUDPLen
+			wantWireLen := 14 + 40 + wantOuterIPv6PayloadLen
+
+			ret, out = runProg(t, objs.XdpRxTcpServer, wrapVXLAN6(buildSeg(t, toServer(innerV6, 101, iss+1, tcpACK|tcpPSH, 64))))
+			if ret != xdpTx {
+				t.Fatalf("innerV6=%v VXLAN6 respond: ret %d", innerV6, ret)
+			}
+			if len(out) != wantWireLen {
+				t.Fatalf("innerV6=%v wire len = %d, want %d", innerV6, len(out), wantWireLen)
+			}
+			if gotPLen := int(binary.BigEndian.Uint16(out[18:20])); gotPLen != wantOuterIPv6PayloadLen {
+				t.Fatalf("innerV6=%v outer IPv6 payload_len = %d, want %d", innerV6, gotPLen, wantOuterIPv6PayloadLen)
+			}
+			if !bytes.Equal(out[22:38], outerDst6.To16()) || !bytes.Equal(out[38:54], outerSrc6.To16()) {
+				t.Fatalf("innerV6=%v outer IPv6 addrs not swapped", innerV6)
+			}
+			if gotULen := int(binary.BigEndian.Uint16(out[58:60])); gotULen != wantOuterUDPLen {
+				t.Fatalf("innerV6=%v outer UDP length = %d, want %d", innerV6, gotULen, wantOuterUDPLen)
+			}
+			verifyIPv6UDPCsum(t, out[14:54], out[54:])
+			inner := decode(t, out[70:])
+			if !bytes.Equal(inner.tcp.Payload, want) {
+				t.Fatalf("innerV6=%v payload mismatch", innerV6)
+			}
+		}
+	})
+
+	t.Run("gtpu_ipv4_and_ipv6_lengths_on_payload_reply", func(t *testing.T) {
+		for _, outerV6 := range []bool{false, true} {
+			for _, useTS := range []bool{false, true} {
+				objs := sharedTCPServerObjs(t)
+				const rLen = 137
+				want := nonPeriodicPayload(rLen)
+				setupServerRespond(t, objs, false, true, 64, want, 0)
+
+				wrapGTPU := func(innerFrame []byte) []byte {
+					innerIP := innerFrame[14:]
+					gtpu := make([]byte, 8+len(innerIP))
+					gtpu[0] = 0x30
+					gtpu[1] = 0xff
+					binary.BigEndian.PutUint16(gtpu[2:4], uint16(len(innerIP)))
+					binary.BigEndian.PutUint32(gtpu[4:8], 0xdeadbeef)
+					copy(gtpu[8:], innerIP)
+					if outerV6 {
+						return wrapEth(outerDstMAC, outerSrcMAC, 0x86dd, wrapIPv6(outerSrc6, outerDst6, 17, wrapUDP(2152, 2152, gtpu)))
+					}
+					return wrapEth(outerDstMAC, outerSrcMAC, 0x0800, wrapIPv4(outerSrc4, outerDst4, 17, wrapUDP(2152, 2152, gtpu)))
+				}
+
+				udpOff := 34
+				if outerV6 {
+					udpOff = 54
+				}
+
+				syn := toServer(false, 100, 0, tcpSYN, 0)
+				syn.opts = []layers.TCPOption{mssOpt(1460)}
+				if useTS {
+					syn.opts = append(syn.opts, tsOpt(1000, 0))
+				}
+				ret, out := runProg(t, objs.XdpRxTcpServer, wrapGTPU(buildSeg(t, syn)))
+				if ret != xdpTx {
+					t.Fatalf("outerV6=%v ts=%v SYN: ret %d", outerV6, useTS, ret)
+				}
+				synAck := decode(t, wrapEth(macA, macB, 0x0800, out[udpOff+16:]))
+				iss := synAck.tcp.Seq
+				synTS, _, _ := findTSOpt(synAck.tcp)
+
+				hAck := toServer(false, 101, iss+1, tcpACK, 0)
+				if useTS {
+					hAck.opts = []layers.TCPOption{tsOpt(1010, synTS)}
+				}
+				if ret, _ := runProg(t, objs.XdpRxTcpServer, wrapGTPU(buildSeg(t, hAck))); ret != xdpDrop {
+					t.Fatalf("outerV6=%v ts=%v handshake ACK: ret %d", outerV6, useTS, ret)
+				}
+
+				req := toServer(false, 101, iss+1, tcpACK|tcpPSH, 64)
+				tcpHdrLen := 20
+				if useTS {
+					req.opts = []layers.TCPOption{tsOpt(1020, synTS)}
+					tcpHdrLen = 32
+				}
+				// 3GPP TS 29.281: GTP-U Length is the octets after the mandatory 8B GTP-U header (= inner IP datagram size).
+				wantInnerIPLen := 20 + tcpHdrLen + rLen
+				wantGTPULen := wantInnerIPLen
+				wantOuterUDPLen := 8 + 8 + wantGTPULen
+
+				ret, out = runProg(t, objs.XdpRxTcpServer, wrapGTPU(buildSeg(t, req)))
+				if ret != xdpTx {
+					t.Fatalf("outerV6=%v ts=%v GTP-U respond: ret %d", outerV6, useTS, ret)
+				}
+				if outerV6 {
+					wantWire := 14 + 40 + wantOuterUDPLen
+					if len(out) != wantWire {
+						t.Fatalf("GTP-U6 ts=%v wire len = %d, want %d", useTS, len(out), wantWire)
+					}
+					if gotPLen := int(binary.BigEndian.Uint16(out[18:20])); gotPLen != wantOuterUDPLen {
+						t.Fatalf("GTP-U6 ts=%v outer IPv6 payload_len = %d, want %d", useTS, gotPLen, wantOuterUDPLen)
+					}
+					if gotULen := int(binary.BigEndian.Uint16(out[udpOff+4 : udpOff+6])); gotULen != wantOuterUDPLen {
+						t.Fatalf("GTP-U6 ts=%v outer UDP len = %d, want %d", useTS, gotULen, wantOuterUDPLen)
+					}
+					verifyIPv6UDPCsum(t, out[14:54], out[udpOff:])
+				} else {
+					wantOuterIP4 := 20 + wantOuterUDPLen
+					wantWire := 14 + wantOuterIP4
+					if len(out) != wantWire {
+						t.Fatalf("GTP-U4 ts=%v wire len = %d, want %d", useTS, len(out), wantWire)
+					}
+					if gotTot := int(binary.BigEndian.Uint16(out[16:18])); gotTot != wantOuterIP4 {
+						t.Fatalf("GTP-U4 ts=%v outer IPv4 tot_len = %d, want %d", useTS, gotTot, wantOuterIP4)
+					}
+					if ip4Csum(out[14:34]) != 0 {
+						t.Fatal("GTP-U4 outer IPv4 checksum invalid")
+					}
+					if gotULen := int(binary.BigEndian.Uint16(out[udpOff+4 : udpOff+6])); gotULen != wantOuterUDPLen {
+						t.Fatalf("GTP-U4 ts=%v outer UDP len = %d, want %d", useTS, gotULen, wantOuterUDPLen)
+					}
+				}
+				if gotGTPLen := int(binary.BigEndian.Uint16(out[udpOff+10 : udpOff+12])); gotGTPLen != wantGTPULen {
+					t.Fatalf("outerV6=%v ts=%v GTP-U length = %d, want %d", outerV6, useTS, gotGTPLen, wantGTPULen)
+				}
+				inner := decode(t, wrapEth(macA, macB, 0x0800, out[udpOff+16:]))
+				if int(inner.ip4.Length) != wantInnerIPLen || !bytes.Equal(inner.tcp.Payload, want) {
+					t.Fatalf("outerV6=%v ts=%v inner IP len=%d payload=%d", outerV6, useTS, inner.ip4.Length, len(inner.tcp.Payload))
+				}
+			}
+		}
+	})
+
+	t.Run("fin_wait_rst_and_syn", func(t *testing.T) {
+		// 1. RST in FIN_WAIT: off-rcv_nxt sends challenge ACK (RFC 5961 3.2), exact rcv_nxt deletes and counts reset_est.
+		objs := sharedTCPServerObjs(t)
+		want := deterministicPayload(80)
+		setupServerRespond(t, objs, false, false, 64, want, 1)
+		iss := handshake(t, objs, false)
+		if ret, _ := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64)); ret != xdpTx {
+			t.Fatal("failed to enter FIN_WAIT")
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsFinWait || f.RcvNxt != 165 {
+			t.Fatalf("expected TS_FIN_WAIT at rcv_nxt=165: ok=%v %+v", ok, f)
+		}
+
+		// Off-sequence RST -> challenge ACK, flow remains in FIN_WAIT.
+		ret, d := srvRun(t, objs, toServer(false, 900, 0, tcpRST, 0))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpACK || d.tcp.Seq != iss+82 || d.tcp.Ack != 165 {
+			t.Fatalf("off-seq RST in FIN_WAIT: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+		if f, ok := srvFlow(t, objs, false); !ok || f.State != tsFinWait {
+			t.Fatalf("off-seq RST mutated FIN_WAIT flow: ok=%v %+v", ok, f)
+		}
+
+		// Exact-sequence RST at rcv_nxt=165 -> deletes flow, increments ResetEst=1, leaves Closed=0.
+		if ret, _ := srvRun(t, objs, toServer(false, 165, 0, tcpRST, 0)); ret != xdpDrop {
+			t.Fatalf("exact RST in FIN_WAIT: ret %d, want XDP_DROP", ret)
+		}
+		if _, ok := srvFlow(t, objs, false); ok {
+			t.Fatal("FIN_WAIT entry still present after RST at rcv_nxt")
+		}
+		if st := srvStats(t, objs); st.RstRcvd != 2 || st.ChallengeAcks != 1 || st.ResetEst != 1 || st.Closed != 0 {
+			t.Fatalf("FIN_WAIT RST stats: %+v", st)
+		}
+
+		// 2. SYN in FIN_WAIT: recycles in place to TS_SYN_RCVD, increments Recycled=1 and RecycledEst=1, leaves Closed=0.
+		objs = sharedTCPServerObjs(t)
+		setupServerRespond(t, objs, false, false, 64, want, 1)
+		iss = handshake(t, objs, false)
+		if ret, _ := srvRun(t, objs, toServer(false, 101, iss+1, tcpACK|tcpPSH, 64)); ret != xdpTx {
+			t.Fatal("failed to enter FIN_WAIT")
+		}
+		newSyn := toServer(false, 7000, 0, tcpSYN, 0)
+		newSyn.opts = []layers.TCPOption{mssOpt(1200)}
+		ret, d = srvRun(t, objs, newSyn)
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpSYN|tcpACK || d.tcp.Ack != 7001 {
+			t.Fatalf("SYN in FIN_WAIT: ret %d flags %#x ack %d", ret, tcpFlags(d.tcp), d.tcp.Ack)
+		}
+		newISS := d.tcp.Seq
+		f, ok := srvFlow(t, objs, false)
+		if !ok || f.State != tsSynRcvd || f.FinSent != 0 || f.RespInFlight != 0 || f.ReqBytes != 0 || f.RespsSent != 0 || f.PeerMss != 1200 {
+			t.Fatalf("recycled FIN_WAIT flow not reset cleanly: ok=%v %+v", ok, f)
+		}
+		if st := srvStats(t, objs); st.Recycled != 1 || st.RecycledEst != 1 || st.Closed != 0 {
+			t.Fatalf("FIN_WAIT SYN recycle stats: %+v", st)
+		}
+		if ret, _ := srvRun(t, objs, toServer(false, 7001, newISS+1, tcpACK, 0)); ret != xdpDrop {
+			t.Fatalf("recycled handshake ACK: ret %d", ret)
+		}
+		ret, d = srvRun(t, objs, toServer(false, 7001, newISS+1, tcpACK|tcpPSH, 64))
+		if ret != xdpTx || tcpFlags(d.tcp) != tcpFIN|tcpACK|tcpPSH || d.tcp.Seq != newISS+1 || d.tcp.Ack != 7065 || !bytes.Equal(d.tcp.Payload, want) {
+			t.Fatalf("recycled flow request failed: ret %d flags %#x seq %d ack %d", ret, tcpFlags(d.tcp), d.tcp.Seq, d.tcp.Ack)
+		}
+	})
+}
+
 var _ = xdpAborted
 var _ = tfClosed
 var _ = tfDone
