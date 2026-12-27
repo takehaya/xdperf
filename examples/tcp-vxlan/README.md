@@ -10,9 +10,9 @@ sudo ./examples/tcp-vxlan/teardown.sh
 
 Always run teardown after a failed test as well, or use `sudo ./examples/run_all.sh`.
 
-Linux VXLAN devices terminate the tunnel in both namespaces. xdperf uses a
+Linux VXLAN devices terminate the tunnel in both namespaces. XDPerf uses a
 plugin-provided outer Ethernet/IP/UDP/VXLAN and inner Ethernet/IP/TCP template;
-`xdperf-sink` receives the inner TCP streams. xdperf parses returning VXLAN
+`xdperf-sink` receives the inner TCP streams. XDPerf parses returning VXLAN
 frames in XDP and matches the inner tuple.
 
 Six cases combine IPv4/IPv6 inner packets with IPv4 outer UDP zero/LCO

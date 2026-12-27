@@ -30,7 +30,7 @@ flowchart LR
 
 ## Cases
 
-| case | destination | xdperf flags |
+| case | destination | `xdperf run` flags |
 |---|---|---|
 | `v4` | `192.168.110.2:5201` | |
 | `v6` | `[fd00:110::2]:5201` | |
@@ -95,7 +95,7 @@ sudo ./teardown.sh
   by default. With `--parallelism N > 1`, workers on different CPUs push
   live frames into the same 256-entry `xdp_ring` of the peer and overflow it
   (`tx_queue_0_xdp_xmit_errors` in `ethtool -S`), which TCP turns into
-  retransmissions; xdperf warns about it at startup. Run the setup with
+  retransmissions; XDPerf warns about it at startup. Run the setup with
   `VETH_QUEUES=N` (or more), with worker CPU IDs distinct modulo that count,
   to avoid sharing receive rings: on one box
   this took a 64-flow run from 8.7 Gbps with one worker to 81.8 Gbps with

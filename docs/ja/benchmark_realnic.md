@@ -1,7 +1,7 @@
 # 実機100Gベンチマーク：XDPの片方向・往復スループット
 
 XDPerf を実機の 100G NIC で計測した。
-送信も受信も xdperf（XDP）で行い、DPDK は使わない。
+送信も受信も XDPerf（XDP）で行い、DPDK は使わない。
 片方向スループットに加えて、Both Mode（`--send --recv`）と対向のエコー（`--swap-resp`）を組み合わせた往復スループットを測る。
 
 別環境での [M3（ConnectX-7 400G）の実測結果](benchmarks/m3-realnic/README.md) および [`veth` パケット送出機構 8 種の比較・`veth` vs `netkit`（単一ホスト・100GbE・400GbE）実測結果](benchmarks/netkit-and-veth-io/README.md) も参照できる。
@@ -11,13 +11,13 @@ XDPerf を実機の 100G NIC で計測した。
 ```mermaid
 flowchart LR
     subgraph H1["送信/Both ホスト (Ubuntu 24.04 / kernel 6.15)"]
-        s["xdperf<br/>片方向: 送信<br/>往復: Both Mode (send+recv)"]
+        s["XDPerf<br/>片方向: 送信<br/>往復: Both Mode (send+recv)"]
         n1["enp138s0f0np0<br/>Intel E810-C 100G (ice)"]
         s --- n1
     end
     subgraph H2["対向ホスト ocxma-trex (Ubuntu 22.04 / kernel 6.8)"]
         n2["enp138s0f0np0<br/>Intel E810-C 100G (ice)"]
-        r["xdperf<br/>片方向: --recv<br/>往復: --recv --swap-resp (エコー)"]
+        r["XDPerf<br/>片方向: --recv<br/>往復: --recv --swap-resp (エコー)"]
         n2 --- r
     end
     n1 == "100G 直結 (back-to-back)" ==> n2
@@ -30,7 +30,7 @@ flowchart LR
 
 | 項目 | 送信/Both ホスト | 対向ホスト（ocxma-trex） |
 |------|-----------------|------------------------|
-| 役割 | xdperf 送信 / Both Mode | xdperf 受信 / エコー |
+| 役割 | XDPerf 送信 / Both Mode | XDPerf 受信 / エコー |
 | OS | Ubuntu 24.04.3 LTS | Ubuntu 22.04.5 LTS |
 | kernel | 6.15.0-rc6-btf-fixed+ | 6.8.0-124-generic（HWE） |
 | CPU | Intel Xeon Platinum 8362 @ 2.80GHz | 同一（Xeon Platinum 8362） |
@@ -45,7 +45,7 @@ flowchart LR
 - 送信：XDP_LIVE_FRAME、`--batch-size 64`、`--count 128`（パケットプール）。
 - multiflow：UDP 送信元ポート 1024–1124 を順次掃引する（約100フロー）。
 - 送信側チューニング：`mitigations=off iommu=pt`、TXリング 256、MTU 1500。送信前に `probe` を挟まない。
-- フレーム長の定義：128B 以上は on-wire（FCS込）が表記値になるよう payload を表記−46 とする。64B は xdperf 最小フレームで payload 22、on-wire は約68B である。
+- フレーム長の定義：128B 以上は on-wire（FCS込）が表記値になるよう payload を表記−46 とする。64B は XDPerf 最小フレームで payload 22、on-wire は約68B である。
 - Gbps は「実測 pps × L2フレーム長（FCS除く） × 8」で算出する（FCS除く L2 長は 64, 124, 252, 508, 1020, 1276, 1496 B）。
 - 送信コア数は物理コア数の 32 を上限とする。SMT 領域（33コア以上）では送信スレッドと受信割り込みが同じコアで競合し、スループットが落ちるためである。
 
@@ -97,7 +97,7 @@ flowchart LR
 
 ## 結論
 
-- 送信も受信も xdperf（XDP）だけで、片方向・往復とも 100G を回せる（DPDK は使わない）。
+- 送信も受信も XDPerf（XDP）だけで、片方向・往復とも 100G を回せる（DPDK は使わない）。
 - 256B 以上は片方向も往復もワイヤーレート（100G）に達する。
 - 64B は片方向で約116 Mpps、往復で約109 Mpps（24コア）。往復が下がるのはエコー側 NIC の RX+TX 兼務による。
 - 往復 64B のスループットは24コアでピークになる。物理コア数（32）を超えると送信スレッドと受信割り込みが競合して下がるため、送信コア数は32を上限とする。
@@ -105,10 +105,10 @@ flowchart LR
 ## 再現時の注意点
 
 - 往復では送信の宛先 MAC を**対向のユニキャスト MAC** にする（`--cfg` の `dst_mac`）。ブロードキャスト宛だと、エコーの MAC スワップで送信元 MAC がブロードキャストになり、戻りが受信側 NIC で落ちて RX=0 になる。
-- 受信側 xdperf は kernel 5.18 以上が必須である（`bpf_xdp_load_bytes` = BPF helper #190。5.15 では `invalid func unknown#190` でロードできない）。
+- 受信側 XDPerf は kernel 5.18 以上が必須である（`bpf_xdp_load_bytes` = BPF helper #190。5.15 では `invalid func unknown#190` でロードできない）。
 - ice と XDP の実用フレーム域は on-wire 1500B 以下である。フレーム 1500B に FCS 4B が付いた on-wire 1504B は受信 XDP バッファで NIC ドロップし、MTU を上げると送信 XDP-TX がアタッチできない。
 - 送信前に `xdperf probe` を挟まない（dummy XDP の付け外しで XDP-TX が空回りし、NIC 送出が 0 になることがある）。
-- xdperf の最小フレームは 64B である（payload が 22 未満だと `base packet too small` で拒否される）。
+- XDPerf の最小フレームは 64B である（payload が 22 未満だと `base packet too small` で拒否される）。
 - 64B の Gbps は小さく見えるので pps で評価する。
 
 ## 再現コマンド

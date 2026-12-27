@@ -1,9 +1,9 @@
-# xdperf WASM Plugin Quick Guide
+# XDPerf WASM Plugin Quick Guide
 
 This guide explains how to develop plugins based on `simpleudp.tinygo`.
 
 ## Overview
-The host (xdperf) loads WASM modules and calls the following function handlers to obtain packet data.
+The host (XDPerf) loads WASM modules and calls the following function handlers to obtain packet data.
 By implementing a plugin, users can create custom packet generators.
 
 ## Required Exports

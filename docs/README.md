@@ -1,7 +1,7 @@
 # Documentation
 
-- [xdperf ドキュメント（日本語）](ja/README.md)
-- [xdperf documentation (English)](en/README.md)
+- [XDPerf ドキュメント（日本語）](ja/README.md)
+- [XDPerf documentation (English)](en/README.md)
 - [Published documentation site](https://profile.takemio.net/xdperf/)
 
 ## サイトの構成

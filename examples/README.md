@@ -1,7 +1,7 @@
 # examples — veth-based local end-to-end tests
 
 Self-contained example scenarios that connect two network namespaces with a
-veth pair, send with xdperf on one side and receive on the other, and verify
+veth pair, send with XDPerf on one side and receive on the other, and verify
 the result with **real counters**. No physical NIC or VM required — runs on a
 single Linux host (including CI ubuntu runners).
 
@@ -71,7 +71,7 @@ sudo env VETH_QUEUES=8 ./examples/tcpstream/setup.sh
 
 Workers sharing a peer receive ring can overflow it at high rates. Queue
 selection depends on the sending CPU modulo the peer RX queue count, so
-choose CPU IDs as well as enough queues to avoid collisions. xdperf warns
+choose CPU IDs as well as enough queues to avoid collisions. XDPerf warns
 when workers exceed its own veth’s active RX queue count, used as an estimate
 for the peer; it does not inspect the peer across namespaces.
 See the [veth tuning notes](../docs/ja/tips.md) for `ethtool -L` and active
@@ -104,7 +104,7 @@ flowchart LR
   ([XDP ate my packets](https://fedepaol.github.io/blog/2023/09/11/xdp-ate-my-packets-and-how-i-debugged-it)).
   This is why the **receive server is started first**; the requirement itself
   is measured by [simpleudp-no-rx-attach](simpleudp-no-rx-attach/), and the
-  reverse direction (echo `XDP_TX` back toward the sender, which xdperf covers
+  reverse direction (echo `XDP_TX` back toward the sender, which XDPerf covers
   by attaching `xdp_pass_dummy`/`xdp_rx` to its own device while sending) by
   [simpleudp-echo](simpleudp-echo/)
 - Verification uses the delta of the receiver veth's `ethtool -S` counters

@@ -41,7 +41,7 @@
         const home = document.createElement('a');
         home.className = 'book-home';
         home.href = path_to_root + 'index.html';
-        home.textContent = 'xdperf';
+        home.textContent = 'XDPerf';
         home.setAttribute('aria-label', document.querySelector('.menu-title').textContent);
         sidebar.prepend(home);
 

@@ -15,8 +15,8 @@ from pathlib import Path
 
 LANGS = ("ja", "en")
 OUTLINE_FILES = {"ja": "docs/OUTLINE.md", "en": "docs/OUTLINE.en.md"}
-DEFAULT_TITLES = {"ja": "xdperf ドキュメント", "en": "xdperf documentation"}
-# "# xdperf ドキュメント構成" names the book "xdperf ドキュメント".
+DEFAULT_TITLES = {"ja": "XDPerf ドキュメント", "en": "XDPerf documentation"}
+# "# XDPerf ドキュメント構成" names the book "XDPerf ドキュメント".
 TITLE_SUFFIX_RE = {"ja": re.compile(r"構成$"), "en": re.compile(r"\s+outline$", re.I)}
 # An entry is "- [title](path) | summary", optionally followed by
 # "| see: path" naming another page of the same outline that covers the

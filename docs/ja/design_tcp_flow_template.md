@@ -243,7 +243,7 @@ BPF_PROG_RUN では SYN、データ、短い末尾、FIN、再送、RX の ACK �
 2 グループ以上の MAC/IP/DSCP/TTL/オプションが混ざらないこと、QinQ、IPv6 flow label、RX の長さ検証、カプセル化なし応答、UDP LCO とエントロピーを含める。
 混合フレームの再利用には非ゼロの入力データを使い、ペイロード汚染を検出する。
 
-veth E2E は sudo で、送信側 xdperf と受信 netns の xdperf-sink を使う。
+veth E2E は sudo で、送信側 XDPerf と受信 netns の xdperf-sink を使う。
 段階 1 は Ethernet、VLAN、QinQ、IPv4/IPv6 と複数グループを検証する。
 段階 2 は Linux vxlan デバイスの内側でカーネル TCP を終端し、accepted/closed、受信バイト、送信 ledger の bytes_acked を照合する。
 既存 examples と全 Go テストも実行し、BPF オブジェクト再生成後に検証する。
@@ -820,7 +820,7 @@ packet/dispatch error は全試行で 0 だった。
 `parse_failed` の詳細理由を既存パーサーから返すと、正常経路の戻り値処理・命令列にも影響する。
 今回はこの制約を優先し、詳細理由はまとめる。
 失敗経路の再解析は既存の層パーサーを再利用し、末端の ARP/ND や通常の非 TCP を補助的に識別する。
-不正なパケットと未対応形式の判別には限界があり、これらの値だけで xdperf 応答の取りこぼしとは断定できない。
+不正なパケットと未対応形式の判別には限界があり、これらの値だけで XDPerf 応答の取りこぼしとは断定できない。
 通常 UDP を受信する既存 tail call と PASS/DROP/TX の挙動は維持する。
 
 Go は全 CPU 分を合算し、mixed final statistics と `xdperf.mixed.rx` ObservableCounter (`reason` 属性、単位 `{packet}`) に出す。

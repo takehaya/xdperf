@@ -3,9 +3,9 @@
 
 <img src="../website/logo.png" width="240" alt="">
 
-# xdperf <span>ドキュメント</span>
+# XDPerf <span>ドキュメント</span>
 
-xdperf は XDP（eXpress Data Path）からパケットを送信するトラフィックジェネレータです。DPDK は使わず、Go で書かれた単一のバイナリで動作します。
+XDPerf は XDP（eXpress Data Path）からパケットを送信するトラフィックジェネレータです。DPDK は使わず、Go で書かれた単一のバイナリで動作します。
 WebAssembly プラグインで、UDP パケットの送信やトンネル経由の送信のほか、実際に TCP 接続を確立してデータを送信するフローも指定できます。
 
 [インストール](#インストール)
@@ -32,7 +32,7 @@ WebAssembly プラグインで、UDP パケットの送信やトンネル経由�
 ## インストール
 
 あらかじめ `jq` をインストールしてください。
-スクリプトは、xdperf の最新版または `--version` で指定したバージョンを `/usr/local/bin` に、プラグインを `/usr/local/share/xdperf/plugins` にインストールします。
+スクリプトは、XDPerf の最新版または `--version` で指定したバージョンを `/usr/local/bin` に、プラグインを `/usr/local/share/xdperf/plugins` にインストールします。
 
 ```shell
 # 最新のリリース

@@ -3,10 +3,10 @@
 
 <img src="../website/logo.png" width="240" alt="">
 
-# xdperf <span>documentation</span>
+# XDPerf <span>documentation</span>
 
-xdperf is a network traffic generator that sends packets from XDP (eXpress Data Path), without DPDK.
-WebAssembly plugins describe the traffic, from plain UDP to tunnels and real TCP connections, and xdperf runs as a single Go binary.
+XDPerf is a network traffic generator that sends packets from XDP (eXpress Data Path), without DPDK.
+WebAssembly plugins describe the traffic, from plain UDP to tunnels and real TCP connections, and XDPerf runs as a single Go binary.
 
 [Install](#install)
 [CLI reference](../cli.md)
@@ -24,7 +24,7 @@ WebAssembly plugins describe the traffic, from plain UDP to tunnels and real TCP
 - <i class="fa fa-line-chart" aria-hidden="true"></i> [Export metrics over OTLP](../cli.md#--otlp-endpoint----otlp-interval----otlp-insecure----otlp-attributes)\
   Push TX and RX statistics to an OpenTelemetry Collector during a run.
 - <i class="fa fa-tachometer" aria-hidden="true"></i> [Compare veth and netkit](benchmarks/netkit-and-veth-io/README.md)\
-  See how xdperf compares with seven other ways to send packets, and which test topology to use.
+  See how XDPerf compares with seven other ways to send packets, and which test topology to use.
 
 </div>
 </div>

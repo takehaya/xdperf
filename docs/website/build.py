@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the xdperf documentation site with mdBook.
+"""Build the XDPerf documentation site with mdBook.
 
 The site has a Japanese book built from docs/OUTLINE.md in ja/ and an English
 book built from docs/OUTLINE.en.md in en/. Entries of the two outlines

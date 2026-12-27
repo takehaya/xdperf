@@ -422,8 +422,8 @@ class TestOutlines(unittest.TestCase):
         books = {lang: outline.parse_outline(ROOT, lang) for lang in outline.LANGS}
         outline.check_shape(books["ja"], books["en"])
         outline.check_files(books)
-        self.assertEqual(books["ja"].title, "xdperf ドキュメント")
-        self.assertEqual(books["en"].title, "xdperf documentation")
+        self.assertEqual(books["ja"].title, "XDPerf ドキュメント")
+        self.assertEqual(books["en"].title, "XDPerf documentation")
         pages = {lang: {p.repo_path: p for p in book.pages()} for lang, book in books.items()}
         # The English CLI reference keeps its path in docs/ and is in both books.
         for lang in outline.LANGS:
