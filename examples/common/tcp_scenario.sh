@@ -39,10 +39,16 @@
 #   request/response sizes and rounds per flow for v4respsrv / v6respsrv
 #   LINUX_RESP_REQ (128) / LINUX_RESP_BYTES (95) / LINUX_RESP_CONNS (4) /
 #   LINUX_RESP_CLOSE_AFTER (1) — request size, response file size, connection
-#   count, and --tcp-close-after (0 omits the flag) for linux4respsrv (keep
-#   LINUX_RESP_BYTES <= LINUX_RESP_REQ on veth: veth native XDP and generic
-#   XDP copy a cloned kernel-TCP skb into a buffer sized to the packet,
-#   leaving < 64 B of tailroom for bpf_xdp_adjust_tail)
+#   count, and --tcp-close-after (0 omits the flag) for linux4respsrv.
+#   --tcp-respond resizes the frame of the segment that completed the request
+#   via bpf_xdp_adjust_tail, needing tailroom for R minus that segment's
+#   payload (not R - Q). Physical NIC RX buffers have room in native XDP mode,
+#   whereas in generic mode the tailroom depends on the driver and on veth a
+#   cloned kernel-TCP skb is copied into a packet-sized buffer (< 64 B
+#   tailroom), so a request split over several segments can fail even with
+#   R <= Q (e.g. 2k:1k on veth when the last segment carries 600 B). Keep R no
+#   larger than the last request segment's payload (with a one-segment request
+#   like Q=128 here, R <= Q).
 
 COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -702,6 +708,10 @@ run_linux_respond_case() {
     fi
 
     print_info "case ${name}: socat ${conns} connections (${q}B req -> ${r}B file resp, ${close_desc}) -> ${target}"
+    # Reply tailroom is needed for R minus the completing segment's payload, not
+    # R - Q (see header comment); for a one-segment request (default Q=128) that
+    # reduces to R <= Q, while multi-segment overrides also need R <= last
+    # segment payload.
     if [ "$r" -gt "$q" ]; then
         print_error "case ${name}: LINUX_RESP_BYTES (${r}) > LINUX_RESP_REQ (${q}); keep R <= Q on veth with kernel-TCP clients (copied skb tailroom is < 64B)"
         return 1

@@ -109,17 +109,23 @@ sudo ./teardown.sh
   netem on the XDP side never drops anything. The loss cases add it where
   the kernel stack sends (netem on egress) and receives (tc `gact` random
   drop on ingress, after the pass-through XDP program).
-- **Copied TCP `sk_buff` tailroom with `--tcp-respond` (`linux4respsrv`).**
-  XDP live-frames (`v4respsrv`, `v6respsrv`) and physical NIC RX rings receive
-  into 2 KiB or page-sized buffers, so `bpf_xdp_adjust_tail` can grow a small
-  request `Q` into a larger response `R`. On `veth` (native mode) and in
-  generic XDP mode, the kernel copies a cloned TCP `sk_buff` from a local
-  socket (`socat`, `curl`) into a buffer sized to the packet (rounded up to
-  64 B, leaving under 64 B of tailroom; a retransmission occasionally gets a
-  larger buffer). When `R - Q` exceeds that tailroom, `bpf_xdp_adjust_tail`
-  fails (`build_errors`, no response sent). `linux4respsrv` therefore keeps
-  `R <= Q` (`LINUX_RESP_BYTES=95` <= `LINUX_RESP_REQ=128`) and rejects
-  `LINUX_RESP_BYTES > LINUX_RESP_REQ`.
+- **Receive-buffer tailroom with `--tcp-respond` (`linux4respsrv`).**
+  The responder resizes the frame of the segment that completed the request in
+  place with `bpf_xdp_adjust_tail`, so it needs tailroom for `R` minus that
+  segment's payload, not `R - Q`. XDP live-frames (`v4respsrv`, `v6respsrv`)
+  and physical NIC RX rings in native XDP mode use 2 KiB or page-sized buffers,
+  so they have room for `R > Q`. In generic XDP mode the tailroom depends on
+  the driver, and on `veth` the kernel copies a cloned TCP `sk_buff` from a
+  local socket (`socat`, `curl`) into a buffer sized to the packet (rounded up
+  to 64 B, leaving under 64 B of tailroom; a retransmission occasionally gets a
+  larger buffer). When `R` minus the completing segment's payload exceeds that
+  tailroom, `bpf_xdp_adjust_tail` fails (`build_errors`, no response sent), so
+  a request split over several segments can fail even with `R <= Q` (for
+  example `2k:1k` on veth when the last segment carries 600 B). On `veth` with
+  kernel-TCP clients or in generic XDP mode, keep `R` no larger than the last
+  request segment's payload (with a one-segment request, `R <= Q`);
+  `linux4respsrv` sends a one-segment 128-byte request (`LINUX_RESP_REQ=128`),
+  keeps `LINUX_RESP_BYTES=95`, and rejects `LINUX_RESP_BYTES > LINUX_RESP_REQ`.
 - **Losses.** The veth `xdp_ring` holds 256 frames; a burst from the sender
   overflows it (visible as `RX dropped` on the receive veth) and the tagged
   path drains more slowly than the untagged one. Expect retransmissions in
