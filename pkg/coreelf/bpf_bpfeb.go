@@ -316,7 +316,7 @@ type BpfTcpSrvFlow struct {
 	RespsSent    uint32
 	PeerMss      uint16
 	PeerWscale   uint8
-	Pad          uint8
+	RespPending  uint8
 	BytesRcvd    uint64
 	LastNs       uint64
 }
