@@ -403,7 +403,7 @@ On a kernel with lazy or full preemption, anything else on the host that changes
 In a run with two or more workers, a worker that has released nothing for about 20 ms although a packet is due (15 to 25 ms after the packet was due) makes the other workers end their calls at once, which lets the change complete. The packets due meanwhile leave late, in one burst. Each time this happens a warning is logged and `pacing.stall_reactions` in the summary goes up.
 For one attach followed by one detach, packets were then 31 to 41 ms late at most, instead of 0.5 to 0.9 s (measured at 1000 pps with 2 to 8 workers on veth, kernel 7.0, with a spare CPU for the helper thread).
 The pause is longer when a second change is already queued, when changes follow each other closely, or when no CPU is spare (54 to 71 ms in a test build that did not use the helper thread for this).
-Another process that stays in `bpf_prog_run` for long, such as a second scheduled XDPerf, can extend it to a second or so, because this run cannot end that process's calls. On such kernels only one scheduled run per host is supported.
+Another process that stays in `bpf_prog_run` for long, such as a second scheduled XDPerf run, can extend it to a second or so, because this run cannot end that process's calls. On such kernels only one scheduled run per host is supported.
 Do not change XDP programs or start other XDPerf runs beside a scheduled run when its spacing matters, and check `pacing.late_max_ns` afterwards.
 A run starts about 100 ms after setup, which leaves time to enter `bpf_prog_run`.
 For bursts, Poisson arrivals or other patterns, let the plugin return a schedule; see [Departure times](../plugins/README.md#departure-times).

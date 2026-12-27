@@ -30,7 +30,7 @@ flowchart LR
 
 ## Cases
 
-| case | destination | XDPerf flags |
+| case | destination | `xdperf run` flags |
 |---|---|---|
 | `v4` | `192.168.110.2:5201` | |
 | `v6` | `[fd00:110::2]:5201` | |

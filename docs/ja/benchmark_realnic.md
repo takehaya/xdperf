@@ -11,13 +11,13 @@ XDPerf を実機の 100G NIC で計測した。
 ```mermaid
 flowchart LR
     subgraph H1["送信/Both ホスト (Ubuntu 24.04 / kernel 6.15)"]
-        s["xdperf<br/>片方向: 送信<br/>往復: Both Mode (send+recv)"]
+        s["XDPerf<br/>片方向: 送信<br/>往復: Both Mode (send+recv)"]
         n1["enp138s0f0np0<br/>Intel E810-C 100G (ice)"]
         s --- n1
     end
     subgraph H2["対向ホスト ocxma-trex (Ubuntu 22.04 / kernel 6.8)"]
         n2["enp138s0f0np0<br/>Intel E810-C 100G (ice)"]
-        r["xdperf<br/>片方向: --recv<br/>往復: --recv --swap-resp (エコー)"]
+        r["XDPerf<br/>片方向: --recv<br/>往復: --recv --swap-resp (エコー)"]
         n2 --- r
     end
     n1 == "100G 直結 (back-to-back)" ==> n2

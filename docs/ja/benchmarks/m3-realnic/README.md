@@ -22,7 +22,7 @@
 |---|---|
 | 測定日 | 2026-10-23（JST） |
 | ソース / ビルド | `9e66b63`、Go 1.25.5。バイナリの version 表示は `dev, none, unknown, unknown` |
-| XDPerf の SHA-256 | `11be3d913fb8338fe4345b4bc45797d31c68ee53f62d59078b33eaf03669163c`（両 VM で一致） |
+| `xdperf` バイナリの SHA-256 | `11be3d913fb8338fe4345b4bc45797d31c68ee53f62d59078b33eaf03669163c`（両 VM で一致） |
 | 仮想化 / CPU | KVM、64 vCPU、Intel Xeon 6746E、NUMA 1 ノード |
 | カーネル | `6.17.0-41-generic` |
 | NIC | ConnectX-7 MT2910 |

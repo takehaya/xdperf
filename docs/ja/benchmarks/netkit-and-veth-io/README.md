@@ -4,18 +4,18 @@
 
 ## 要約
 
-`veth` と `netkit` は、コンテナや Kubernetes の Pod をホストにつなぐ仮想デバイスである。この文書は、XDP を使うトラフィックジェネレータ `xdperf` の送出性能を記録する。記録には、`xdperf` で負荷をかけて測った `veth` と `netkit-bpf` の差、および測定環境の組み方も含まれる。
+`veth` と `netkit` は、コンテナや Kubernetes の Pod をホストにつなぐ仮想デバイスである。この文書は、XDP を使うトラフィックジェネレータ XDPerf の送出性能を記録する。記録には、XDPerf で負荷をかけて測った `veth` と `netkit-bpf` の差、および測定環境の組み方も含まれる。
 
-1. **`veth` ペア上で、`xdperf` は他の 7 種の送出機構より 5.4〜22 倍速い（1 章）**。送信 1 コア、64 B の UDP で、`xdperf` は 9.56 Mpps を記録した。2 位の `AF_XDP`（コピーモード）は 1.78 Mpps であった。他の 7 種（`AF_XDP`、`io_uring`、`AF_PACKET` の 3 方式、カーネルの `pktgen`、UDP ソケット）は、1 パケットごとに `sk_buff` を確保する。`xdperf` は `sk_buff` を確保せず、カーネル内のフレームを再利用する。`sk_buff` を確保する 7 種の送出速度は、`veth`（5 回の平均）でも `netkit` でも 1 コアあたり 1.8 Mpps 未満であった。
-2. **受信 Pod の接続を `veth` から `netkit-bpf` に替えると、単一ホスト（5 回の平均）では `xdperf` で測った TCP のスループットが最大 32% 上がった。100GbE（各 1 回の測定）では、TCP のスループットが最大 35% 上がった（2 章）**。
+1. **`veth` ペア上で、XDPerf は他の 7 種の送出機構より 5.4〜22 倍速い（1 章）**。送信 1 コア、64 B の UDP で、XDPerf は 9.56 Mpps を記録した。2 位の `AF_XDP`（コピーモード）は 1.78 Mpps であった。他の 7 種（`AF_XDP`、`io_uring`、`AF_PACKET` の 3 方式、カーネルの `pktgen`、UDP ソケット）は、1 パケットごとに `sk_buff` を確保する。XDPerf は `sk_buff` を確保せず、カーネル内のフレームを再利用する。`sk_buff` を確保する 7 種の送出速度は、`veth`（5 回の平均）でも `netkit` でも 1 コアあたり 1.8 Mpps 未満であった。
+2. **受信 Pod の接続を `veth` から `netkit-bpf` に替えると、単一ホスト（5 回の平均）では XDPerf で測った TCP のスループットが最大 32% 上がった。100GbE（各 1 回の測定）では、TCP のスループットが最大 35% 上がった（2 章）**。
    - `netkit-bpf` は、`netkit` に BPF の転送プログラム（`bpf_redirect_peer` など）を組み合わせた構成である。比較対象の `veth` は、カーネルの転送を使う。
    - BPF プログラムなしの `netkit`（`netkit-l2`、`netkit-l3`）については、この文書は実機での結果だけを載せている。両モードと `veth` との差は、持続 TCP の 12 条件のうち 11 条件で ±3% 以内であった。
-   - 単一ホストの測定では、GRO がセグメントを束ねる条件ほど、向上の幅が小さかった。これは、束ねられたセグメントが 1 つのパケットとして Pod の境界を通るためである。`iperf3 -P 4` での向上の幅は +4%（±2.9 pt）であった。この向上の幅は、測定のばらつきと同程度であった。`xdperf` は、フロー数を増やすか、送信側で `ip_id: "shared"` を指定することで、受信側の設定を変えずに GRO の集約を抑えられる。
-   - `xdperf` で測った向上の幅は、単一ホストの 16〜256 フローで +16〜32%（5 回の平均）であった。実機での測定は各 1 回であった。実機での向上の幅は、100GbE では +0.8〜35%、400GbE では -0.3〜+10% であった。
+   - 単一ホストの測定では、GRO がセグメントを束ねる条件ほど、向上の幅が小さかった。これは、束ねられたセグメントが 1 つのパケットとして Pod の境界を通るためである。`iperf3 -P 4` での向上の幅は +4%（±2.9 pt）であった。この向上の幅は、測定のばらつきと同程度であった。XDPerf は、フロー数を増やすか、送信側で `ip_id: "shared"` を指定することで、受信側の設定を変えずに GRO の集約を抑えられる。
+   - XDPerf で測った向上の幅は、単一ホストの 16〜256 フローで +16〜32%（5 回の平均）であった。実機での測定は各 1 回であった。実機での向上の幅は、100GbE では +0.8〜35%、400GbE では -0.3〜+10% であった。
    - 短命な TCP 接続の毎秒接続数（CPS）の `veth` に対する差は、`netkit-bpf` では 400GbE で +46%、100GbE で +3% であった。ただし、BPF プログラムなしの `netkit-l2` と `netkit-l3` の CPS の差も、100GbE ではいずれも +3% であった。400GbE での CPS の差は、`netkit-l2` が +28%、`netkit-l3` が -1% であった。モード間のばらつきは大きい。
-3. **受信経路の BPF プログラムにフロー別（5-tuple）のカウンタを加えても、スループットの低下は測定のばらつきの範囲内であった（2 章）**。カウンタの保存先は `LRU_HASH` マップ（65,536 エントリ）である。GRO がセグメントを束ねない条件では、カウンタの値は全フローで `xdperf` のフロー別送信記録（`--tcp-flow-report`）と一致した。
-4. **`netkit` の試験では、`xdperf` は `veth` か物理 NIC から送信する。受信 Pod の接続だけが `veth` と `netkit` で差し替えられる（3 章）**。`xdperf` は `netkit` から直接送信できない。`netkit` が XDP フレームの送信（`.ndo_xdp_xmit`）を実装していないためである。3 章は、この構成を単一ホスト、実機 2 ノード、Kubernetes + Cilium のそれぞれについて示す。Cilium で必要な設定は、3.3 節の早見表にまとまっている。
-5. **`veth` での `xdperf` の送出性能は、キュー数と worker 数にほぼ比例して伸びる（3.4 節）**。worker は `xdperf` の送信スレッドである。1 つの worker が 1 コアを使う。単一ホストの 32 キュー、32 worker で、`xdperf` は 64 B の UDP で 301.5 Mpps を記録した。TCP の送出性能は 225.7 Gbps であった。TCP の対向は `xdperf` の XDP レスポンダ（`--tcp-server`）で、再送は 0 であった。CNI が作る `veth` の有効なキューは 1 つである。キュー数は作成後に `ethtool -L` で増やせる（1 キューで作成した `veth` ペアで確認）。Pod に CPU 制限がある場合、利用者は worker 数を制限以下にする必要がある。利用者は、割り当てられた CPU を `--cpu-mode` で明示する。キュー数は、CPU 番号どうしが衝突しない値である必要がある。これらの設定が合わないと、`xdperf` は起動に失敗するか、送出性能が約 1/4〜1/16 に落ちる。
+3. **受信経路の BPF プログラムにフロー別（5-tuple）のカウンタを加えても、スループットの低下は測定のばらつきの範囲内であった（2 章）**。カウンタの保存先は `LRU_HASH` マップ（65,536 エントリ）である。GRO がセグメントを束ねない条件では、カウンタの値は全フローで XDPerf のフロー別送信記録（`--tcp-flow-report`）と一致した。
+4. **`netkit` の試験では、XDPerf は `veth` か物理 NIC から送信する。受信 Pod の接続だけが `veth` と `netkit` で差し替えられる（3 章）**。XDPerf は `netkit` から直接送信できない。`netkit` が XDP フレームの送信（`.ndo_xdp_xmit`）を実装していないためである。3 章は、この構成を単一ホスト、実機 2 ノード、Kubernetes + Cilium のそれぞれについて示す。Cilium で必要な設定は、3.3 節の早見表にまとまっている。
+5. **`veth` での XDPerf の送出性能は、キュー数と worker 数にほぼ比例して伸びる（3.4 節）**。worker は XDPerf の送信スレッドである。1 つの worker が 1 コアを使う。単一ホストの 32 キュー、32 worker で、XDPerf は 64 B の UDP で 301.5 Mpps を記録した。TCP の送出性能は 225.7 Gbps であった。TCP の対向は XDPerf の XDP レスポンダ（`--tcp-server`）で、再送は 0 であった。CNI が作る `veth` の有効なキューは 1 つである。キュー数は作成後に `ethtool -L` で増やせる（1 キューで作成した `veth` ペアで確認）。Pod に CPU 制限がある場合、利用者は worker 数を制限以下にする必要がある。利用者は、割り当てられた CPU を `--cpu-mode` で明示する。キュー数は、CPU 番号どうしが衝突しない値である必要がある。これらの設定が合わないと、XDPerf は起動に失敗するか、送出性能が約 1/4〜1/16 に落ちる。
 
 測定環境は、単一ホスト（Xeon 6746E、64 vCPU）、100GbE の 2 ノード（ConnectX-5、EPYC 7282）、400GbE の 2 ノード（ConnectX-7、Core i9-12900K）の 3 種類である。
 
@@ -24,13 +24,13 @@
 コンテナ・Kubernetes データパス（`veth` および `netkit`）における以下の 4 点を記録する。
 
 1. **`veth` / `netkit` 1 コアにおける Linux 全 8 種のパケット送出機構の比較（`veth` は `n=5` 反復、[veth_io_summary.csv](veth_io_summary.csv)）（1 章）**:
-   - `xdperf`（`BPF_F_TEST_XDP_LIVE_FRAMES` + カーネル内 XDP Diff）と、`AF_XDP`（`XDP_COPY`）、`io_uring`（`IORING_OP_SEND`）、`AF_PACKET`（`sendmmsg` / `send()` / `PACKET_MMAP`）、カーネル標準 `pktgen`（`pktgen.ko`）、標準 UDP ソケット（`sendmmsg`）の同一条件比較、および `netkit` 直接送信時に現れる「`sk_buff` 割り当ての壁（1.66 Mpps）」。
+   - XDPerf（`BPF_F_TEST_XDP_LIVE_FRAMES` + カーネル内 XDP Diff）と、`AF_XDP`（`XDP_COPY`）、`io_uring`（`IORING_OP_SEND`）、`AF_PACKET`（`sendmmsg` / `send()` / `PACKET_MMAP`）、カーネル標準 `pktgen`（`pktgen.ko`）、標準 UDP ソケット（`sendmmsg`）の同一条件比較、および `netkit` 直接送信時に現れる「`sk_buff` 割り当ての壁（1.66 Mpps）」。
 2. **`veth` vs `netkit`（`netkit-l2` / `netkit-l3` / `netkit-bpf`）および 5-Tuple `LRU_HASH` カウンタの単一ホスト（`n=5`）・100GbE（ConnectX-5）・400GbE（ConnectX-7）実測（[netkit_summary.csv](netkit_summary.csv)）（2 章）**:
-   - `iperf3`（GSO/GRO ON vs OFF）と `xdperf` の対照、標準 `ip_id: "flow"` でのフロー数スケーリングと送信側 GRO 制御（`ip_id: "shared"`）、短命 TCP（CPS）における `/proc/net/softnet_stat` 理論値一致（`13.00 → 10.00` 回/接続）、高 PPS UDP フラッド＋TCP 混合、および 5-tuple `LRU_HASH`（65,536 エントリ）の負荷と `--tcp-flow-report` 送信記録照合。
+   - `iperf3`（GSO/GRO ON vs OFF）と XDPerf の対照、標準 `ip_id: "flow"` でのフロー数スケーリングと送信側 GRO 制御（`ip_id: "shared"`）、短命 TCP（CPS）における `/proc/net/softnet_stat` 理論値一致（`13.00 → 10.00` 回/接続）、高 PPS UDP フラッド＋TCP 混合、および 5-tuple `LRU_HASH`（65,536 エントリ）の負荷と `--tcp-flow-report` 送信記録照合。
 3. **単一ホスト・実機 100G/400G・Kubernetes + Cilium（`datapathMode=veth` / `netkit`）における推奨実験トポロジと必須設定（3.1〜3.3 節）**:
    - なぜ送信側を `.ndo_xdp_xmit` 対応デバイスに置く非対称トポロジが必要か、および Cilium 環境でハマりやすい設定（`lxc*` の GRO、`--xdp-mode generic`、`socketLB.hostNamespaceOnly`、`hostNetwork` / `CiliumNodeConfig`）の早見表。
 4. **マルチキュー `veth` のスケーリングと Kubernetes Pod での注意点（3.4 節）**:
-   - `veth` のキュー数と `xdperf` の worker 数を `1` から `32` まで増やしたときの UDP と TCP の送信性能、CNI が作成した 1 キューの `veth` を Pod の起動後に `ethtool -L` でマルチキュー化する手順と効果、および cgroup の CPU 制限（CFS クォータ、`cpuset.cpus`）がある Pod での挙動と対策。
+   - `veth` のキュー数と XDPerf の worker 数を `1` から `32` まで増やしたときの UDP と TCP の送信性能、CNI が作成した 1 キューの `veth` を Pod の起動後に `ethtool -L` でマルチキュー化する手順と効果、および cgroup の CPU 制限（CFS クォータ、`cpuset.cpus`）がある Pod での挙動と対策。
 
 再現スクリプトは [docs/ja/scripts/bench_veth_io.sh](../../scripts/bench_veth_io.sh)、[docs/ja/scripts/bench_netkit.sh](../../scripts/bench_netkit.sh)、[docs/ja/scripts/bench_netkit_realnic.sh](../../scripts/bench_netkit_realnic.sh) に収録している。
 
@@ -56,9 +56,9 @@
 | **7** | **カーネル標準 `pktgen`<br>(`pktgen.ko`, 16,384 ポートスイープ, `clone_skb 0`)** | 100% カーネルスレッド (`kpktgend`) 内だが、可変ヘッダー生成のたびに `pktgen_alloc_skb()`＋チェックサム計算＋`veth_xmit` (SKB 経路) | `632,570 ± 3,772 PPS` | `1,580.9 ns` | `0.324 Gbps` | **`xdperf` が 15.11 倍高速** |
 | **8** | **標準 UDP ソケット<br>(`AF_INET` `SOCK_DGRAM` + `sendmmsg` batch=64)** | UDP/IP スタック横断＋毎パケット `sk_buff` 確保＋コピー | `425,993 ± 5,682 PPS` | `2,347.5 ns` | `0.218 Gbps` | **`xdperf` が 22.44 倍高速** |
 
-### 1.3 カーネル内部コードパスによるナノ秒単位の考察（なぜ `xdperf` が `AF_XDP` より 5.38 倍高速なのか）
+### 1.3 カーネル内部コードパスによるナノ秒単位の考察（なぜ XDPerf が `AF_XDP` より 5.38 倍高速なのか）
 
-1. **`xdperf`（`104.6 ns / pkt` = `9.56 Mpps`）の内部経路**:
+1. **XDPerf（`104.6 ns / pkt` = `9.56 Mpps`）の内部経路**:
    - `net/bpf/test_run.c` の `bpf_test_run_xdp_live()` は、カーネル内の `page_pool` から確保した `xdp_frame` を 64 パケット単位でバッチ処理し、1 回の `bpf_prog_test_run_opts` システムコール内で何百万回もインプレースでリサイクルする。
    - **システムコールは 1 回のみ、`struct sk_buff` の確保（`kmem_cache_alloc`）は 0 回、ユーザー空間とのメモリコピーも 0 回** である。
    - 各イテレーションでは L1 キャッシュ上のベースパケットに対して XDP プログラム（`xdp_tx`）が事前計算済みの `DiffEntry`（2 バイトのポート番号＋2 バイトのキャッシュ済みチェックサム差分）を上書きし（約 15〜20 ns）、`veth_xdp_xmit()` で対向の `xdp_ring` に直接ポインタを積み、対向の `XDP_DROP` が即座に `page_pool` のキャッシュリングへページを返却（`__page_pool_put_page`）する。
@@ -96,7 +96,7 @@
      - `1.66 Mpps` は `netkit` ペアでの実測値であり、デバイスによらない上限ではない。`veth` ペア上の `AF_XDP (XDP_COPY)` は `1.78 Mpps` であった（1.2 節）。
      - 対向でのパケットの破棄方法も、`veth` ペア（Native XDP の `XDP_DROP`）と `netkit` ペア（TC ingress）で異なる。そのため、両ペアの数値の差は、デバイスの差だけでは説明できない。
      - 1 パケットごとに `sk_buff` を確保する 7 種の送出機構は、どちらのデバイスでも 1 コアあたり `1.8 Mpps` 未満にとどまった（`veth` は 5 回の平均）。
-  2. 一方、`netkit` 自体は `.ndo_xdp_xmit` を持たないため、`netkit` 上で直接 `sk_buff` をバイパスすることはできない。だからこそ、「送信側は `.ndo_xdp_xmit` を持つ `veth` や物理 NIC 上の `xdperf`（`page_pool` + `xdp_frame` を使い、`sk_buff` を確保しない）で駆動し、受信側 Pod の `netkit` へ `bpf_redirect_peer` で流し込む」という非対称トポロジが技術的に理にかなっている。
+  2. 一方、`netkit` 自体は `.ndo_xdp_xmit` を持たないため、`netkit` 上で直接 `sk_buff` をバイパスすることはできない。だからこそ、「送信側は `.ndo_xdp_xmit` を持つ `veth` や物理 NIC 上の XDPerf（`page_pool` + `xdp_frame` を使い、`sk_buff` を確保しない）で駆動し、受信側 Pod の `netkit` へ `bpf_redirect_peer` で流し込む」という非対称トポロジが技術的に理にかなっている。
 
 ---
 
@@ -106,9 +106,9 @@
 
 ### 2.1 単一ホスト 64 vCPU における `n=5` 反復測定（平均 ± SD）
 
-1. **`iperf3`（GSO/GRO ON vs OFF）と `xdperf` の直接対照**:
+1. **`iperf3`（GSO/GRO ON vs OFF）と XDPerf の直接対照**:
    - 既定の `iperf3 -P 4`（GSO/GRO ON）では 64 KiB の super-skb に束ねられるため `Softnet/seg`（`/proc/net/softnet_stat` 処理回数 / 1448B セグメント数）が **`0.05〜0.06`** まで低下し、`veth`（`144.36 ± 3.44 Gbps`）と `netkit-bpf`（`150.26 ± 2.87 Gbps`）の差は **`+4.12% ± 2.89 pt`** に隠れる。
-   - `xdperf` は受信側オフロード設定に一切触れずに非集約セグメント負荷（`Softnet/seg = 2.51 → 2.00`）を生成し、`1w/16f` で **`+16.71% ± 1.40 pt`**、`4w/64f` で **`+19.90% ± 1.18 pt`** の差を分離できる。
+   - XDPerf は受信側オフロード設定に一切触れずに非集約セグメント負荷（`Softnet/seg = 2.51 → 2.00`）を生成し、`1w/16f` で **`+16.71% ± 1.40 pt`**、`4w/64f` で **`+19.90% ± 1.18 pt`** の差を分離できる。
 2. **標準の `ip_id: "flow"`（フロー別連番）のまま並行フロー数を増やした際のスケーリング（`n=5`）**:
    - `1w / 1f (win=16)`: `veth` `256,046 ± 4,112` vs `netkit-bpf` `260,000 ± 4,155 segs/s`（**`+1.55% ± 0.65 pt`**、`Softnet/seg = 0.65 → 0.54`、単一フローは GRO で集約）
    - `1w / 16f (win=8)`: `veth` `225,852 ± 1,566` vs `netkit-bpf` `262,939 ± 2,194 segs/s`（**`+16.42% ± 0.62 pt`**、`Softnet/seg = 2.51 → 2.00`）
@@ -168,7 +168,7 @@ BPF プログラムなしの `netkit-l2` と `netkit-l3` は、12 条件のう�
 
 ## 3. 推奨実験トポロジ（単一ホスト・実機 100G/400G・Kubernetes + Cilium）
 
-1.4 節で示したとおり、`netkit` は `.ndo_xdp_xmit` を持たない。そのため、`xdperf`（`BPF_F_TEST_XDP_LIVE_FRAMES`）は `netkit` から直接送信できない。`netkit` 自体を送信デバイスにした場合、測定した 7 種の送出機構は最速でも `1.66 Mpps`（`sk_buff` 割り当ての壁）にとどまった。
+1.4 節で示したとおり、`netkit` は `.ndo_xdp_xmit` を持たない。そのため、XDPerf（`BPF_F_TEST_XDP_LIVE_FRAMES`）は `netkit` から直接送信できない。`netkit` 自体を送信デバイスにした場合、測定した 7 種の送出機構は最速でも `1.66 Mpps`（`sk_buff` 割り当ての壁）にとどまった。
 
 そのため、データパスや BPF プラグインを評価する際は、**「送信側（Load Generator）は常に `.ndo_xdp_xmit` を持つデバイス（`veth` / 物理 NIC / SR-IOV VF）に置き、テスト対象（DUT）側の Pod 境界だけを `veth` と `netkit` で差し替える『非対称トポロジ』」** を基本とする。
 
@@ -249,8 +249,8 @@ Kubernetes クラスタ上で Cilium を動かしている場合、Cilium の `b
 
 - **必須の 3 設定（忘れるとパケットが送出されない）**:
   1. **送信ノードのホスト側 `lxcXXX` で `ethtool -K lxcXXX gro on` を有効化する**: Cilium は既定でホスト側 `lxc*` の GRO を `off` にするが、Linux カーネルの `veth_xdp_xmit()` は対向に XDP も GRO も無い（`rq->napi == NULL`）と live-frame をすべて破棄する仕様のため、送信 Pod 対向の `lxcXXX` だけ `gro on` にする。
-  2. **送信 Pod 内の `xdperf` に `--xdp-mode generic` を指定する**: Cilium は `lxc*` に TCX（`cil_from_container`）をアタッチしており XDP をアタッチしていないため、Pod 側で `native` にすると `veth_xdp_flush()` が対向 NAPI を起こせない。`--xdp-mode generic` なら `dev_queue_xmit()` 経由で確実に `cil_from_container` へ入る。
-  3. **宛先に `ClusterIP`（Service）を使う場合は `socketLB.hostNamespaceOnly=true` にする**: 既定の Socket-LB は `connect()` syscall をフックするため、ソケットを使わない `xdperf` の SYN は未変換のまま出る。Pod 間直通は **Pod IP 直指定** でそのまま動作し、Service LB を通したい場合は `socketLB.hostNamespaceOnly=true` でパケット単位の Service 変換を有効化する。
+  2. **送信 Pod 内の XDPerf に `--xdp-mode generic` を指定する**: Cilium は `lxc*` に TCX（`cil_from_container`）をアタッチしており XDP をアタッチしていないため、Pod 側で `native` にすると `veth_xdp_flush()` が対向 NAPI を起こせない。`--xdp-mode generic` なら `dev_queue_xmit()` 経由で確実に `cil_from_container` へ入る。
+  3. **宛先に `ClusterIP`（Service）を使う場合は `socketLB.hostNamespaceOnly=true` にする**: 既定の Socket-LB は `connect()` syscall をフックするため、ソケットを使わない XDPerf の SYN は未変換のまま出る。Pod 間直通は **Pod IP 直指定** でそのまま動作し、Service LB を通したい場合は `socketLB.hostNamespaceOnly=true` でパケット単位の Service 変換を有効化する。
 
 #### (B) Cilium `bpf.datapathMode=netkit`（または `netkit-l2`）の場合
 通常の Pod の `eth0` は `netkit`（`.ndo_xdp_xmit` 非対応）になるため、受信側は通常の Cilium `netkit` Pod とし、送信側は以下の **2A** または **2B** を選ぶ。
@@ -289,7 +289,7 @@ Kubernetes クラスタ上で Cilium を動かしている場合、Cilium の `b
 
 #### (1) マルチキュー `veth` の線形スケーリング上限（64 vCPU Xeon 6746E, Linux `6.17.0-41-generic`）
 
-`veth` のキュー数（`numtxqueues N numrxqueues N`）と `xdperf` の worker 数（`--parallelism N`）を `1 → 32` まで増やした際の単一ホスト `veth` ペアでの実測値：
+`veth` のキュー数（`numtxqueues N numrxqueues N`）と XDPerf の worker 数（`--parallelism N`）を `1 → 32` まで増やした際の単一ホスト `veth` ペアでの実測値：
 
 | `veth` キュー数 / Worker 数 | 64B UDP (16,384 ポートスイープ, 対向 `--recv`) | ステートフル双方向 TCP (MSS 1448, 対向 `--tcp-server` XDP レスポンダ) | TCP 再送数 (`RTX`) |
 |---:|---:|---:|---:|
@@ -327,7 +327,7 @@ sudo ethtool -K "$HOST_LXC" gro on
 Kubernetes Pod に CPU 制限（`resources.limits.cpu`）を設定している場合、cgroup の制限方式によって以下の **3 つの現象** が発生することを実機（cgroup v2 / `systemd-run --scope`）で検証した。
 
 ##### 検証 A：標準の CFS クォータ制限（`CPUQuota=200%` ＝ `limits.cpu: "2"`）で `--parallelism` を超過させた場合のスロットリング崩壊
-`xdperf` の各 TX worker は 1 コアを 100% 消費するため、2 vCPU クォータ（100ms 周期あたり 200ms の CPU 時間）の cgroup 内で worker 数（`--parallelism`）を `2 → 8 → 16` に増やすと、100ms 周期の途中でクォータを使い果たして全 worker が CFS スケジューラにより強制凍結され、TCP の ACK 処理とウィンドウ進行がストールして性能が激減する：
+XDPerf の各 TX worker は 1 コアを 100% 消費するため、2 vCPU クォータ（100ms 周期あたり 200ms の CPU 時間）の cgroup 内で worker 数（`--parallelism`）を `2 → 8 → 16` に増やすと、100ms 周期の途中でクォータを使い果たして全 worker が CFS スケジューラにより強制凍結され、TCP の ACK 処理とウィンドウ進行がストールして性能が激減する：
 
 | cgroup CFS クォータ設定 | `--parallelism` (Worker 数) | Goodput (Gbps) | Data Segs/s | `window_stalls` | 挙動 |
 |---|---:|---:|---:|---:|---|

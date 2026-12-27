@@ -49,7 +49,7 @@ scripts/vmlab/vmlab.sh down           # = make vmlab-down
 scripts/vmlab/vmlab.sh clean          # overlay/seed/log 削除（ベースイメージは残す）
 ```
 
-VM 内では `out/` が `/mnt/xdperf` に read-only マウントされる。XDPerf は
+VM 内では `out/` が `/mnt/xdperf` に read-only マウントされる。XDPerf のバイナリは
 `/mnt/xdperf/bin/xdperf`、プラグインは `--plugin-path /mnt/xdperf/bin` で参照する。
 データ NIC は両 VM とも `data`（`set-name` で固定）。
 

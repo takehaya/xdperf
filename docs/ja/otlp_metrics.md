@@ -96,7 +96,7 @@ docker run --rm --network host \
     otel/opentelemetry-collector:latest
 ```
 
-XDPerf を `--otlp-endpoint localhost:4317 --otlp-insecure` 付きで実行すると、Collector のログに `xdperf.packets` などが表示されます。
+`xdperf run` を `--otlp-endpoint localhost:4317 --otlp-insecure` 付きで実行すると、Collector のログに `xdperf.packets` などが表示されます。
 
 ## Prometheus + Grafana に流す
 
