@@ -46,8 +46,22 @@ flowchart LR
 | `v6manysrv` | `[fd00:110::2]:5201` | XDP on both ends, `MANY_FLOWS` (64) concurrent flows of `MANY_BYTES` (64m), window `BIG_WINDOW` (64) |
 | `v4cpssrv` | `192.168.110.2:5201` | one worker, target rate `CPS` (2000) connections/s for `CPS_SECONDS` (3); at least 80% of the target must start |
 | `v4cpspollsrv` | `192.168.110.2:5201` | the same with `--tcp-poll-interval 2ms`: each TX run has to make up several starts |
+| `v4respsrv` / `v6respsrv` | `192.168.110.2:5201` / `[fd00:110::2]:5201` | `tcpflow.go` (`FLOWS` connections, `RESP_ROUNDS` (10) rounds of `RESP_REQ` (128) request bytes and `RESP_BYTES` (521) response bytes) against `--tcp-server --tcp-respond Q:R` |
+| `linux4respsrv` | `socat` → `192.168.110.2:5201` | `LINUX_RESP_CONNS` (4) kernel-TCP connections sending `LINUX_RESP_REQ` (128) bytes into `--tcp-server --tcp-respond Q:R --tcp-close-after 1 --tcp-respond-file <file>` (`R` = `LINUX_RESP_BYTES`, 95), requiring server FIN and comparing received bytes with `cmp` |
 
 The `v4cps*` cases pass when enough connections started and none failed.
+The `v4respsrv` / `v6respsrv` cases pass when every round completes on the
+client (`rounds_done == FLOWS*RESP_ROUNDS`, `response_bytes == FLOWS*RESP_ROUNDS*RESP_BYTES`)
+and the responder's `--summary-json` reports matching `responses`,
+`response_bytes`, `bytes`, `accepted` and `closed`, with `resp_too_large == 0`
+(payload is all zero and the XDP client does not verify RX TCP checksums, so
+these check frame growth, frame lengths, and round/byte accounting).
+`linux4respsrv` passes when every connection receives the exact bytes of
+`--tcp-respond-file` and sees the responder's `FIN` first (`timeout 3 socat -t 30 ...,shut-none`
+returns `124` if the responder does not close), all client sockets drain, and
+the responder's `--summary-json` reports
+`responses == accepted == closed == fin_sent == fin_rcvd == LINUX_RESP_CONNS`,
+`closed_implicit == 0`, and `response_bytes == LINUX_RESP_CONNS*LINUX_RESP_BYTES`.
 Every other `tcpflow.go` case sends `FLOWS` (16) connections of `BYTES` (1m) (the two large cases use their own sizes, see above) and passes
 when the sender reports `done == FLOWS`, `failed == 0`,
 `bytes_acked == FLOWS*BYTES` and the receiver (sink or responder) reports the
@@ -95,6 +109,23 @@ sudo ./teardown.sh
   netem on the XDP side never drops anything. The loss cases add it where
   the kernel stack sends (netem on egress) and receives (tc `gact` random
   drop on ingress, after the pass-through XDP program).
+- **Receive-buffer tailroom with `--tcp-respond` (`linux4respsrv`).**
+  The responder resizes the frame of the segment that completed the request in
+  place with `bpf_xdp_adjust_tail`, so it needs tailroom for `R` minus that
+  segment's payload, not `R - Q`. XDP live-frames (`v4respsrv`, `v6respsrv`)
+  and physical NIC RX rings in native XDP mode use 2 KiB or page-sized buffers,
+  so they have room for `R > Q`. In generic XDP mode the tailroom depends on
+  the driver, and on `veth` the kernel copies a cloned TCP `sk_buff` from a
+  local socket (`socat`, `curl`) into a buffer sized to the packet (rounded up
+  to 64 B, leaving under 64 B of tailroom; a retransmission occasionally gets a
+  larger buffer). When `R` minus the completing segment's payload exceeds that
+  tailroom, `bpf_xdp_adjust_tail` fails (`build_errors`, no response sent), so
+  a request split over several segments can fail even with `R <= Q` (for
+  example `2k:1k` on veth when the last segment carries 600 B). On `veth` with
+  kernel-TCP clients or in generic XDP mode, keep `R` no larger than the last
+  request segment's payload (with a one-segment request, `R <= Q`);
+  `linux4respsrv` sends a one-segment 128-byte request (`LINUX_RESP_REQ=128`),
+  keeps `LINUX_RESP_BYTES=95`, and rejects `LINUX_RESP_BYTES > LINUX_RESP_REQ`.
 - **Losses.** The veth `xdp_ring` holds 256 frames; a burst from the sender
   overflows it (visible as `RX dropped` on the receive veth) and the tagged
   path drains more slowly than the untagged one. Expect retransmissions in

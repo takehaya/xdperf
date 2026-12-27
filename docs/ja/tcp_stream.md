@@ -108,6 +108,7 @@ SYN には SYN-ACK、データには ACK (受信データは破棄)、FIN には
 socat や nc のように「一方向に送って閉じる」普通の Linux TCP クライアントでも構いません。
 `--tcp-respond Q:R` を指定すると、リクエスト `Q` バイトごとに単一セグメントの固定レスポンス `R` バイト (`1 <= R <= min(effective_mss - 12, 2048)`) を返せるため、
 単一セグメント応答の `tcpflow.go` (`response_bytes` / `rounds`) や、`--tcp-close-after 1 --tcp-respond-file <path>` と組み合わせた `curl --http1.0` の対向にも使えます。
+ただし veth でカーネル TCP クライアント (`curl`、`socat` など) を対向にする場合や generic XDP では、受信バッファの tailroom 制約により、`R` をリクエスト最終セグメントのペイロード長以下 (1 セグメントのリクエストなら `R <= Q`) にしてください (下の [制約と注意](#制約と注意) を参照)。
 `R > effective_mss - 12` (または `R > 2048`) の複数セグメント応答や、制御コネクションを持つ iperf3 の対向には `xdperf-sink -respond` を使います。
 
 ```bash
@@ -183,6 +184,7 @@ VID 未指定 (0) では、`--tcp-tunnel` 未指定時にタグ付きフレー�
 - TCP フローでは `--rx-device` の分離には未対応です。
   QinQ と各種トンネルの対応範囲は [混合送信ガイド](mixed_variants.md) を参照してください。
   `--tcp-server --tcp-respond` のレスポンスは単一セグメント (`1 <= R <= min(effective_mss - 12, 2048)`) に限られ、それを超える複数セグメント応答には `xdperf-sink -respond` を使います。
+- `--tcp-server --tcp-respond Q:R` はリクエストを完了させた受信セグメントのフレームを `bpf_xdp_adjust_tail` で伸縮してその場で応答を組み立てるため、`R` がそのセグメントのペイロード長を超えるときは、`R - Q` ではなく「`R` − リクエスト完了セグメントのペイロード長」分の tailroom が受信バッファに必要です。実 NIC の native XDP の RX バッファ (2 KiB〜ページ単位) や `tcpflow.go` の live frames には十分な余裕がありますが、generic XDP では tailroom がドライバに依存し、また veth でカーネル TCP クライアント (`curl`、`socat` など) が送ったクローン済み skb はパケット長に合わせたバッファへコピーされて tailroom が 64 バイト未満になります。不足時はフレーム構築失敗 (`build_errors`、応答未送出。再送が偶然大きい断片に入ったときだけ応答が届く) になるため、複数セグメントに分割されたリクエストでは `R <= Q` でも失敗し得ます (例: veth で `2k:1k` の最終セグメントが 600B の場合)。veth 上でカーネルクライアントと組み合わせる場合や generic XDP では、`R` をリクエスト最終セグメントのペイロード長以下 (1 セグメントのリクエストなら `R <= Q`。[examples/tcpstream](../../examples/tcpstream/README.md) の `linux4respsrv`) にするか、実 NIC の native XDP を使うか、`xdperf-sink -respond` を使ってください。
 - veth 上で試す場合は [examples/tcpstream](../../examples/tcpstream/README.md) の注意 (対向側に XDP プログラムが必要、ring が小さいので再送が出る) を参照してください。
 
 ## 検証 (veth)
@@ -190,7 +192,7 @@ VID 未指定 (0) では、`--tcp-tunnel` 未指定時にタグ付きフレー�
 ```bash
 make build
 sudo examples/tcpstream/setup.sh
-sudo examples/tcpstream/test.sh      # IPv4 / IPv6 / VLAN、受信側は xdperf-sink と --tcp-server の両方、socat → --tcp-server も
+sudo examples/tcpstream/test.sh      # IPv4 / IPv6 / VLAN、受信側は xdperf-sink と --tcp-server の両方、socat → --tcp-server、--tcp-respond の往復とファイル応答も
 sudo examples/tcpstream/teardown.sh
 ```
 

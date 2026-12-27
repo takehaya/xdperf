@@ -28,9 +28,27 @@
 #                                  connections/s for CPS_SECONDS (3)
 #     v4cpspollsrv                 the same, sleeping 2 ms between TX runs, so that each
 #                                  run has to make up several starts
+#     v4respsrv v6respsrv          tcpflow.go (response_bytes / rounds) -> --tcp-server
+#                                  --tcp-respond Q:R over IPv4 and IPv6
+#     linux4respsrv                socat -> --tcp-server --tcp-respond Q:R
+#                                  --tcp-close-after 1 --tcp-respond-file, byte-compared
 #   LOSS_PCT (1) — loss for the *loss cases
 #   BIG_BYTES (5g) / MANY_FLOWS (64) / MANY_BYTES (64m) / BIG_WINDOW (64) —
 #   sizes of the large cases (they ignore FLOWS / BYTES / WINDOW)
+#   RESP_REQ (128) / RESP_BYTES (521) / RESP_ROUNDS (10) —
+#   request/response sizes and rounds per flow for v4respsrv / v6respsrv
+#   LINUX_RESP_REQ (128) / LINUX_RESP_BYTES (95) / LINUX_RESP_CONNS (4) /
+#   LINUX_RESP_CLOSE_AFTER (1) — request size, response file size, connection
+#   count, and --tcp-close-after (0 omits the flag) for linux4respsrv.
+#   --tcp-respond resizes the frame of the segment that completed the request
+#   via bpf_xdp_adjust_tail, needing tailroom for R minus that segment's
+#   payload (not R - Q). Physical NIC RX buffers have room in native XDP mode,
+#   whereas in generic mode the tailroom depends on the driver and on veth a
+#   cloned kernel-TCP skb is copied into a packet-sized buffer (< 64 B
+#   tailroom), so a request split over several segments can fail even with
+#   R <= Q (e.g. 2k:1k on veth when the last segment carries 600 B). Keep R no
+#   larger than the last request segment's payload (with a one-segment request
+#   like Q=128 here, R <= Q).
 
 COMMON_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -57,7 +75,7 @@ BYTES="${BYTES:-1m}"
 WINDOW="${WINDOW:-16}"
 PARALLELISM="${PARALLELISM:-1}"
 DST_PORT="${DST_PORT:-5201}"
-CASES="${CASES:-v4 v6 v4vlan v6vlan v4srv v6srv v4vlansrv v6vlansrv v4ack2srv linux4 linux6 v4loss linux4loss v4bigsrv v6manysrv v4cpssrv v4cpspollsrv}"
+CASES="${CASES:-v4 v6 v4vlan v6vlan v4srv v6srv v4vlansrv v6vlansrv v4ack2srv linux4 linux6 v4loss linux4loss v4bigsrv v6manysrv v4cpssrv v4cpspollsrv v4respsrv v6respsrv linux4respsrv}"
 LOSS_PCT="${LOSS_PCT:-1}"
 BIG_BYTES="${BIG_BYTES:-5g}"
 MANY_FLOWS="${MANY_FLOWS:-64}"
@@ -65,13 +83,24 @@ MANY_BYTES="${MANY_BYTES:-64m}"
 BIG_WINDOW="${BIG_WINDOW:-64}"
 CPS="${CPS:-2000}"
 CPS_SECONDS="${CPS_SECONDS:-3}"
+RESP_REQ="${RESP_REQ:-128}"
+RESP_BYTES="${RESP_BYTES:-521}"
+RESP_ROUNDS="${RESP_ROUNDS:-10}"
+LINUX_RESP_REQ="${LINUX_RESP_REQ:-128}"
+LINUX_RESP_BYTES="${LINUX_RESP_BYTES:-95}"
+LINUX_RESP_CONNS="${LINUX_RESP_CONNS:-4}"
+LINUX_RESP_CLOSE_AFTER="${LINUX_RESP_CLOSE_AFTER:-1}"
 
 SINK_BIN="${SINK_BIN:-${REPO_ROOT}/out/bin/xdperf-sink}"
 SINK_PID_FILE="${SINK_PID_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-sink.pid}"
 SINK_LOG="${SINK_LOG:-${XDPERF_EXAMPLE_RUNDIR}/tcp-sink.log}"
 TX_LOG="${TX_LOG:-${XDPERF_EXAMPLE_RUNDIR}/tcp-tx.log}"
+TX_SUMMARY="${TX_SUMMARY:-${XDPERF_EXAMPLE_RUNDIR}/tcp-tx-summary.json}"
 SRV_PID_FILE="${SRV_PID_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-srv.pid}"
 SRV_LOG="${SRV_LOG:-${XDPERF_EXAMPLE_RUNDIR}/tcp-srv.log}"
+SRV_SUMMARY="${SRV_SUMMARY:-${XDPERF_EXAMPLE_RUNDIR}/tcp-srv-summary.json}"
+RESP_FILE="${RESP_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-resp-payload.bin}"
+RESP_GOT_FILE="${RESP_GOT_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-resp-got.bin}"
 PASS_PID_FILE="${PASS_PID_FILE:-${XDPERF_EXAMPLE_RUNDIR}/tcp-pass.pid}"
 PASS_LOG="${PASS_LOG:-${XDPERF_EXAMPLE_RUNDIR}/tcp-pass.log}"
 
@@ -116,6 +145,7 @@ teardown_tcp_topology() {
     stop_sink
     stop_xdp_server
     stop_pass_prog
+    rm -f "${TX_SUMMARY}" "${SRV_SUMMARY}" "${RESP_FILE}" "${RESP_GOT_FILE}"
     delete_netns "${NS_TX}"
     delete_netns "${NS_RX}"
     print_success "Topology removed"
@@ -207,6 +237,85 @@ tx_field() {
 # Extract a numeric field from the responder's "tcp server final statistics" log line
 srv_field() {
     grep "tcp server final statistics" "${SRV_LOG}" | tail -n 1 | grep -o "\"$1\": [0-9]*" | awk '{print $2}'
+}
+
+# Read space-separated fields from <section> of an xdperf --summary-json file
+# in one python3 call. Fails loudly when the file is missing or unreadable.
+# Usage: summary_fields <label> <file> <section> <key>...
+summary_fields() {
+    local label="$1" file="$2" section="$3"
+    shift 3
+    if [ ! -f "$file" ]; then
+        print_error "${label}: summary JSON missing: ${file}"
+        return 1
+    fi
+    local out
+    if ! out="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as fh:
+    sec = json.load(fh)[sys.argv[2]]
+print(" ".join(str(sec[k]) if sec.get(k) is not None else "missing" for k in sys.argv[3:]))
+' "$file" "$section" "$@" 2>&1)"; then
+        print_error "${label}: failed to read ${section} from ${file}: ${out}"
+        return 1
+    fi
+    printf '%s\n' "$out"
+}
+
+# Assert that a numeric field extracted by summary_fields equals <want>.
+# Usage: assert_num_eq <label> <field> <got> <want>
+assert_num_eq() {
+    local label="$1" field="$2" got="$3" want="$4"
+    case "$got" in
+        ''|*[!0-9]*)
+            print_error "${label}: ${field}=${got} != ${want}"
+            return 1 ;;
+    esac
+    if [ "$got" -ne "$want" ]; then
+        print_error "${label}: ${field}=${got} != ${want}"
+        return 1
+    fi
+    return 0
+}
+
+# Extract and verify responder --summary-json (.tcp_server) counters in one
+# python3 call. Usage:
+#   check_respond_server <summary> <conns> <responses> <req_bytes> <resp_bytes> [strict_close]
+# When strict_close=1 (linux4respsrv), also assert closed_implicit == 0,
+# fin_sent == fin_rcvd == conns, and rst_rcvd == rst_sent == 0.
+check_respond_server() {
+    local summary="$1" conns="$2" responses="$3" req_bytes="$4" resp_bytes="$5" strict_close="${6:-0}"
+    local vals
+    vals="$(summary_fields responder "$summary" tcp_server \
+        accepted closed closed_implicit bytes responses response_bytes \
+        resp_too_large unexpected bad_length build_errors \
+        fin_sent fin_rcvd rst_rcvd rst_sent)" || return 1
+    local srv_accepted srv_closed srv_closed_implicit srv_bytes srv_responses srv_resp_bytes
+    local srv_too_large srv_unexpected srv_badlen srv_build_err srv_fin_sent srv_fin_rcvd srv_rst_rcvd srv_rst_sent
+    read -r srv_accepted srv_closed srv_closed_implicit srv_bytes srv_responses srv_resp_bytes \
+        srv_too_large srv_unexpected srv_badlen srv_build_err \
+        srv_fin_sent srv_fin_rcvd srv_rst_rcvd srv_rst_sent <<< "$vals"
+
+    echo "  responder: accepted=${srv_accepted} closed=${srv_closed} closed_implicit=${srv_closed_implicit} bytes=${srv_bytes} responses=${srv_responses} response_bytes=${srv_resp_bytes} resp_too_large=${srv_too_large}"
+
+    local ok=1
+    assert_num_eq responder accepted "$srv_accepted" "$conns" || ok=0
+    assert_num_eq responder closed "$srv_closed" "$conns" || ok=0
+    assert_num_eq responder bytes "$srv_bytes" "$req_bytes" || ok=0
+    assert_num_eq responder responses "$srv_responses" "$responses" || ok=0
+    assert_num_eq responder response_bytes "$srv_resp_bytes" "$resp_bytes" || ok=0
+    assert_num_eq responder resp_too_large "$srv_too_large" 0 || ok=0
+    assert_num_eq responder unexpected "$srv_unexpected" 0 || ok=0
+    assert_num_eq responder bad_length "$srv_badlen" 0 || ok=0
+    assert_num_eq responder build_errors "$srv_build_err" 0 || ok=0
+    if [ "$strict_close" -eq 1 ]; then
+        assert_num_eq responder closed_implicit "$srv_closed_implicit" 0 || ok=0
+        assert_num_eq responder fin_sent "$srv_fin_sent" "$conns" || ok=0
+        assert_num_eq responder fin_rcvd "$srv_fin_rcvd" "$conns" || ok=0
+        assert_num_eq responder rst_rcvd "$srv_rst_rcvd" 0 || ok=0
+        assert_num_eq responder rst_sent "$srv_rst_sent" 0 || ok=0
+    fi
+    [ "$ok" -eq 1 ]
 }
 
 # Send SIGINT to the process in a pid file (if it is still <comm>) and wait
@@ -482,8 +591,7 @@ run_linux_client_case() {
     # socat exits once its data is in the socket buffer; the kernel keeps
     # sending (and, with loss, retransmitting) the tail and the FIN after
     # that. Wait until no connection to the port is left short of TIME_WAIT.
-    local i
-    for i in $(seq 1 300); do
+    for _ in $(seq 1 300); do
         [ -z "$(ip netns exec "${NS_TX}" ss -Htn state all exclude time-wait "dport = :${DST_PORT}")" ] && break
         sleep 0.1
     done
@@ -508,6 +616,205 @@ run_linux_client_case() {
     # truncated frames (IP length beyond the frame) must never reach the responder
     [ "${srv_badlen:-1}" -eq 0 ] || { print_error "responder: bad_length=${srv_badlen}"; ok=0; }
     if [ "$ok" -eq 1 ]; then
+        print_success "case ${name}: PASS"
+        return 0
+    fi
+    print_error "case ${name}: FAIL (logs: ${TX_LOG}, ${SRV_LOG})"
+    return 1
+}
+
+# Request/response rounds from tcpflow.go into --tcp-server --tcp-respond Q:R.
+# Without --tcp-respond-file the responder payload is all zero and the XDP
+# client does not verify RX TCP checksums, so these cases verify frame growth
+# (R > Q), frame lengths, and round/byte accounting; linux4respsrv checks
+# payload bytes and kernel RX TCP checksum validation.
+# Usage: run_tcp_respond_case <name> <listen> <tcp-dst> [client args...]
+run_tcp_respond_case() {
+    local name="$1" listen="$2" dst="$3"
+    shift 3
+    local q r expected_rounds expected_req_bytes expected_resp_bytes
+    q="$(to_number "${RESP_REQ}")"
+    r="$(to_number "${RESP_BYTES}")"
+    expected_rounds=$(( FLOWS * RESP_ROUNDS ))
+    expected_req_bytes=$(( expected_rounds * q ))
+    expected_resp_bytes=$(( expected_rounds * r ))
+
+    print_info "case ${name}: ${FLOWS} flows x ${RESP_ROUNDS} rounds (${q}B req / ${r}B resp) -> ${dst} (XDP responder --tcp-respond ${q}:${r})"
+    rm -f "${TX_SUMMARY}" "${SRV_SUMMARY}"
+    start_xdp_server "$listen" --tcp-respond "${q}:${r}" --summary-json "${SRV_SUMMARY}" || return 1
+
+    local dst_ip="${dst%:*}" config
+    dst_ip="${dst_ip#[}"; dst_ip="${dst_ip%]}"
+    config="{\"dst_ip\":\"${dst_ip}\",\"tcp_port\":${dst##*:},\"flows\":${FLOWS},\"bytes\":\"${q}\",\"response_bytes\":\"${r}\",\"rounds\":${RESP_ROUNDS},\"window_segs\":${WINDOW}}"
+    if ! ip netns exec "${NS_TX}" "${XDPERF_BIN}" run --device "${VETH_TX}" \
+        --plugin tcpflow.go --plugin-path "${PLUGIN_PATH}" --plugin-config "$config" \
+        --parallelism "${PARALLELISM}" --summary-json "${TX_SUMMARY}" "$@" > "${TX_LOG}" 2>&1; then
+        print_error "xdperf TCP request/response flow failed (log: ${TX_LOG})"
+        tail -n 20 "${TX_LOG}"
+        stop_xdp_server
+        return 1
+    fi
+    sleep 0.5
+    stop_xdp_server
+
+    local ok=1 tx_vals
+    if tx_vals="$(summary_fields sender "${TX_SUMMARY}" tcp \
+        "done" failed bytes_acked rounds_done response_bytes \
+        response_timeouts short_responses peer_closed_early)"; then
+        local tx_done tx_failed tx_acked tx_rounds tx_resp_bytes tx_timeouts tx_short tx_early
+        read -r tx_done tx_failed tx_acked tx_rounds tx_resp_bytes tx_timeouts tx_short tx_early <<< "$tx_vals"
+        echo "  sender:    done=${tx_done} failed=${tx_failed} bytes_acked=${tx_acked} rounds_done=${tx_rounds} response_bytes=${tx_resp_bytes}"
+        assert_num_eq sender "done" "$tx_done" "$FLOWS" || ok=0
+        assert_num_eq sender failed "$tx_failed" 0 || ok=0
+        assert_num_eq sender bytes_acked "$tx_acked" "$expected_req_bytes" || ok=0
+        assert_num_eq sender rounds_done "$tx_rounds" "$expected_rounds" || ok=0
+        assert_num_eq sender response_bytes "$tx_resp_bytes" "$expected_resp_bytes" || ok=0
+        assert_num_eq sender response_timeouts "$tx_timeouts" 0 || ok=0
+        assert_num_eq sender short_responses "$tx_short" 0 || ok=0
+        assert_num_eq sender peer_closed_early "$tx_early" 0 || ok=0
+    else
+        ok=0
+    fi
+    check_respond_server "${SRV_SUMMARY}" "${FLOWS}" "${expected_rounds}" "${expected_req_bytes}" "${expected_resp_bytes}" 0 || ok=0
+
+    if [ "$ok" -eq 1 ]; then
+        rm -f "${TX_SUMMARY}" "${SRV_SUMMARY}"
+        print_success "case ${name}: PASS"
+        return 0
+    fi
+    print_error "case ${name}: FAIL (logs: ${TX_LOG}, ${SRV_LOG})"
+    return 1
+}
+
+# Kernel TCP client (socat) -> XDP responder with --tcp-respond Q:R
+# --tcp-close-after 1 --tcp-respond-file <file>. Each connection sends Q bytes,
+# keeps its write side open (shut-none), requires the responder's FIN within 3s
+# (timeout 3 socat -t 30, rc=124 if missing), and compares the received bytes
+# against the response file byte-for-byte with cmp.
+# Usage: run_linux_respond_case <name> <listen> <socat target>
+run_linux_respond_case() {
+    local name="$1" listen="$2" target="$3"
+    local q r conns close_after expected_req_bytes expected_resp_bytes close_desc
+    q="$(to_number "${LINUX_RESP_REQ}")"
+    r="$(to_number "${LINUX_RESP_BYTES}")"
+    conns="${LINUX_RESP_CONNS}"
+    close_after="${LINUX_RESP_CLOSE_AFTER}"
+    expected_req_bytes=$(( conns * q ))
+    expected_resp_bytes=$(( conns * r ))
+    if [ "${close_after}" -gt 0 ]; then
+        close_desc="--tcp-close-after ${close_after}"
+    else
+        close_desc="no --tcp-close-after"
+    fi
+
+    print_info "case ${name}: socat ${conns} connections (${q}B req -> ${r}B file resp, ${close_desc}) -> ${target}"
+    # Reply tailroom is needed for R minus the completing segment's payload, not
+    # R - Q (see header comment); for a one-segment request (default Q=128) that
+    # reduces to R <= Q, while multi-segment overrides also need R <= last
+    # segment payload.
+    if [ "$r" -gt "$q" ]; then
+        print_error "case ${name}: LINUX_RESP_BYTES (${r}) > LINUX_RESP_REQ (${q}); keep R <= Q on veth with kernel-TCP clients (copied skb tailroom is < 64B)"
+        return 1
+    fi
+    if ! command -v socat >/dev/null 2>&1; then
+        print_info "SKIP ${name}: socat not installed"
+        return 0
+    fi
+
+    rm -f "${SRV_SUMMARY}" "${RESP_FILE}" "${RESP_GOT_FILE}"
+    if ! python3 -c '
+import sys
+n = int(sys.argv[2])
+prefix = (
+    b"HTTP/1.0 200 OK\r\nContent-Type: application/octet-stream\r\n"
+    if n >= 78
+    else b"HTTP/1.0 200 OK\r\n"
+)
+min_hdr = len(prefix) + len(b"Content-Length: 0\r\n\r\n")
+if n < min_hdr:
+    sys.exit(f"LINUX_RESP_BYTES ({n}) too small for HTTP/1.0 Content-Length header (min {min_hdr})")
+b = n - min_hdr
+while len(prefix) + len(f"Content-Length: {b}\r\n\r\n") + b > n:
+    b -= 1
+pad = " " * (n - (len(prefix) + len(f"Content-Length: {b}\r\n\r\n") + b))
+hdr = prefix + f"Content-Length: {pad}{b}\r\n\r\n".encode()
+body = bytes((i * 37 + 13) & 0xff for i in range(b))
+out = hdr + body
+assert len(out) == n
+with open(sys.argv[1], "wb") as fh:
+    fh.write(out)
+' "${RESP_FILE}" "${r}"; then
+        print_error "case ${name}: failed to generate ${r}B HTTP/1.0 response file"
+        return 1
+    fi
+
+    local close_args=()
+    if [ "${close_after}" -gt 0 ]; then
+        close_args=(--tcp-close-after "${close_after}")
+    fi
+
+    start_pass_prog || { rm -f "${RESP_FILE}"; return 1; }
+    if ! start_xdp_server "$listen" --tcp-respond "${q}:${r}" "${close_args[@]}" \
+        --tcp-respond-file "${RESP_FILE}" --summary-json "${SRV_SUMMARY}"; then
+        stop_pass_prog
+        rm -f "${RESP_FILE}"
+        return 1
+    fi
+
+    local ok=1 done_conns=0 cmp_status="exact" conn rc
+    : > "${TX_LOG}"
+    for conn in $(seq 1 "${conns}"); do
+        rm -f "${RESP_GOT_FILE}"
+        rc=0
+        # shut-none keeps the client write side open; with -t 30 socat exits 0
+        # within 3s only if the responder sends its FIN first (otherwise
+        # timeout 3 returns 124).
+        ip netns exec "${NS_TX}" bash -c "head -c ${q} /dev/zero | timeout 3 socat -t 30 - '${target},shut-none'" \
+            > "${RESP_GOT_FILE}" 2>> "${TX_LOG}" || rc=$?
+        if [ "$rc" -eq 124 ]; then
+            print_error "socat connection ${conn}/${conns} timed out waiting for server FIN (rc=124: responder did not close; log: ${TX_LOG})"
+            cat "${TX_LOG}"
+            cmp_status="no_server_fin"
+            ok=0
+            break
+        elif [ "$rc" -ne 0 ]; then
+            print_error "socat connection ${conn}/${conns} failed (rc=${rc}, log: ${TX_LOG})"
+            cat "${TX_LOG}"
+            cmp_status="socat_failed"
+            ok=0
+            break
+        fi
+        if ! cmp -s "${RESP_FILE}" "${RESP_GOT_FILE}"; then
+            print_error "connection ${conn}/${conns}: received $(wc -c < "${RESP_GOT_FILE}" 2>/dev/null || echo 0)B != ${RESP_FILE} (${r}B)"
+            cmp_status="mismatch"
+            ok=0
+            break
+        fi
+        done_conns=$(( done_conns + 1 ))
+    done
+
+    local drained=0 remaining
+    for _ in $(seq 1 300); do
+        if [ -z "$(ip netns exec "${NS_TX}" ss -Htn state all exclude time-wait "dport = :${DST_PORT}")" ]; then
+            drained=1
+            break
+        fi
+        sleep 0.1
+    done
+    if [ "$drained" -ne 1 ]; then
+        remaining="$(ip netns exec "${NS_TX}" ss -Htn state all exclude time-wait "dport = :${DST_PORT}")"
+        print_error "client sockets to :${DST_PORT} did not drain within 30s: ${remaining}"
+        ok=0
+    fi
+    sleep 0.2
+    stop_xdp_server
+    stop_pass_prog
+
+    echo "  client:    connections=${done_conns}/${conns} payload_cmp=${cmp_status} (${r}B each)"
+    check_respond_server "${SRV_SUMMARY}" "${conns}" "${conns}" "${expected_req_bytes}" "${expected_resp_bytes}" 1 || ok=0
+
+    if [ "$ok" -eq 1 ]; then
+        rm -f "${SRV_SUMMARY}" "${RESP_FILE}" "${RESP_GOT_FILE}"
         print_success "case ${name}: PASS"
         return 0
     fi
@@ -553,6 +860,9 @@ run_tcp_test() {
                 add_loss "${NS_TX}" "${VETH_TX}"
                 run_linux_client_case linux4loss "${RX_IP4}:${DST_PORT}" "TCP4:${RX_IP4}:${DST_PORT}" || failed=1
                 del_loss "${NS_TX}" "${VETH_TX}" ;;
+            v4respsrv) run_tcp_respond_case v4respsrv "${RX_IP4}:${DST_PORT}" "${RX_IP4}:${DST_PORT}" || failed=1 ;;
+            v6respsrv) run_tcp_respond_case v6respsrv "[${RX_IP6}]:${DST_PORT}" "[${RX_IP6}]:${DST_PORT}" || failed=1 ;;
+            linux4respsrv) run_linux_respond_case linux4respsrv "${RX_IP4}:${DST_PORT}" "TCP4:${RX_IP4}:${DST_PORT}" || failed=1 ;;
             *) print_error "unknown case: $c"; failed=1 ;;
         esac
     done
