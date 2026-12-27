@@ -640,7 +640,7 @@ Set debug output level.
 | Level | Description |
 |-------|-------------|
 | `0` | Debug output disabled (default) |
-| `1` or more | Debug logging, and the verifier log when the base programs or the `--tcp-server` responder fail to load. Larger values do the same as `1` |
+| `1` or more | Debug logging, and the verifier log when a BPF program fails to load. Larger values do the same as `1` |
 
 ```shell
 sudo xdperf run --device eth0 --count 100 --debugmode 1

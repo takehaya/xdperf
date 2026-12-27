@@ -324,7 +324,8 @@ type MixedProgramFeatures struct {
 // LoadMixedProgramsWithFeatures specializes builders before verification. The
 // caller must include every template used for TX and RX replies, and must not
 // widen their requirements after loading. The first successful load wins.
-func LoadMixedProgramsWithFeatures(objs *BpfObjects, spec *ebpf.CollectionSpec, features MixedProgramFeatures) error {
+// With debug, a failed load is retried with the verifier log.
+func LoadMixedProgramsWithFeatures(objs *BpfObjects, spec *ebpf.CollectionSpec, features MixedProgramFeatures, debug ...bool) error {
 	if objs.XdpTxMixed != nil {
 		return nil
 	}
@@ -384,7 +385,8 @@ func LoadMixedProgramsWithFeatures(objs *BpfObjects, spec *ebpf.CollectionSpec, 
 		XdpTxMixed    *ebpf.Program `ebpf:"xdp_tx_mixed"`
 		XdpTxTcpMixed *ebpf.Program `ebpf:"xdp_tx_tcp_mixed"`
 	}
-	if err := spec.LoadAndAssign(&mixed, &ebpf.CollectionOptions{MapReplacements: replacements}); err != nil {
+	opts := &ebpf.CollectionOptions{MapReplacements: replacements}
+	if err := loadWithDebugRetry(spec.LoadAndAssign, &mixed, opts, len(debug) > 0 && debug[0]); err != nil {
 		return fmt.Errorf("load mixed programs: %w", err)
 	}
 	objs.XdpRxMixed, objs.XdpRxTcpMixed = mixed.XdpRxMixed, mixed.XdpRxTcpMixed
@@ -393,8 +395,9 @@ func LoadMixedProgramsWithFeatures(objs *BpfObjects, spec *ebpf.CollectionSpec, 
 }
 
 // LoadPacedProgram adds the timed TX gate in front of xdp_tx, with room for
-// gapEntries gaps per CPU. Unpaced runs never load it.
-func LoadPacedProgram(objs *BpfObjects, spec *ebpf.CollectionSpec, gapEntries uint32) error {
+// gapEntries gaps per CPU. Unpaced runs never load it. With debug, a failed
+// load is retried with the verifier log.
+func LoadPacedProgram(objs *BpfObjects, spec *ebpf.CollectionSpec, gapEntries uint32, debug ...bool) error {
 	if gapEntries == 0 || gapEntries > MaxPaceGaps {
 		return fmt.Errorf("gap table has %d entries, want 1..%d", gapEntries, MaxPaceGaps)
 	}
@@ -415,12 +418,13 @@ func LoadPacedProgram(objs *BpfObjects, spec *ebpf.CollectionSpec, gapEntries ui
 	var paced struct {
 		XdpTxPaced *ebpf.Program `ebpf:"xdp_tx_paced"`
 	}
-	if err := spec.LoadAndAssign(&paced, &ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{
+	opts := &ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{
 		"pace_cfg_map":   objs.PaceCfgMap,
 		"pace_state_map": objs.PaceStateMap,
 		"pace_gap_map":   objs.PaceGapMap,
 		"pace_progs":     objs.PaceProgs,
-	}}); err != nil {
+	}}
+	if err := loadWithDebugRetry(spec.LoadAndAssign, &paced, opts, len(debug) > 0 && debug[0]); err != nil {
 		return fmt.Errorf("load paced program: %w", err)
 	}
 	objs.XdpTxPaced = paced.XdpTxPaced
