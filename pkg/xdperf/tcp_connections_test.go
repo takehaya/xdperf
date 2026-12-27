@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/ringbuf"
 	"github.com/takehaya/xdperf/pkg/coreelf"
 	"github.com/takehaya/xdperf/pkg/guest"
 	"go.uber.org/zap"
@@ -142,6 +143,7 @@ func TestTCPMultiGroupConnectionsAndCPSBPF(t *testing.T) {
 
 	cfg := mixedConfig()
 	cfg.Count = 0
+	cfg.TCPFlowReport = "flows.csv"
 	spec, err := coreelf.LoadBpf()
 	if err != nil {
 		t.Fatal(err)
@@ -236,6 +238,11 @@ func TestTCPMultiGroupConnectionsAndCPSBPF(t *testing.T) {
 
 	// Group 1 (repeating, 2 slots, 3 ports, 6 connections) completes all 6 attempts
 	// wrapping within flows 1..3 (never touching group 0 or group 2).
+	rd, err := ringbuf.NewReader(x.bpfobjs.TcpFlowRb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rd.Close()
 	selectGroup(1)
 	g1Started := 0
 	for iter := 0; iter < 32; iter++ {
@@ -245,6 +252,9 @@ func TestTCPMultiGroupConnectionsAndCPSBPF(t *testing.T) {
 				f := lookupExtensionFlow(t, x, idx)
 				if f.State == tcpFlowSynSent {
 					f.State, f.ClosedNs = tcpFlowDone, 1
+					// Distinct counters expose field swaps in the raw ring record.
+					f.TxPkts, f.TxData, f.TxRtx = 11, 12, 13
+					f.RxPkts, f.RxReplies, f.BytesAcked = 14, 15, 1<<40+16
 					if err := x.bpfobjs.TcpFlowMap.Put(idx, f); err != nil {
 						t.Fatal(err)
 					}
@@ -252,6 +262,7 @@ func TestTCPMultiGroupConnectionsAndCPSBPF(t *testing.T) {
 			}
 		}
 	}
+	checkTCPFlowRecords(t, rd)
 	if g1Started != 6 {
 		t.Fatalf("group 1 started %d connections, want 6", g1Started)
 	}
@@ -490,8 +501,10 @@ func TestTCPCountUnfinished(t *testing.T) {
 
 func TestTCP2DGridReuseAndRXBPF(t *testing.T) {
 	cpu := pinMixedTestCPU(t)
-	// 3 ports (65533..65535) x 4 source IPs (192.0.2.10..13) = 12 2D tuples.
-	// 2 slots running 20 attempts exercises full 2D IP-major wrap and 8 port reuses.
+	// 3 ports (65533..65535) x 16 source IPs (192.0.2.10..25) = 48 2D tuples.
+	// Run past the last IP and port so both slots must wrap and reuse tuples.
+	const ips, ports = 16, 3
+	const tuples, attempts = ips * ports, ips*ports + 8
 	resp := mixedResponse()
 	resp.VariablePacketTemplate.TCPPortBase = 65533
 	base := tcpTestBase(false, 0)
@@ -502,12 +515,12 @@ func TestTCP2DGridReuseAndRXBPF(t *testing.T) {
 		Params: []guest.VariableParams{{
 			ByteStart:   29,
 			ByteSize:    1,
-			ByteRange:   guest.TemplateRange{Start: 10, End: 13},
+			ByteRange:   guest.TemplateRange{Start: 10, End: 10 + ips - 1},
 			PatternType: guest.ValuePatternTypeSequential,
 		}},
 		TCPFlow: &guest.TCPFlowVariant{
 			Flows:                []guest.TCPFlow{{Bytes: "1024"}, {Bytes: "2048"}},
-			Connections:          ptrConnections(20),
+			Connections:          ptrConnections(attempts),
 			PortReuseDelayMillis: 1000,
 		},
 	}
@@ -526,10 +539,10 @@ func TestTCP2DGridReuseAndRXBPF(t *testing.T) {
 	if err := x.prepareMixed(resp); err != nil {
 		t.Fatal(err)
 	}
-	if !x.mixed.features.Grid2DRX || x.mixed.connections != 12 || x.mixed.groups[0].gridIPs != 4 || x.mixed.groups[0].gridPorts != 3 {
+	if !x.mixed.features.Grid2DRX || x.mixed.connections != tuples || x.mixed.groups[0].gridIPs != ips || x.mixed.groups[0].gridPorts != ports {
 		t.Fatalf("unexpected 2D plan: %+v group=%+v", x.mixed, x.mixed.groups[0])
 	}
-	if flowSz < uint32(x.mixed.connections) || slotSz < uint32(x.mixed.flows) || srcSz < 5 || rxSz < 4 {
+	if flowSz < uint32(x.mixed.connections) || slotSz < uint32(x.mixed.flows) || srcSz < ips+1 || rxSz < ips {
 		t.Fatalf("map sizes too small: flow=%d slot=%d src=%d rx=%d", flowSz, slotSz, srcSz, rxSz)
 	}
 	x.bpfobjs = loadMixedTestObjects(t, x.mixed.features)
@@ -557,11 +570,11 @@ func TestTCP2DGridReuseAndRXBPF(t *testing.T) {
 		return a, out
 	}
 
-	// Drive both slots through all 20 attempts; track distinct (srcIP_last_byte, srcPort) pairs.
+	// Drive both slots through all attempts; track distinct (srcIP_last_byte, srcPort) pairs.
 	seenTuples := make(map[[2]uint16]int)
 	for slot := uint32(0); slot < 2; slot++ {
 		selectMixedTestFlow(t, x.bpfobjs, slot)
-		for id := uint64(slot); id < 20; id += 2 {
+		for id := uint64(slot); id < attempts; id += 2 {
 			a, out := tx()
 			if a != 3 {
 				t.Fatalf("slot %d attempt %d: action=%d", slot, id, a)
@@ -570,10 +583,10 @@ func TestTCP2DGridReuseAndRXBPF(t *testing.T) {
 			if err := x.bpfobjs.TcpSlotMap.Lookup(slot, &idx); err != nil {
 				t.Fatal(err)
 			}
-			pos := uint32(id % 12)
-			wantIPOrd := pos % 4
-			wantPOff := pos / 4
-			wantIdx := wantIPOrd*3 + wantPOff
+			pos := uint32(id % tuples)
+			wantIPOrd := pos % ips
+			wantPOff := pos / ips
+			wantIdx := wantIPOrd*ports + wantPOff
 			wantPort := uint16(65533 + wantPOff)
 			wantOctet := byte(10 + wantIPOrd)
 			if idx != wantIdx {
@@ -615,11 +628,11 @@ func TestTCP2DGridReuseAndRXBPF(t *testing.T) {
 			t.Fatalf("slot %d cur=%d err=%v, want MaxUint32", slot, cur, err)
 		}
 	}
-	if len(seenTuples) != 12 {
-		t.Fatalf("visited %d distinct (srcIP, srcPort) tuples, want 12", len(seenTuples))
+	if len(seenTuples) != tuples {
+		t.Fatalf("visited %d distinct (srcIP, srcPort) tuples, want %d", len(seenTuples), tuples)
 	}
 	stats, err := x.readTCPStats(make([]coreelf.BpfTcpStats, ebpf.MustPossibleCPU()))
-	if err != nil || stats.Started != 20 || stats.Established != 20 || stats.PortReuses != 8 {
+	if err != nil || stats.Started != attempts || stats.Established != attempts || stats.PortReuses != 8 {
 		t.Fatalf("2D stats: %+v err=%v", stats, err)
 	}
 
@@ -630,7 +643,7 @@ func TestTCP2DGridReuseAndRXBPF(t *testing.T) {
 	}
 	badIP := v
 	badIP.Base.Data = append([]byte(nil), base.Data...)
-	badIP.Base.Data[29] = 99 // not in 10..13
+	badIP.Base.Data[29] = 99 // outside the grid
 	mismatch := extensionReply(badIP, 65533, 1, 1, 0x10, nil)
 	if rxAct, _, err := x.bpfobjs.XdpRxTcpMixed.Test(mismatch); err != nil || rxAct != 2 {
 		t.Fatalf("unknown IP action=%d err=%v", rxAct, err)

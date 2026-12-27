@@ -432,7 +432,7 @@ func (x *Xdperf) StartClient(ctx context.Context) error {
 				return err
 			}
 		}
-		return x.runTCP(ctx)
+		return x.runTCP(ctx, x.tcpWorker)
 	}
 	if x.cfg.TCPFlowReport != "" {
 		return fmt.Errorf("--tcp-flow-report requires TCP flow variants")
