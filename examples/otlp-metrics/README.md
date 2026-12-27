@@ -7,7 +7,7 @@ docker, and the test verifies via the Collector's prometheus exporter that
 of packets sent exactly and the receive counter clears the threshold.
 
 Requires **docker** in addition to the common prerequisites; SKIPs (exit 3)
-when docker is unavailable. See [docs/ja/otlp_metrics.md](../../docs/ja/otlp_metrics.md)
+when docker is unavailable. See [docs/en/otlp_metrics.md](../../docs/en/otlp_metrics.md)
 for the metric reference and a Prometheus + Grafana pipeline.
 
 ## Topology
@@ -44,7 +44,7 @@ Note that no Prometheus server is involved: `test.sh` scrapes the
 Collector's prometheus **exporter** endpoint directly with `curl` and
 compares the cumulative counters against the send count. For a real
 Prometheus + Grafana pipeline, see
-[docs/ja/otlp_metrics.md](../../docs/ja/otlp_metrics.md).
+[docs/en/otlp_metrics.md](../../docs/en/otlp_metrics.md).
 
 ## Run
 

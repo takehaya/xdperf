@@ -82,7 +82,7 @@ To stream for a fixed duration, add `--duration 10s` and set `"bytes":"0"`; TCP-
 Count and duration cannot be explicitly combined.
 
 Standalone `--tcp` has been removed; use this plugin to send TCP flows.
-See the [variant guide](../../docs/ja/mixed_variants.md) for SDK details.
+See the [variant guide](../../docs/en/mixed_variants.md) for SDK details.
 
 ## Repeat connections
 

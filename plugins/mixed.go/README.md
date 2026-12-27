@@ -53,6 +53,6 @@ This plugin always includes UDP packets.
 Use `--count N` for a frame limit, `--duration D --pps P` for a timed run, or `--infinite --count N` to use N as the packet pool size.
 With a positive `cps`, choose one of the two forms that take `--count` because `--pps` is incompatible with `cps`.
 Weights do not guarantee actual frame or byte ratios.
-See the [mixed traffic guide](../../docs/ja/mixed_variants.md) for SDK JSON, tunnel limits, startup time, and RX diagnostics.
+See the [mixed traffic guide](../../docs/en/mixed_variants.md) for SDK JSON, tunnel limits, startup time, and RX diagnostics.
 
 Working examples cover [mixed traffic](../../examples/mixed/test.sh), [TCP templates](../../examples/tcp-template/README.md), [VXLAN](../../examples/tcp-vxlan/README.md), [tunnels](../../examples/tcp-tunnels/README.md), and [payloads](../../examples/tcp-payload/README.md).

@@ -28,5 +28,5 @@ worker, and requires no `respond_errors` from the sink. Logs are
 `/run/xdperf-examples/xchg-<case>-{tx,sink}.log`. `CASES` selects a subset,
 for example `CASES="rounds download" sudo ./examples/tcp-exchange/test.sh`.
 See the [plugin README](../../plugins/tcpflow.go/README.md#requestresponse-rounds)
-for the fields and the [TCP stream guide](../../docs/ja/tcp_stream.md) for the
+for the fields and the [TCP stream guide](../../docs/en/tcp_stream.md) for the
 statistics.
