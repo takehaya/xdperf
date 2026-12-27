@@ -3433,10 +3433,11 @@ func TestTcpServerRespondRound1Fixes(t *testing.T) {
 			t.Fatalf("initial resp: ret %d len %d", ret, len(d.tcp.Payload))
 		}
 
-		// Initial response lost on the wire: peer RTO retransmits the completing 64B segment
-		// (101..165) advertising a zero window -> must NOT resend, flow stays alive.
-		// (Zero-window payload drop + pure-ACK window update recovery is covered in
-		// TestTcpServerRespondRound5Fixes/zero_window_response_drop_recovers_on_window_update.)
+		// Synthetic window-shrink boundary probe (Linux does not shrink its advertised window
+		// without receiving data): duplicate-data retransmissions of 101..165 exercise the
+		// < R suppression and >= R resend boundary in tcp_srv_retrans_inflight while keeping
+		// the flow alive. (Linux zero-window payload drop + pure-ACK window update recovery is
+		// covered in TestTcpServerRespondRound5Fixes/zero_window_response_drop_recovers_on_window_update.)
 		zw := toServer(false, 101, iss+1, tcpACK|tcpPSH, 64)
 		zw.win = 0
 		if ret, _ := srvRun(t, objs, zw); ret != xdpDrop {
@@ -5605,11 +5606,13 @@ func TestTcpServerRespondRound5Fixes(t *testing.T) {
 			t.Fatalf("flow after ACK of Resp 1: ok=%v %+v", ok, f)
 		}
 
-		// 2. Resend suppressed by scaled window rule (WS=2), then recovered by pure-ACK window update:
-		// Request 1 had open window, initial response was lost on the wire, peer RTO retransmit arrived
-		// with raw win=19 (76 < 80, resend suppressed -> marks flow), then pure-ACK window update with
-		// raw win=20 (80 == R) resends once and clears mark. Also check zero-window pure ACK after an
-		// open-window request (peer buffer filled before response arrived).
+		// 2. Synthetic window-shrink stimulus for WS=2 (Linux does not shrink its advertised window
+		// without receiving data): Request 1 goes out with an open window (mark initially 0), then a
+		// synthetic duplicate-data segment with raw win=19 (19 << 2 = 76 < 80) exercises
+		// tcp_srv_retrans_inflight suppressing the resend and setting resp_wnd_blocked=1, followed by
+		// pure-ACK window updates at raw win=19 (still < R) and raw win=20 (80 == R, resends once and
+		// clears the mark). Request 2 below then covers a Linux zero-window pure ACK after an
+		// open-window request (receive-memory drop).
 		objs = sharedTCPServerObjs(t)
 		setupServerRespond(t, objs, false, false, 64, want, 0)
 		ws2 := layers.TCPOption{OptionType: layers.TCPOptionKindWindowScale, OptionLength: 3, OptionData: []byte{2}}
@@ -5618,7 +5621,7 @@ func TestTcpServerRespondRound5Fixes(t *testing.T) {
 			t.Fatalf("WS=2 req 1: ret %d", ret)
 		}
 		suppressedRtx := toServer(false, 101, iss+1, tcpACK|tcpPSH, 64)
-		suppressedRtx.win = 19 // 19 << 2 = 76 < 80 -> suppressed, marks flow
+		suppressedRtx.win = 19 // synthetic shrunk window: 19 << 2 = 76 < 80 -> suppressed, marks flow
 		if ret, _ = srvRun(t, objs, suppressedRtx); ret != xdpDrop {
 			t.Fatalf("WS=2 window-suppressed rtx: ret %d, want XDP_DROP", ret)
 		}
