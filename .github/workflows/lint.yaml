@@ -85,11 +85,15 @@ jobs:
         if: ${{ !cancelled() }}
         run: make complexity
 
+      # Fail if a fixer modified a tracked file, even when lefthook's own
+      # --fail-on-changes missed a quoted path (spaces or non-ASCII). Ignore
+      # untracked files left by earlier steps.
       - name: Check modified files
-        if: failure()
+        if: ${{ !cancelled() }}
         run: |
-          if [[ -n $(git status --porcelain) ]]; then
-            echo "::error::Files were modified by lefthook. Please run 'lefthook run pre-commit' locally and commit the changes."
-            git status --porcelain
+          if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+            echo "::error::Files were modified by lefthook. Please run 'make lint-ci' locally and commit the result."
+            git status --porcelain --untracked-files=no
             git diff
+            exit 1
           fi
