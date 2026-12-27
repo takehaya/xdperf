@@ -91,9 +91,9 @@ jobs:
       - name: Check modified files
         if: ${{ !cancelled() }}
         run: |
-          if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+          if [[ -n "$(git -c core.quotePath=false status --porcelain --untracked-files=no)" ]]; then
             echo "::error::Files were modified by lefthook. Please run 'make lint-ci' locally and commit the result."
-            git status --porcelain --untracked-files=no
+            git -c core.quotePath=false status --porcelain --untracked-files=no
             git diff
             exit 1
           fi
