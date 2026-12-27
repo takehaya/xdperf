@@ -260,7 +260,7 @@ sudo examples/tcpstream/teardown.sh
 | フィールド | 意味 |
 | --- | --- |
 | `rx_parse_failed` | 内側 TCP に到達できない。未対応トンネル、解析上限、長さ不整合、IPv4 オプションや断片等を含む |
-| `rx_port_outside` | 内側 TCP の宛先ポートが xdperf のフロー範囲外。SSH 等の無関係な通信もここに入る |
+| `rx_port_outside` | 内側 TCP の宛先ポートが XDPerf のフロー範囲外。SSH 等の無関係な通信もここに入る |
 | `rx_tuple_mismatch` | 宛先ポートはフロー範囲内だが IP の版、アドレス、送信元ポート等がひな型と一致しない。終了時に警告する |
 | `rx_neighbor` | 外側・内側の ARP または IPv6 ND (ICMPv6 type 133–137) を PASS した数 |
 | `rx_other` | 通常の UDP や ICMP 等、TCP 以外の通信 |

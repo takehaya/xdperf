@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/takehaya/xdperf/main/scripts/instal
 ## Usage
 ### Commands
 
-xdperf has three main commands
+XDPerf has three main commands
 | Command | Description |
 |---------|-------------|
 | `run` | Run the traffic generator (send or receive mode) |
@@ -290,4 +290,4 @@ vimto -kernel :7.1 -- go test -v -count 1 -timeout 5m ./pkg/coreelf/ -run TestBp
 
 ## Inspired by
 - We implemented the packet transmission mechanism with reference to [xdp-trafficgen](https://github.com/xdp-project/xdp-tools/tree/main/xdp-trafficgen). I think elements such as its probe implementation are excellent.
-- We adopted the name xdperf simply because we thought it was a good name. See also [https://github.com/higebu/xdperf](https://github.com/higebu/xdperf)
+- We adopted the name XDPerf simply because we thought it was a good name. See also [https://github.com/higebu/xdperf](https://github.com/higebu/xdperf)

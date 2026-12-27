@@ -1,4 +1,4 @@
-# xdperf documentation outline
+# XDPerf documentation outline
 
 <!--
 This outline has the same parts, chapters and entries, in the same order, as

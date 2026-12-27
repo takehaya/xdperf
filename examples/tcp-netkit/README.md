@@ -1,11 +1,11 @@
 # tcp-netkit — TCP and mixed UDP+TCP into `netkit` (L2 and L3) Pod namespaces
 
-Exercises xdperf against Linux `netkit` virtual devices (introduced in Linux
+Exercises XDPerf against Linux `netkit` virtual devices (introduced in Linux
 6.7 and used by Cilium's `bpf.datapathMode=netkit`).
 
 Because `netkit` deliberately omits `XDP_SETUP_PROG` and `ndo_xdp_xmit`,
 `BPF_F_TEST_XDP_LIVE_FRAMES` cannot transmit directly from a `netkit` device.
-Instead, this scenario models a Kubernetes node datapath where xdperf sends from
+Instead, this scenario models a Kubernetes node datapath where XDPerf sends from
 an ingress `veth` (or physical NIC / SR-IOV VF) and the host routes packets
 into receiver Pod namespaces connected via `netkit` pairs in both **L2** and
 **L3** modes.

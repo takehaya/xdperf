@@ -242,7 +242,7 @@ ns xdperf-tx (xdp-tx 192.168.100.1)  <-veth->  ns xdperf-rx (xdp-rx 192.168.100.
   Cilium 測定のバックエンド Pod にもそのまま使う前提で作る。
 - IPv4 と IPv6 の両方、さらに VLAN タグ付き (受信 ns 側に VLAN サブインターフェースを作る、`simpleudp-vlan` と同じ構成) を回す (veth に両ファミリのアドレスを付ける。IPv6 のカーネル自発パケットは `xdp_rx_tcp` が PASS するので計数に影響しない)。
 - 合格条件 (test.sh): フロー数 F、`--tcp-bytes` B として、
-  xdperf 側 `done == F`、`bytes_acked == F*B`、シンク側 `accepted == closed == F`、`bytes == F*B` を照合する。
+  XDPerf 側 `done == F`、`bytes_acked == F*B`、シンク側 `accepted == closed == F`、`bytes == F*B` を照合する。
   再送を許すケースとレスポンダ相手の再送率上限は [現在の examples](../../examples/tcpstream/README.md) に従う。
 - 受信側の XDP_TX 経路のために、既存の UDP シナリオと同じく受信 ns 側にも NAPI が必要 (シンク側 veth に GRO on か dummy attach)。
   `examples/simpleudp-no-rx-attach` の知見を流用する。
@@ -293,7 +293,7 @@ XDP_TX の戻り経路が native で動くこと、RX の NAPI と TX worker の
 `--recv --swap-resp` (UDP エコー) の TCP 版。受信側でもカーネル TCP を使わず、XDP だけで
 SYN に SYN-ACK を返し、データを捨てて ACK を返し、FIN に FIN で応える。これで
 
-- DUT (Cilium の NodePort 等) を挟んで **両端を xdperf にする** 構成が取れる。受信側カーネル TCP の処理能力が
+- DUT (Cilium の NodePort 等) を挟んで **両端を XDPerf にする** 構成が取れる。受信側カーネル TCP の処理能力が
   ボトルネックにならないので、経路そのものの TCP 容量を測れる。
 - `xdperf-sink` (カーネル TCP) と差し替えて同じ表に並べれば、「経路の限界」と「バックエンド TCP スタックの限界」を切り分けられる。
 

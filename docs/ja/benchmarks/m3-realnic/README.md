@@ -22,7 +22,7 @@
 |---|---|
 | 測定日 | 2026-10-23（JST） |
 | ソース / ビルド | `9e66b63`、Go 1.25.5。バイナリの version 表示は `dev, none, unknown, unknown` |
-| xdperf の SHA-256 | `11be3d913fb8338fe4345b4bc45797d31c68ee53f62d59078b33eaf03669163c`（両 VM で一致） |
+| XDPerf の SHA-256 | `11be3d913fb8338fe4345b4bc45797d31c68ee53f62d59078b33eaf03669163c`（両 VM で一致） |
 | 仮想化 / CPU | KVM、64 vCPU、Intel Xeon 6746E、NUMA 1 ノード |
 | カーネル | `6.17.0-41-generic` |
 | NIC | ConnectX-7 MT2910 |
@@ -39,7 +39,7 @@
 
 `simpleudp.go` による IPv4/UDP、L2 フレーム長 64 B（FCS を除く）、ペイロード 22 B を使った。
 送信元ポートは固定条件で 10000、RSS 条件で 10000〜10255 を走査した。
-送信は `--infinite --count 4096`、batch size 64、PPS 制限なし、対向は xdperf の受信モードとした。
+送信は `--infinite --count 4096`、batch size 64、PPS 制限なし、対向は XDPerf の受信モードとした。
 
 | worker 数 / ポート | 送信時間 s | BPF 生成 Mpps | NIC 送信数 | 受信数 | 受信 Mpps | 使用受信キュー数 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -57,7 +57,7 @@ RSS 条件の各段階のカウントは次のとおりだった。
 | 受信 | 677,849,642 | 対向 summary の `rx_packets` |
 
 生成 → NIC 送信の差は 27,773,917（生成数の 3.936%）、NIC 送信 → 受信の差は 121 だった。
-xdperf の TX 統計は BPF が `XDP_TX` を返す前に加算するため、NIC の実送信数とは異なる。
+XDPerf の TX 統計は BPF が `XDP_TX` を返す前に加算するため、NIC の実送信数とは異なる。
 後段の送信結果は `diff_errors` や `checksum_errors` に反映されず、両カウンタが 0 でも全量配送を意味しない。
 
 同じ RSS 条件で、送信側の受信 PAUSE（`rx_pause_ctrl_phy`）と対向の送信 PAUSE（`tx_pause_ctrl_phy`）は、それぞれ 794,439 増加した。

@@ -461,7 +461,7 @@ ip link add veth0 numtxqueues 8 numrxqueues 8 type veth peer name veth1 numtxque
 veth の ndo_xdp_xmit は送信 CPU ごとに受信キューへ振るので、multi-queue にすると
 worker の並列がそのまま受信側 NAPI の並列になる。
 
-実測 (kernel 7.2、Xeon 8362、netns ペア、xdperf 64B/1500B 片方向、受信側 recv/s):
+実測 (kernel 7.2、Xeon 8362、netns ペア、XDPerf 64B/1500B 片方向、受信側 recv/s):
 
 | 構成 | 64B | 1500B |
 |---|---:|---:|
@@ -488,8 +488,8 @@ worker 数は --parallelism で指定する。
 この症状は、次の点で見分けられる。
 
 - 送信側の `ethtool -S` で `tx_queue_N_xdp_xmit_errors` が増える
-- xdperf の 1 秒ごとの表示で `rtx` が増え、worker 数を増やしても速度が上がらない
-- worker 数が veth の使用中の受信キュー数を超えると、xdperf が起動時に警告を出す。使用中のキュー数は `/sys/class/net/<dev>/queues/rx-*` の数で確認できる。送信レートが低ければリングは溢れないので、警告が出てもフレームが落ちていない場合はある
+- XDPerf の 1 秒ごとの表示で `rtx` が増え、worker 数を増やしても速度が上がらない
+- worker 数が veth の使用中の受信キュー数を超えると、XDPerf が起動時に警告を出す。使用中のキュー数は `/sys/class/net/<dev>/queues/rx-*` の数で確認できる。送信レートが低ければリングは溢れないので、警告が出てもフレームが落ちていない場合はある
 
 対策として、veth は worker 数以上のキューを持つように作成する。
 キューの選択は送信 CPU 番号を対向の RX キュー数で割った余りによるため、CPU 番号の選び方によってはキュー数が足りていても競合する。

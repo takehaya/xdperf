@@ -1,4 +1,4 @@
-# vxlan.c — an xdperf plugin written in C
+# vxlan.c — an XDPerf plugin written in C
 
 VXLAN (RFC 7348) traffic whose outer headers stay fixed while the inner UDP
 source port sweeps `inner_flows` values. To GRO, RSS and any per-flow logic

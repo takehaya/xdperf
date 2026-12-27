@@ -49,7 +49,7 @@ scripts/vmlab/vmlab.sh down           # = make vmlab-down
 scripts/vmlab/vmlab.sh clean          # overlay/seed/log 削除（ベースイメージは残す）
 ```
 
-VM 内では `out/` が `/mnt/xdperf` に read-only マウントされる。xdperf は
+VM 内では `out/` が `/mnt/xdperf` に read-only マウントされる。XDPerf は
 `/mnt/xdperf/bin/xdperf`、プラグインは `--plugin-path /mnt/xdperf/bin` で参照する。
 データ NIC は両 VM とも `data`（`set-name` で固定）。
 
@@ -118,7 +118,7 @@ scripts/vmlab/vmlab.sh down   # OVS bridge / hugepage subdir も自動撤去
 - PMD スレッドは指定コアを 100% busy-poll する。
 
 > カウンタ注意: `ethtool -S` のキュー値は実行間で積算される。1 回あたりの到達数は
-> xdperf の `nic_tx_packets`（差分計測）と受信側の `recv/s` レートで見るのが正確。
+> XDPerf の `nic_tx_packets`（差分計測）と受信側の `recv/s` レートで見るのが正確。
 > OVS 側は `sudo ovs-ofctl dump-ports <ovs-bridge>` でも確認できる。
 
 ## 制約・注意（重要）
@@ -129,7 +129,7 @@ scripts/vmlab/vmlab.sh down   # OVS bridge / hugepage subdir も自動撤去
   - `tap`: kernel vhost-net＋マルチキューで改善するが、vhost-net の per-packet コスト（到達 ~3 Mpps 級）が上限。
   - `vhostuser`: OVS-DPDK の PMD ポーリングで更に改善。PMD コア数で受信 pps がスケールする（実測・**受信側 実カウンタ**: PMD 4 コア=受信 ~8.3 Mpps、PMD 8 コア=受信 ~15.1 Mpps/≈145 Gbps）。`VMLAB_PMD_CPU_MASK` で調整。
     - キュー数=8 なら PMD 8 コアが ingest 側の上限（vhu-tx の 8 キューを 1 本ずつ分担）。それ以上 PMD を増やしても効果は薄い。
-    - PMD 8 コアでは送信側 tx-ring drop が 54%→14% に低下し、**律速は xdperf の生成側（guest vCPU/キュー）**に移る。更に伸ばすなら guest コア/キューを増やす。
+    - PMD 8 コアでは送信側 tx-ring drop が 54%→14% に低下し、**律速は XDPerf の生成側（guest vCPU/キュー）**に移る。更に伸ばすなら guest コア/キューを増やす。
     - 受信総数は送信側 `nic_tx_packets` よりやや少ない（OVS→rx 投入 drop 分）。必ず受信側で測ること。
   - それ以上の到達レートが要るなら実機 NIC / SR-IOV が必要。
 - **NIC リングサイズ（`VMLAB_QUEUE_SIZE`）の拡大は、この VM ラボではほぼ効かない**:

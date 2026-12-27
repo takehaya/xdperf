@@ -47,7 +47,7 @@ flowchart LR
 
 1. the delta of dut-b's `tx_packets` (frames the DUT forwarded toward gen-rx)
    matches the send count within an ARP margin, and
-2. the xdperf log contains nonzero `recv/s` lines — proof that `xdp_rx` on
+2. the XDPerf log contains nonzero `recv/s` lines — proof that `xdp_rx` on
    the RX device counted while the run was live.
 
 ## Run

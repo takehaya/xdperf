@@ -185,7 +185,7 @@ main table code { font-size: 0.94em; }
 
 /* The logo and the name of the project link to the book's front page.
    Without JavaScript, the same header is drawn before the sidebar. */
-html:not(.js) .sidebar::before { content: "xdperf"; }
+html:not(.js) .sidebar::before { content: "XDPerf"; }
 html:not(.js) .sidebar::before, .book-home {
     display: flex;
     align-items: center;

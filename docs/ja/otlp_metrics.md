@@ -1,6 +1,6 @@
 # OTLP メトリクス送信ガイド
 
-xdperf は実行中の統計 (送受信パケット数・バイト数・エラー数・NIC カウンタ) を OTLP/gRPC で OpenTelemetry Collector に push できます。ベンチ結果を Prometheus + Grafana などに時系列として残したいときに使います。
+XDPerf は実行中の統計 (送受信パケット数・バイト数・エラー数・NIC カウンタ) を OTLP/gRPC で OpenTelemetry Collector に push できます。ベンチ結果を Prometheus + Grafana などに時系列として残したいときに使います。
 
 英語のフラグリファレンスは [docs/cli.md](../cli.md#--otlp-endpoint----otlp-interval----otlp-insecure----otlp-attributes) を参照してください。
 
@@ -96,7 +96,7 @@ docker run --rm --network host \
     otel/opentelemetry-collector:latest
 ```
 
-xdperf を `--otlp-endpoint localhost:4317 --otlp-insecure` 付きで実行すると、Collector のログに `xdperf.packets` などが表示されます。
+XDPerf を `--otlp-endpoint localhost:4317 --otlp-insecure` 付きで実行すると、Collector のログに `xdperf.packets` などが表示されます。
 
 ## Prometheus + Grafana に流す
 
@@ -141,7 +141,7 @@ rate(xdperf_packets_total{test_run_id="run42"}[30s])
 
 ## ハマりどころ: veth / netns 環境では経路を分ける
 
-xdperf の受信側 (`xdp_rx`) は届いた IPv4/IPv6 パケットをカウントした上で **XDP_DROP** します (エコーサーバでない限り)。つまり **受信側 xdperf がアタッチされたインターフェイス越しには TCP が一切通らず、Collector にも届きません**。
+XDPerf の受信側 (`xdp_rx`) は届いた IPv4/IPv6 パケットをカウントした上で **XDP_DROP** します (エコーサーバでない限り)。つまり **受信側 XDPerf がアタッチされたインターフェイス越しには TCP が一切通らず、Collector にも届きません**。
 
 veth + netns のローカル環境で送信側 netns から Collector (root netns 等) に push したい場合は、計測用 veth とは別に管理用の veth を用意してください。
 

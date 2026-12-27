@@ -589,7 +589,7 @@ YAML の字下げと既存の末尾空白も整え、別コミット 7ec17e1 に
 | ホスト | Ubuntu 26.04、kernel 7.0.0-38-generic、x86_64 |
 | クラスタ | kind v0.33.0、Kubernetes v1.37.0、control plane 1台と worker 2台 |
 | Cilium | v1.20.3、veth、TCX、native routing、kube-proxy replacement |
-| xdperf と共有ヘッダ | main `58573baf6c6d63869a3c7421ff21811717c2dab5`（#127 の変更後）の `plugins/vxlan.c/vxlan_shared.h` |
+| XDPerf と共有ヘッダ | main `58573baf6c6d63869a3c7421ff21811717c2dab5`（#127 の変更後）の `plugins/vxlan.c/vxlan_shared.h` |
 | 観測側 | Cilium v1.20.3 の `examples/datapath-plugin` に計測用バリアント `DPP_MODE=6` を適用 |
 | BPF コンパイル | clang-22、`-O2 -g --target=bpf -mcpu=v3` |
 
@@ -636,7 +636,7 @@ Go の `InnerKey` をこの外部マップと交換する場合も、生成済�
 
 #### 生成トラフィックの照合
 
-client Pod（kind ノード `xdp-worker` 上）の `eth0` に generic XDP を使い、xdperf `58573ba` から20,000 pps、parallelism 1を指定して送信した。
+client Pod（kind ノード `xdp-worker` 上）の `eth0` に generic XDP を使い、XDPerf `58573ba` から20,000 pps、parallelism 1を指定して送信した。
 宛先は responder Pod（kind ノード `xdp-worker2` 上）の Pod IP、外側 UDP 送信元ポートは49152固定とした。
 観測点は client の lxc の `from_container` に付いた `before` フックの `dpp_vx_flows` である。
 内側は `192.168.0.1 -> 192.168.0.2`、UDP 宛先ポート5060とした。

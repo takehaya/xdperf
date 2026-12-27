@@ -53,12 +53,12 @@ def root_page(languages: list[str]) -> str:
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>xdperf documentation</title>
+<title>XDPerf documentation</title>
 {alternates}<script>location.replace({json.dumps(target)} + location.search + location.hash);</script>
 <noscript><meta http-equiv="refresh" content="0; url={target}"></noscript>
 </head>
 <body>
-<p>xdperf documentation: {links}</p>
+<p>XDPerf documentation: {links}</p>
 </body>
 </html>
 """

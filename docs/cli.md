@@ -351,7 +351,7 @@ Finite TCP-only sets can omit both; sets containing packets require one.
 
 For finite packet mode, the total is preserved across workers and, in TCP and mixed runs with `--pps`, across PPS batches, including any remainder in the final batch.
 In a packet-only run (no TCP flows), SIGINT or SIGTERM stops the run at once, before the budget is exhausted; the final statistics and the summary then show the packets actually sent.
-In such a run, other signals that interrupt a BPF run do not change the count: xdperf reads how many packets were sent and continues with the rest.
+In such a run, other signals that interrupt a BPF run do not change the count: XDPerf reads how many packets were sent and continues with the rest.
 Each such interruption pauses the worker while it enters the next run (up to tens of milliseconds on veth).
 The count is exact as long as no iteration aborts (`XDP_ABORTED`): an interrupted call sends its aborted iterations again, while a call that completes counts them as spent.
 Mixed TCP enforces the frame budget in BPF, including batch retries. Duration/signal drain and abort can send closing frames outside the budget (see above).
@@ -399,12 +399,12 @@ Workers wait inside the XDP program, so each uses a full CPU even at a low rate;
 Each worker ends its `bpf_prog_run` call about once a second and enters a new one, so that the kernel's RCU grace periods can complete; the workers do this at different times.
 A call ends right after a packet that is followed by a gap of about 0.4 ms or more (0.3 ms must be left when the departure is seen), which covers the renewal (about 0.25 ms). When the schedule has no such gap, the packets due during the renewal leave late (one after another, or with `late_policy: "shift"` the schedule moves).
 A worker that is alone in its call (a run with one worker, or the other workers asleep in a long gap) uses a helper thread on a spare CPU for the renewal; without a spare CPU each renewal pauses sending for 10 to 30 ms.
-On a kernel with lazy or full preemption, anything else on the host that changes the XDP dispatcher during the run pauses workers: an XDP attach or detach, another xdperf run starting or ending, or one that enters `bpf_prog_run` repeatedly (`--infinite`). TCP and mixed runs change it only at the start and end, unless they lack `CAP_SYS_ADMIN`.
+On a kernel with lazy or full preemption, anything else on the host that changes the XDP dispatcher during the run pauses workers: an XDP attach or detach, another XDPerf run starting or ending, or one that enters `bpf_prog_run` repeatedly (`--infinite`). TCP and mixed runs change it only at the start and end, unless they lack `CAP_SYS_ADMIN`.
 In a run with two or more workers, a worker that has released nothing for about 20 ms although a packet is due (15 to 25 ms after the packet was due) makes the other workers end their calls at once, which lets the change complete. The packets due meanwhile leave late, in one burst. Each time this happens a warning is logged and `pacing.stall_reactions` in the summary goes up.
 For one attach followed by one detach, packets were then 31 to 41 ms late at most, instead of 0.5 to 0.9 s (measured at 1000 pps with 2 to 8 workers on veth, kernel 7.0, with a spare CPU for the helper thread).
 The pause is longer when a second change is already queued, when changes follow each other closely, or when no CPU is spare (54 to 71 ms in a test build that did not use the helper thread for this).
-Another process that stays in `bpf_prog_run` for long, such as a second scheduled xdperf, can extend it to a second or so, because this run cannot end that process's calls. On such kernels only one scheduled run per host is supported.
-Do not change XDP programs or start other xdperf runs beside a scheduled run when its spacing matters, and check `pacing.late_max_ns` afterwards.
+Another process that stays in `bpf_prog_run` for long, such as a second scheduled XDPerf, can extend it to a second or so, because this run cannot end that process's calls. On such kernels only one scheduled run per host is supported.
+Do not change XDP programs or start other XDPerf runs beside a scheduled run when its spacing matters, and check `pacing.late_max_ns` afterwards.
 A run starts about 100 ms after setup, which leaves time to enter `bpf_prog_run`.
 For bursts, Poisson arrivals or other patterns, let the plugin return a schedule; see [Departure times](../plugins/README.md#departure-times).
 To check the actual spacing, see the [measurement guide](ja/tx_schedule_measurement.md) (Japanese).
@@ -449,7 +449,7 @@ sudo xdperf run --device eth0 --count 5 --parallelism 10
 
 #### `--cpu-mode`
 
-Controls which CPU cores the parallel sending threads are pinned to. By default (`auto`), xdperf detects the NIC's NUMA node and pins worker threads to CPUs on that node, reducing cross-node memory access on multi-socket servers.
+Controls which CPU cores the parallel sending threads are pinned to. By default (`auto`), XDPerf detects the NIC's NUMA node and pins worker threads to CPUs on that node, reducing cross-node memory access on multi-socket servers.
 
 For every mode **except an explicit CPU list**, the number of CPUs selected is governed by `--parallelism`.
 
@@ -715,7 +715,7 @@ backend, e.g. with PromQL `rate()`):
 `xdperf.packets`, `xdperf.bytes`, and `xdperf.errors` read the packet-engine
 maps; they do not include the TCP engine’s frames or ACKed bytes.
 
-With `--tcp-server`, xdperf skips the packet-engine metrics and sums `tcp_srv_stats_map` across CPUs.
+With `--tcp-server`, XDPerf skips the packet-engine metrics and sums `tcp_srv_stats_map` across CPUs.
 Only this mode exports `xdperf.tcp_server.*`. Summing across `event` counts both accepts and closes, so a connection that opens and closes contributes two events.
 As in the final JSON summary, `closed` includes `LAST_ACK` and `FIN_WAIT` flows retired by the sweeper (`closed_implicit`).
 Retransmissions increment `xdperf.tcp_server.retransmits` and do not add to the response count or transmitted payload bytes.
@@ -771,7 +771,7 @@ service:
 `xdperf run` transmits via XDP and does not write a pcap itself. Capture the
 generated traffic with [xdp-ninja](https://github.com/takehaya/xdp-ninja), an
 XDP-time capture tool that attaches non-invasively (no changes to, and no
-runtime cost in, xdperf) and — unlike tcpdump's cBPF — can walk into
+runtime cost in, XDPerf) and — unlike tcpdump's cBPF — can walk into
 encapsulated inner headers such as GTP-U, VXLAN, MPLS and SRv6:
 
 ```shell

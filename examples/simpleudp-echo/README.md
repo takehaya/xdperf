@@ -11,7 +11,7 @@ On veth, a packet sent with `XDP_TX` is **silently dropped unless the peer
 device also has an XDP program attached** — a well-known pitfall described in
 [XDP ate my packets](https://fedepaol.github.io/blog/2023/09/11/xdp-ate-my-packets-and-how-i-debugged-it).
 
-xdperf guards against this by attaching a program to its own device while
+XDPerf guards against this by attaching a program to its own device while
 sending (`xdp_pass_dummy`, or `xdp_rx` in send+receive mode — see
 `runTXPacket` in `pkg/xdperf/xdperf.go`). This scenario exercises exactly
 that return path end-to-end:
