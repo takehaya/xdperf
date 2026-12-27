@@ -55,10 +55,10 @@ func (x *Xdperf) attachXDP(prog *ebpf.Program, dev *net.Interface) (link.Link, e
 	return l, err
 }
 
-// attachXDPWithMode returns the mode used for the successful attempt.
-// In auto mode it first attaches with no mode flag (the kernel picks native
-// when the driver supports it) and retries in generic mode when that fails,
-// e.g. on veth interfaces where the native attach can be rejected.
+// attachXDPWithMode attaches prog to dev and returns the mode requested on
+// the successful attempt. XDPModeAuto means the kernel chose the mode because
+// no mode flag was set. Query IFLA_XDP_ATTACHED to see which mode it chose.
+// If that attempt fails, a successful generic retry returns XDPModeGeneric.
 func (x *Xdperf) attachXDPWithMode(prog *ebpf.Program, dev *net.Interface) (link.Link, XDPMode, error) {
 	mode, err := ParseXDPMode(x.cfg.XDPMode)
 	if err != nil {

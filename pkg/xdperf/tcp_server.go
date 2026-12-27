@@ -354,8 +354,11 @@ func tcpRespondTailroomWarning(respBytes uint16, mode XDPMode, dev netlink.Link)
 	default:
 		return ""
 	}
-	return fmt.Sprintf("--tcp-respond on %s may run out of tailroom if the last request segment carries less than %d B of payload (build_errors, no response). Keep R no larger than that payload or use native XDP on a physical NIC. See docs/cli.md#tcp-and-mixed-modes",
-		path, respBytes-tcpRespondTailroomMargin)
+	return fmt.Sprintf("--tcp-respond on %s may run out of tailroom (build_errors, no response) "+
+		"if the segment that completes the request carries less than %d B of payload (the response size R). "+
+		"Failure is likely when the payload is much smaller than R, as on resends triggered by pure ACKs. "+
+		"Keep R no larger than the last request segment's payload or use native XDP on a physical NIC. "+
+		"See docs/cli.md#tcp-and-mixed-modes", path, respBytes)
 }
 
 func (x *Xdperf) warnTCPRespondTailroom(respBytes uint16, mode XDPMode) {
