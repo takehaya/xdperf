@@ -190,7 +190,7 @@ func newApp(version string) *cli.App {
 		cli.IntFlag{
 			Name:   "tcp-vlan-id",
 			EnvVar: "XDPERF_TCP_VLAN_ID",
-			Usage:  "TCP responder: outer VLAN ID; tag replies even to untagged frames (veth/rx offload; 0 = untagged)",
+			Usage:  "TCP responder: match this outer VLAN ID on receive and restore it on replies to untagged frames (0: untagged only, or any VID with --tcp-tunnel)",
 		},
 		cli.IntFlag{
 			Name:   "tcp-vlan-pcp",
@@ -222,7 +222,7 @@ func newApp(version string) *cli.App {
 			Name:   "tcp-listen",
 			EnvVar: "XDPERF_TCP_LISTEN",
 			Value:  ":5201",
-			Usage:  "TCP responder listen address [ip]:<port|lo-hi>[,<port|lo-hi>...] (no ip = any IPv4, [::]:... = any IPv6)",
+			Usage:  "TCP responder destination (inner with --tcp-tunnel) [ip]:<port|lo-hi>[,<port|lo-hi>...] (no ip = any IPv4, [::]:... = any IPv6)",
 		},
 		cli.IntFlag{
 			Name:   "tcp-max-conns",

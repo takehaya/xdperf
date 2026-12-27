@@ -122,7 +122,7 @@ struct tcp_cfg {
     __u16 _grid_pad;
     __u32 window_segs; // max segments in flight per flow
     __u16 mss;         // payload bytes per segment
-    __u16 port_base;   // src port = port_base + flow_idx (host order)
+    __u16 port_base;   // first source port across groups (host order), also the UDP entropy origin
     __u16 dst_port;    // host order
     __u16 hdr_len;     // Eth(+VLAN) + IP + TCP(20)
     __u16 l3_off;      // 14, or 18 with a VLAN tag
@@ -218,7 +218,7 @@ struct {
     __type(value, struct tcp_src_ip);
 } tcp_src_ip_map SEC(".maps");
 
-// Patterns are shared by group, including expanded per-flow templates.
+// All source IPs in a group share its payload pattern.
 struct tcp_payload {
     __u32 sums[257]; // sums of network-order 16-bit words over an even period
     __u8 bytes[512];

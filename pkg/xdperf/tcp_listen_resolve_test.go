@@ -158,6 +158,13 @@ func TestResolveTCPListenMSSAndAddress(t *testing.T) {
 	}
 }
 
+func TestTCPListenTunnelMSSWarning(t *testing.T) {
+	r := resolveListenForTest(t, noSuchLink, 1500, Config{TCPListen: ":80", TCPMSS: 1500, TCPTunnel: true})
+	if r.err != "" || len(r.logs) != 1 || !strings.Contains(r.logs[0].Message, "clamp") {
+		t.Fatalf("resolve: %s, want a tunnel MSS clamp warning, got %+v", r.err, r.logs)
+	}
+}
+
 // The listen address should be on the device, or with --tcp-vlan-id on a
 // VLAN sub-interface of it, so that the kernel answers ARP/NDP for it.
 // Otherwise resolveTCPListen warns and still succeeds.
@@ -183,6 +190,12 @@ func TestResolveTCPListenAddressWarning(t *testing.T) {
 		}
 	}()
 	setupListenTopology(t)
+
+	// An inner address can belong to a tenant on a different link.
+	tunnel := resolveListenForTest(t, "tl0", 1500, Config{TCPListen: "192.0.2.9:80", TCPTunnel: true})
+	if tunnel.err != "" || len(tunnel.logs) != 1 || !strings.Contains(tunnel.logs[0].Message, "inner") {
+		t.Fatalf("resolve: %s, want an inner address warning, got %+v", tunnel.err, tunnel.logs)
+	}
 
 	cases := []struct {
 		dev     string

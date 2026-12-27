@@ -24,8 +24,8 @@ static __always_inline int tcp_encap_lengths(__u8 *data, void *end, const struct
     return 0;
 }
 
-// Sets the flow's UDP source port when the template spreads flows over
-// entropy_count ports.
+// The flow argument is the TCP source port offset. Grid entries sharing
+// that port also share the outer UDP source port.
 static __always_inline int tcp_encap_entropy(__u8 *data, void *end, const struct tcp_template *t, __u32 flow)
 {
     __u32 entropy = t->entropy_offset;

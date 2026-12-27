@@ -65,10 +65,14 @@ the responder's `--summary-json` reports
 Every other `tcpflow.go` case sends `FLOWS` (16) connections of `BYTES` (1m) (the two large cases use their own sizes, see above) and passes
 when the sender reports `done == FLOWS`, `failed == 0`,
 `bytes_acked == FLOWS*BYTES` and the receiver (sink or responder) reports the
-same number of accepted/closed connections and bytes (and, for the
-responder, `unexpected == 0` and retransmissions below 1% of the data
-segments, since no loss is injected there). The `linux*` cases pass when the responder
-counted one accepted and closed connection of `FLOWS*BYTES` bytes.
+same connection and byte counts. When the receiver is the responder, the
+sender may retransmit at most 1% of its data segments since these cases
+inject no loss.
+The Linux streaming cases require one accepted and closed connection carrying
+`FLOWS*BYTES` bytes.
+
+All responder cases except the two `v4cps*` rate tests also require
+`unexpected`, `bad_length`, `ts_missing` and `mtu_drops` to be zero.
 
 ```bash
 sudo ./setup.sh

@@ -174,7 +174,7 @@ func registerTCPServerMetricsSource(meter metric.Meter, read func() (coreelf.Bpf
 		return err
 	}
 	errCounter, err := meter.Int64ObservableCounter("xdperf.tcp_server.errors",
-		metric.WithUnit("{error}"), metric.WithDescription("TCP reply build failures and oversized responses"))
+		metric.WithUnit("{error}"), metric.WithDescription("TCP responder drops due to MTU limits or missing timestamps, reply build failures, oversized responses and window-blocked retransmissions"))
 	if err != nil {
 		return err
 	}
@@ -201,6 +201,9 @@ func registerTCPServerMetricsSource(meter metric.Meter, read func() (coreelf.Bpf
 	accepted := metric.WithAttributes(attribute.String("event", "accepted"))
 	closed := metric.WithAttributes(attribute.String("event", "closed"))
 	buildErr := metric.WithAttributes(attribute.String("error.type", "build_errors"))
+	mtuDrops := metric.WithAttributes(attribute.String("error.type", "mtu_drops"))
+	tsMissing := metric.WithAttributes(attribute.String("error.type", "ts_missing"))
+	suppressed := metric.WithAttributes(attribute.String("error.type", "resp_wnd_suppressed"))
 	tooLarge := metric.WithAttributes(attribute.String("error.type", "resp_too_large"))
 	receive := metric.WithAttributes(attribute.String("network.io.direction", "receive"))
 	transmit := metric.WithAttributes(attribute.String("network.io.direction", "transmit"))
@@ -214,11 +217,14 @@ func registerTCPServerMetricsSource(meter metric.Meter, read func() (coreelf.Bpf
 		o.ObserveInt64(connections, clampToInt64(s.Closed+sw.closedImplicit.Load()), closed)
 		// SYN-ACKs and bare ACKs use the same reply builder as responses.
 		o.ObserveInt64(errCounter, clampToInt64(s.BuildErrors), buildErr)
+		o.ObserveInt64(errCounter, clampToInt64(s.MtuDrops), mtuDrops)
+		o.ObserveInt64(errCounter, clampToInt64(s.TsMissing), tsMissing)
 		o.ObserveInt64(bytes, clampToInt64(s.BytesRcvd), receive)
 		if respond {
 			o.ObserveInt64(responses, clampToInt64(s.ResponsesSent))
 			o.ObserveInt64(retransmits, clampToInt64(s.RespRetransmits))
 			o.ObserveInt64(errCounter, clampToInt64(s.RespTooLarge), tooLarge)
+			o.ObserveInt64(errCounter, clampToInt64(s.RespWndSuppressed), suppressed)
 			o.ObserveInt64(bytes, clampToInt64(s.BytesSent), transmit)
 		}
 		return nil

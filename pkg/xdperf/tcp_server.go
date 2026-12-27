@@ -448,7 +448,11 @@ func (x *Xdperf) resolveTCPServerMSS(ipVersion uint8) (uint16, error) {
 			mss = maxMSS
 		}
 	} else if mss > maxMSS {
-		x.Logger.Warn("advertised MSS exceeds what the device MTU can receive",
+		msg := "advertised MSS exceeds what the device MTU can receive"
+		if x.cfg.TCPTunnel {
+			msg = "configured MSS exceeds the device MTU allowance. XDP clamps the advertised MSS to fit each tunnel header"
+		}
+		x.Logger.Warn(msg,
 			zap.Int("mss", mss), zap.Int("mtu", x.Device.MTU))
 	}
 	if mss < 1 {
@@ -458,15 +462,18 @@ func (x *Xdperf) resolveTCPServerMSS(ipVersion uint8) (uint16, error) {
 }
 
 // warnMissingTCPListenAddr warns when ip is not configured on the device (or
-// its VLAN sub-interface). The kernel must answer ARP/NDP for the listen
-// address, so it should be configured there. Warn, don't fail: a
-// sub-interface with another name is a legitimate setup.
+// its VLAN sub-interface). Inner addresses may use a separate neighbor
+// resolution path that cannot be checked on the outer device.
 func (x *Xdperf) warnMissingTCPListenAddr(ip net.IP, family int) {
 	link, err := netlink.LinkByName(x.Device.Name)
 	if err != nil || deviceOrVLANHasIP(link, x.cfg.TCPVlanID, family, ip) {
 		return
 	}
-	x.Logger.Warn("listen address is not configured on the device; ARP/NDP for it will go unanswered",
+	msg := "listen address is not configured on the device; ARP/NDP for it will go unanswered"
+	if x.cfg.TCPTunnel {
+		msg = "inner listen address is absent from the outer device. For L2 tunnels, check inner ARP/NDP or configure static neighbors"
+	}
+	x.Logger.Warn(msg,
 		zap.String("ip", ip.String()), zap.String("device", x.Device.Name))
 }
 
@@ -730,12 +737,16 @@ func formatTCPServerStats(cur, prev coreelf.BpfTcpSrvStats, closedImplicit uint6
 		tcpServerActive(cur, closedImplicit), cur.Accepted, cur.Closed+closedImplicit, gbps,
 		safeDelta(cur.DataSegs, prev.DataSegs), safeDelta(cur.AcksSent, prev.AcksSent),
 		safeDelta(cur.OutOfOrder, prev.OutOfOrder), safeDelta(cur.RstRcvd, prev.RstRcvd))
+	busy, paws := safeDelta(cur.BusyDrops, prev.BusyDrops), safeDelta(cur.PawsDrops, prev.PawsDrops)
+	if busy != 0 || paws != 0 {
+		line += p.Sprintf(" | busy_drops %d/s, paws_drops %d/s", busy, paws)
+	}
 	if cur.VlanMismatch != 0 || cur.TunnelUnsupported != 0 {
 		line += p.Sprintf(" | vlan_mismatch %d, tunnel_unsupported %d", cur.VlanMismatch, cur.TunnelUnsupported)
 	}
 	if respond {
-		line += p.Sprintf(" | responses %d, response_bytes %d, resp_retransmits %d, resp_too_large %d",
-			cur.ResponsesSent, cur.BytesSent, cur.RespRetransmits, cur.RespTooLarge)
+		line += p.Sprintf(" | responses %d, response_bytes %d, resp_retransmits %d, resp_too_large %d, resp_wnd_suppressed %d",
+			cur.ResponsesSent, cur.BytesSent, cur.RespRetransmits, cur.RespTooLarge, cur.RespWndSuppressed)
 	}
 	return line
 }
@@ -790,6 +801,8 @@ func newTCPServerSummary(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep, respond b
 		ChallengeAcks:       s.ChallengeAcks,
 		BusyDrops:           s.BusyDrops,
 		PawsDrops:           s.PawsDrops,
+		MtuDrops:            s.MtuDrops,
+		TsMissing:           s.TsMissing,
 		VlanMismatch:        s.VlanMismatch,
 		TunnelUnsupported:   s.TunnelUnsupported,
 		BuildErrors:         s.BuildErrors,
@@ -799,10 +812,12 @@ func newTCPServerSummary(s coreelf.BpfTcpSrvStats, sw *tcpServerSweep, respond b
 		rb := s.BytesSent
 		rtl := s.RespTooLarge
 		rrx := s.RespRetransmits
+		suppressed := s.RespWndSuppressed
 		srv.Responses = &r
 		srv.ResponseBytes = &rb
 		srv.RespTooLarge = &rtl
 		srv.RespRetransmits = &rrx
+		srv.RespWndSuppressed = &suppressed
 	}
 	return srv
 }
@@ -947,12 +962,15 @@ func (x *Xdperf) runTCPServer(ctx context.Context) error {
 		zap.Uint64("challenge_acks", s.ChallengeAcks),
 		zap.Uint64("busy_drops", s.BusyDrops),
 		zap.Uint64("paws_drops", s.PawsDrops),
+		zap.Uint64("mtu_drops", s.MtuDrops),
+		zap.Uint64("ts_missing", s.TsMissing),
 		zap.Uint64("vlan_mismatch", s.VlanMismatch),
 		zap.Uint64("tunnel_unsupported", s.TunnelUnsupported),
 		zap.Uint64("responses", s.ResponsesSent),
 		zap.Uint64("response_bytes", s.BytesSent),
 		zap.Uint64("resp_too_large", s.RespTooLarge),
 		zap.Uint64("resp_retransmits", s.RespRetransmits),
+		zap.Uint64("resp_wnd_suppressed", s.RespWndSuppressed),
 		zap.Uint64("build_errors", s.BuildErrors),
 	)
 	return x.writeSummary()

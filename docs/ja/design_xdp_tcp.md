@@ -2,7 +2,8 @@
 
 ステータス: M1/M2 実装済み (veth で IPv4 / IPv6 / VLAN の各ケースが通る、`examples/tcpstream`)。XDP レスポンダ (`--tcp-server`、12 節) 実装済み。コードレビュー (OCR round 1) の指摘対応を 13 節に記載。実機 100G での検証 (M3) は未実施。
 使い方は [tcp_stream.md](tcp_stream.md)。
-1〜12 節は単独 `--tcp` / `--tcp-server` の設計であり、初期の状態機械は 13〜15 節の修正を反映して読む。
+1〜11 節の単独 `--tcp` の CLI と送受信手順は初期設計の記録である。現在のクライアントは 17 節の混合経路に統合した。
+3 節のマップ表と 12 節の `--tcp-server` は現在の実装を示す。初期の状態機械への修正は 13〜15 節に記載する。
 混合モードでは QinQ、複数宛先、トンネル、Timestamps、ペイロードパターン、フロー別送信元 IP を別の入口で扱う。
 現在の混合 API は [利用ガイド](mixed_variants.md) と [ひな型設計](design_tcp_flow_template.md) を参照する。
 
@@ -77,19 +78,22 @@ XDP
 
 | 構造体またはマップ | 現在の役割 |
 | --- | --- |
-| `tcp_flow` / `tcp_flow_map` | ARRAY、最大 65,536 フロー。spin lock、状態、seq と 64 bit の送信量、フロー別 IPv4 ID、混合用 template_id、Timestamp 状態、送受信の記録を保持する |
+| `tcp_flow` / `tcp_flow_map` | ARRAY、最大 2,097,152 フロー。spin lock、状態、seq と 64 bit の送信量、フロー別 IPv4 ID、混合用 template_id、Timestamp 状態、送受信の記録を保持する |
 | `tcp_cfg` / `tcp_cfg_map` | ARRAY 1。アドレス、port_base、MSS、再送設定、drain/abort、vlan_id/vlan_pcp、pseudo_sum、L2/IP の hdr_tmpl を保持する |
 | `tcp_cpu_state` / `tcp_cpu_state_map` | PERCPU_ARRAY 1。first、stride、count、cursor と共有 IPv4 ID カウンターを保持する |
 | `tcp_stats` / `tcp_stats_map` | PERCPU_ARRAY 1。SYN、データ、ACK、再送、終了、失敗、生成エラー等の集計を保持する |
-| `tcp_template` / `tcp_template_map` | 混合用のグループ別またはフロー別ひな型。既定 16 エントリ、必要時に拡張する |
+| `tcp_template` / `tcp_template_map` | グループ別のひな型。ARRAY 16 エントリ |
+| `tcp_src_ip_map` | グループ内で重複を除いた送信元 IP と擬似ヘッダ和。`src_ip_id` が 0 のときはひな型の値を使う |
+| `tcp_port_group_map` / `tcp_rx_ip_map` | 2 次元グループを含む実行で、受信した内側の宛先ポートからグループを選び、2 次元グループでは宛先 IP も使ってフローを引く |
 | `tcp_payload` / `tcp_payload_map` | 混合用のグループ別パターンと部分和。16 エントリ |
 
 `bpf_spin_lock` は PERCPU マップに置けないので `tcp_flow_map` は共有 ARRAY にする。
-現在の `tcp_flow` は 136 バイトで、65,536 エントリの値領域は 8.5 MiB である。
+`tcp_flow` は 224 バイトで、最大の 2,097,152 エントリでは値領域が 448 MiB になる。
 `TF_SKIPPED` は drain/abort 開始までに接続しなかったフローを示す。
 `tx_pkts`、`tx_data`、`tx_rtx`、`rx_pkts`、`rx_replies` は `--tcp-flow-report` の記録に使う。
 
-フローの担当 CPU: `flow_idx = first + cursor * stride`。parallelism が P なら CPU スロット k は
+反復接続では `tcp_slot_map` を使い、各 worker が担当する枠から現在のフロー添字を引く。
+反復しない場合は `flow_idx = first + cursor * stride` でフローを選ぶ。parallelism が P なら CPU スロット k は
 `k, k+P, k+2P, ...` を担当する。フローの所有権は TX 側だけにあり、RX は NAPI が動く任意の CPU で
 ロックを取って更新する。
 
@@ -361,7 +365,8 @@ struct tcp_srv_stats {  // PERCPU
     __u64 syn_rcvd, synack_sent, accepted, data_segs, bytes_rcvd, acks_sent, dup_acks_sent, out_of_order,
           fin_rcvd, fin_sent, closed, rst_rcvd, recycled, table_full, stray, unexpected, build_errors,
           rst_sent, reset_est, recycled_est, bad_len, challenge_acks, busy_drops, paws_drops,
-          responses_sent, bytes_sent, resp_too_large, resp_retransmits, vlan_mismatch, tunnel_unsupported;
+          mtu_drops, ts_missing, responses_sent, bytes_sent, resp_too_large, resp_retransmits,
+          resp_wnd_suppressed, vlan_mismatch, tunnel_unsupported;
 };
 ```
 
@@ -407,45 +412,68 @@ RST の印があれば、応答の確定または巻き戻し後の `rcv_nxt` �
 
 ### 12.4 受信プログラム `xdp_rx_tcp_server`
 
-1. L2/L3/L4 のフィルタはクライアント RX と同じ方針。VLAN、IP バージョン、(any_addr でなければ) 宛先 IP、TCP、
-   `dport` が `listen_ports` ビットマップに立っているかのどれかが外れたら XDP_PASS。トンネル内では内側の宛先 IP とポートを照合する。未対応の外側ヘッダは照合前に XDP_PASS する。
+1. VLAN とカプセル化を解析してから、IP バージョン、宛先 IP（`any_addr` なら省略）、TCP、`listen_ports` ビットマップの宛先ポートを照合する。
+   トンネルでは `--tcp-listen` を内側の宛先に適用し、外側の宛先 IP は待ち受け条件に含めない。
+   未対応の外側ヘッダや待ち受け条件に合わないパケットは `XDP_PASS` とする。
+   混合クライアントの RX と異なり、レスポンダはトンネル種別と VNI、TEID、MPLS ラベルなどの識別子もフローキーに含める。
 2. IP の申告長 (IPv4 `tot_len` / IPv6 `payload_len`) がフレームに収まり、TCP ヘッダ長 (`doff`) が IP の申告長に収まること、
-   および TCP オプション長と TSopt が正当であることを確認する（長さ 4 以外の MSS オプションは Linux と同様、パケットを捨てずに無視して既定 MSS を維持する）。外れたら状態を変えずに DROP (`bad_len++`)。フレーム末尾の Ethernet パディングは許す。
+   各 TCP オプションの長さがヘッダ内に収まることを確認する。TSopt は長さ 10 で重複を許さない。
+   違反時は状態を変えずに `XDP_DROP`（`bad_len++`）とする。フレーム末尾の Ethernet パディングは許す。
+   オプション自体の境界が正しければ、長さ 4 以外の MSS と長さ 3 以外の Window Scale はそのオプションだけを無視する。
 3. 内側の 4 タプル、カプセル化の種別と識別子、外側 IP のバージョンと送受信アドレス、外側の VLAN タグ数と VID 対で `tcp_srv_flow_map` を引く。
+
+   エントリがあれば最初に trylock でロックの取得を試みる。
+   競合した場合、最初の RST のシーケンス番号をロックの保持者に引き渡す（12.3 節）。
+   ロックを解放する CPU は、応答の確定または巻き戻し後の `rcv_nxt` とその番号が一致した場合だけ接続を削除する。
+   競合したセグメント自体には応答しない。
+
+   競合しなければ RST、ACK のない SYN、エントリなし、既存エントリの ACK 処理の順に判定する。
+   ACK 処理では ACK フラグと SYN_RCVD の確認番号、TSopt と PAWS、確認番号の上限、古い純 ACK の順に検査する。
+   TIME_WAIT を除き、確認番号を処理してから未確認応答の有無で処理を分ける。
+   応答の一部だけを確認する ACK では `snd_una` を進めず、応答全体を未確認のままにする。
+   データと FIN が同乗する場合は、受理したデータの末尾に FIN が続くかどうかで扱いが変わる。
+   SYN-ACK の TCP ヘッダは MSS と WS 枠（WS 未提示なら NOP）を含めて 28 バイト、TS も付けると 40 バイトになる。
+   SYN の処理に入ると `syn_rcvd` の加算を予約する。trylock の競合はその前、`BPF_NOEXIST` の競合はその後に起きる。
+   通常の再送判定で相手の受信窓が R 未満なら、再送を見送るたびに `resp_wnd_suppressed` を 1 増やす。初回送信や異常系の応答にはこの判定を適用しない。
 
    | 受信 | エントリ | 処理 | 応答 |
    |---|---|---|---|
+   | RST | あり、trylock 失敗、保留に成功 | `rst_rcvd++`、`XDP_DROP`。解放時に `seq == rcv_nxt` なら削除。ESTABLISHED / LAST_ACK / FIN_WAIT の削除に成功すれば `reset_est++` | なし（番号が異なっても challenge ACK は返さない） |
+   | RST 以外、または別の RST を保留中に届いた RST | あり、trylock 失敗 | `busy_drops++`、`XDP_DROP` | なし |
+   | RST | なし | `rst_rcvd++` のみ、`XDP_DROP` | なし |
    | RST, `seq == rcv_nxt` | あり | 削除、`rst_rcvd++` (ESTABLISHED / LAST_ACK / FIN_WAIT なら `reset_est++` も。TIME_WAIT は `closed` 計上済みのため加算しない) | なし |
-   | RST, `seq != rcv_nxt` | あり | RFC 5961 3.2。SYN_RCVD なら捨てる。それ以外は `challenge_acks++` | 未確認応答があれば `ack = rcv_nxt` の未確認応答 (`fin_sent` なら `+FIN`、`resp_retransmits++`、`acks_sent++`)、自分の FIN のみ未確認なら `FIN+ACK` (`seq = snd_nxt-1`)、いずれも無ければ裸の challenge ACK |
-   | SYN (ACK なし) | なし | 作成 (`BPF_NOEXIST`): SYN_RCVD、`iss = prandom`、`snd_una = snd_nxt = iss+1`、`rcv_nxt = seq+1`、MSS (未提示時は 536 / 1220)・WS・TS を記録。`-EEXIST` は `busy_drops++`、その他失敗は `table_full++` | SYN-ACK (MSS、WS、TS) |
-   | SYN (ACK なし) | あり、SYN_RCVD、`rcv_nxt == seq+1` | 同じ SYN の再送 (SYN-ACK ロス)。MSS・WS・TS と `last_ns` を更新 | 同じ SYN-ACK を再送 |
+   | RST, `seq != rcv_nxt` | あり | `rst_rcvd++`。RFC 5961 3.2。SYN_RCVD なら捨てる。それ以外は `challenge_acks++` | SYN_RCVD ならなし。それ以外で未確認応答があれば `ack = rcv_nxt` の未確認応答 (`fin_sent` なら `+FIN`、`resp_retransmits++`、`acks_sent++`)、自分の FIN のみ未確認なら `FIN+ACK` (`seq = snd_nxt-1`)、いずれも無ければ裸の challenge ACK |
    | SYN (ACK なし) | あり、ESTABLISHED | RFC 5961 4.2。遅れて届いた重複 SYN で生きた転送を壊さない (`challenge_acks++`)。再起動した相手は `ack = rcv_nxt` の応答に `rcv_nxt` の RST を返し、SYN を再送してくる | 未確認応答があれば `ack = rcv_nxt` の未確認応答 (`resp_retransmits++`、`acks_sent++`)、無ければ裸の challenge ACK |
-   | SYN (ACK なし) | あり、それ以外 (別 ISN の SYN_RCVD、LAST_ACK、FIN_WAIT、TIME_WAIT) | dperf の fast recycle。ロックを保持したまま in-place で初期化し `recycled++` (LAST_ACK または FIN_WAIT なら `recycled_est++` も。TIME_WAIT は加算しない) | SYN-ACK |
-   | ACK, `ack == snd_nxt` | SYN_RCVD | ESTABLISHED、`accepted++`。同乗データがあれば続けて処理 (seq が先に進んでいても確立扱いにし、下の「穴」の行で重複 ACK を返す) | (データ次第) |
+   | SYN (ACK なし)、`--tcp-tunnel` で MTU からヘッダ分を引くと 64 バイト未満 | ESTABLISHED 以外（エントリなしを含む） | `mtu_drops++`、作成も再利用もせず `XDP_DROP` | なし |
+   | SYN (ACK なし) | なし | 作成 (`BPF_NOEXIST`): SYN_RCVD、`iss = prandom`、`snd_una = snd_nxt = iss+1`、`rcv_nxt = seq+1`、MSS (未提示時は 536 / 1220)・WS・TS を記録。`-EEXIST` は `busy_drops++`、その他失敗は `table_full++` | 成功時のみ SYN-ACK（MSS、提示された WS と TS） |
+   | SYN (ACK なし) | あり、SYN_RCVD、`rcv_nxt == seq+1` | 同じ SYN の再送。MSS、WS、`ts_ok`、`ts_recent`、`last_ns` を更新 | 同じ ISN で SYN-ACK を再送。TS があれば送信時の時計から TSval を求め、受信した TSval をエコー |
+   | SYN (ACK なし) | あり、それ以外 (別 ISN の SYN_RCVD、LAST_ACK、FIN_WAIT、TIME_WAIT) | dperf の fast recycle。ロックを保持したまま in-place で初期化し `recycled++` (LAST_ACK または FIN_WAIT なら `recycled_est++` も。TIME_WAIT は加算しない) | SYN-ACK（MSS、提示された WS と TS） |
+   | RST と ACK なしの SYN を除くすべて | なし | `stray++` | RST (ACK 付きなら `seq = SEG.ACK`、無ければ `RST\|ACK`) |
+   | RST と SYN を含まず ACK なし | あり | `unexpected++`、`XDP_DROP` | なし |
+   | ACK, `ack != snd_nxt` | SYN_RCVD | `unexpected++` | RST (`seq = SEG.ACK`) |
+   | ACK, `ts_ok` なのに TSopt 欠落 | あり | RFC 7323 3.2。`ts_missing++` | なし |
+   | ACK, `ts_ok` で `TSval < ts_recent` (PAWS) | あり | RFC 7323 5.2 (24 日以上アイドルなら除外)。`paws_drops++` | 未確認応答があれば `ack = rcv_nxt` の未確認応答 (`fin_sent` なら `+FIN`、`resp_retransmits++`、`acks_sent++`)、自分の FIN のみ未確認なら `FIN+ACK` (`seq = snd_nxt-1`)、いずれも無ければ裸の ACK (`acks_sent++`、TSopt 付き) |
+   | ACK, `ack == snd_nxt` | SYN_RCVD | ESTABLISHED、`accepted++`。同乗データや FIN があれば続けて処理。順序外でも確立し、下の「穴」の行に従う | データと FIN による |
    | ACK, `ack > snd_nxt` | ESTABLISHED / LAST_ACK / FIN_WAIT / TIME_WAIT | 未送信 seq の ACK (RFC 9293 3.10.7.4)。データ・FIN を破棄し `unexpected++` | 未確認応答があれば `ack = rcv_nxt` の未確認応答 (`fin_sent` なら `+FIN`、`resp_retransmits++`、`acks_sent++`)、自分の FIN のみ未確認なら `FIN+ACK` (`seq = snd_nxt-1`)、いずれも無ければ裸の ACK (`acks_sent++`) |
    | 純 ACK (データなし、FIN なし), `ack < snd_una` | ESTABLISHED / LAST_ACK / FIN_WAIT / TIME_WAIT | 古い重複純 ACK (RFC 9293 3.10.7.4)。無視して DROP | なし |
    | データ, `seq <= rcv_nxt < seq+len` (新規データあり) | ESTABLISHED / FIN_WAIT / LAST_ACK (`resp_in_flight > 0`、`snd_una` 未前進) | 先に `ack` を処理しても応答が依然として未確認の間は次のリクエストを受理しない: `rcv_nxt`・`bytes_rcvd`・`req_bytes` (および同乗 FIN) を進めず破棄し、`(win << peer_wscale) >= R` なら `resp_wnd_blocked = 0`、`resp_retransmits++`、`acks_sent++`、`< R` なら `resp_wnd_blocked = 1` | `(win << peer_wscale) >= R` なら `ack = rcv_nxt` を載せて未確認応答 `[snd_una, snd_una + resp_in_flight)` を再送 (`PSH\|ACK`、`fin_sent` なら `+FIN`)、未満ならなし |
-   | データ, `seq <= rcv_nxt < seq+len` (順序どおり・一部重複) | ESTABLISHED (`resp_in_flight == 0`、`resp_bytes == 0` または `req_bytes + n < Q`) | `snd_una` を更新したうえで `n = seq+len - rcv_nxt` を受理 (`rcv_nxt += n`、`bytes_rcvd += n`、`data_segs++`、`unacked_segs++`、`resp_bytes > 0` なら `req_bytes += n`) | 同乗 FIN があれば FIN+ACK (`seq = snd_nxt`) で LAST_ACK へ。それ以外で `unacked_segs >= ack_every`、PSH、一部重複なら裸の ACK |
-   | データ, `seq <= rcv_nxt < seq+len`、`req_bytes + n >= Q` (次の Q 境界に到達・超過) | ESTABLISHED (`resp_in_flight == 0`、`resp_bytes > 0`) | `R + tcp_opt_len <= peer_mss` かつ応答フレーム長が `cfg->mtu` に収まる場合 (`tcp_srv_resp_fits`)、次の Q 境界までの `need = Q - req_bytes` バイトのみを受理 (`rcv_nxt += need`、`bytes_rcvd += need`、`data_segs++`、`req_bytes = 0`) し、超過分 `n - need` とその末尾の同乗 FIN は未受理のまま残して `snd_nxt += R`、`resp_in_flight = R`、`resp_wnd_blocked = ((win << peer_wscale) < R)`、`resps_sent++`、`responses_sent++`、`bytes_sent += R` (`n == need` で同乗 FIN があれば LAST_ACK、それ以外で `resps_sent >= close_after` なら FIN_WAIT)。`peer_mss` または `cfg->mtu` 超過時は Q 境界で切り詰めずセグメント全体 `n` を受理 (`rcv_nxt += n`、`bytes_rcvd += n`、`data_segs++`、`req_bytes = 0`、`resp_too_large++`) | 収まれば `seq = snd_nxt` (加算前)、`ack = rcv_nxt` (Q 境界) の R バイト `PSH\|ACK` (`n == need` の同乗 FIN または `close_after` 到達なら `+FIN`)。サイズ超過時は同乗 FIN があれば FIN+ACK (LAST_ACK へ)、無ければ `ack = rcv_nxt` の裸の ACK |
+   | データ, `seq <= rcv_nxt < seq+len` (順序どおり・一部重複) | ESTABLISHED (`resp_in_flight == 0`、`resp_bytes == 0` または `req_bytes + n < Q`) | `n = seq+len - rcv_nxt` を受理 (`rcv_nxt += n`、`bytes_rcvd += n`、`data_segs++`、`unacked_segs++`、`resp_bytes > 0` なら `req_bytes += n`) | 同乗 FIN があれば FIN+ACK (`seq = snd_nxt`) で LAST_ACK へ。それ以外で `unacked_segs >= ack_every`、PSH、一部重複なら裸の ACK |
+   | データ, `seq <= rcv_nxt < seq+len`、`req_bytes + n >= Q` (次の Q 境界に到達・超過) | ESTABLISHED (`resp_in_flight == 0`、`resp_bytes > 0`) | `R + tcp_opt_len <= peer_mss` かつ応答フレーム長が `cfg->mtu` に収まる場合 (`tcp_srv_resp_fits`)、次の Q 境界までの `need = Q - req_bytes` バイトのみを受理 (`rcv_nxt += need`、`bytes_rcvd += need`、`data_segs++`、`req_bytes = 0`) し、超過分 `n - need` とその末尾の同乗 FIN は未受理のまま残して `snd_nxt += R`、`resp_in_flight = R`、`resp_wnd_blocked = ((win << peer_wscale) < R)`、`resps_sent++`、`responses_sent++`、`bytes_sent += R` (`n == need` で同乗 FIN があれば LAST_ACK、それ以外で `close_after > 0` かつ `resps_sent >= close_after` なら FIN_WAIT)。`peer_mss` または `cfg->mtu` 超過時は Q 境界で切り詰めずセグメント全体 `n` を受理 (`rcv_nxt += n`、`bytes_rcvd += n`、`data_segs++`、`req_bytes = 0`、`resp_too_large++`) | 収まれば `seq = snd_nxt` (加算前)、`ack = rcv_nxt`（Q 境界まで。同乗 FIN を受理した場合はさらに 1 加算）の R バイト `PSH\|ACK` (`n == need` の同乗 FIN または `close_after` 到達なら `+FIN`)。サイズ超過時は同乗 FIN があれば FIN+ACK (LAST_ACK へ)、無ければ `ack = rcv_nxt` の裸の ACK |
    | データ, `seq <= rcv_nxt < seq+len` | FIN_WAIT (`resp_in_flight == 0`) | `n = seq+len - rcv_nxt` を受理 (`rcv_nxt += n`、`bytes_rcvd += n`、`data_segs++`)。自分の FIN 送出後なので新たなレスポンスは発火しない | 同乗 FIN があれば下の FIN_WAIT + FIN の行に従う。同乗 FIN が無ければ、自分の FIN が未確認 (`snd_una != snd_nxt`) の間は現在の `ack` を載せた FIN+ACK を再送 (`seq = snd_nxt-1`)、FIN 確認済み (`snd_una == snd_nxt`) なら裸の ACK |
-   | データ, `seq <= rcv_nxt < seq+len` | LAST_ACK (`resp_in_flight == 0`) | 相手の FIN 後のデータは無視 | 自分の FIN が未確認のため FIN+ACK を再送 (`seq = snd_nxt-1`、現在の `rcv_nxt`) |
-   | 重複データ (`seq+len <= rcv_nxt`、新規順序どおり FIN なし) / keepalive (`seq < rcv_nxt`) / FIN 送出後の純重複 ACK / 窓閉塞後の ESTABLISHED ウィンドウ更新 | ESTABLISHED / LAST_ACK / FIN_WAIT、`resp_in_flight > 0` (`snd_una` 未前進) | `ESTABLISHED` の `seq >= rcv_nxt` 純 ACK (データなし、FIN なし) は、`resp_wnd_blocked == 0` かつ `(win << peer_wscale) >= R` なら再送せず DROP。`(win << peer_wscale) < R` なら `resp_wnd_blocked = 1` として DROP。それ以外 (`resp_wnd_blocked == 1` で窓が `>= R` に開いた最初の `ESTABLISHED` 純 ACK、重複データ、keepalive、`FIN_WAIT` / `LAST_ACK` の純重複 ACK / 再送 FIN) では `resp_wnd_blocked = 0`、`resp_retransmits++`、`acks_sent++` | 再送条件を満たし `(win << peer_wscale) >= R` なら `[snd_una, snd_una + resp_in_flight)` を再送 (`PSH\|ACK`、`fin_sent` なら `+FIN`)、それ以外はなし |
-   | データ, `seq+len <= rcv_nxt` (重複、`resp_in_flight == 0`) | ESTABLISHED / FIN_WAIT / LAST_ACK | 捨てる。末尾が `rcv_nxt` ちょうどなら同乗の FIN は順序どおり | 自分の FIN が未確認なら FIN+ACK (`seq = snd_nxt-1`)、それ以外なら裸の ACK (`dup_acks_sent++`) |
+   | ACK, `ack == snd_nxt`（順序外の穴がない FIN を除く） | LAST_ACK | 同乗データを受理せず削除し、`closed++`。データが順序外なら `out_of_order++` も加算 | なし |
+   | データ, `seq <= rcv_nxt < seq+len` | LAST_ACK (`resp_in_flight == 0`、自分の FIN が未確認) | 相手の FIN 後のデータは無視 | FIN+ACK を再送 (`seq = snd_nxt-1`、現在の `rcv_nxt`) |
+   | 重複データ / keepalive / 純 ACK / 再送 FIN（下の順序どおりの FIN を除く） | ESTABLISHED / LAST_ACK / FIN_WAIT、`resp_in_flight > 0` | 窓が R 未満なら `resp_wnd_blocked = 1` として再送を見送る。窓が R 以上でも ESTABLISHED の `seq >= rcv_nxt` の純 ACK は、印がある最初の 1 回だけ再送する | 再送時は印を消し、未確認応答（`fin_sent` なら FIN 付き）を返す。`resp_retransmits++`、`acks_sent++` |
+   | データ, `seq+len <= rcv_nxt`（重複、`resp_in_flight == 0`。順序どおりの FIN や LAST_ACK の最終 ACK を除く） | ESTABLISHED / FIN_WAIT / LAST_ACK | 重複分を捨てる | 自分の FIN が未確認なら FIN+ACK (`seq = snd_nxt-1`)、それ以外なら裸の ACK (`dup_acks_sent++`) |
    | データまたは FIN, `seq > rcv_nxt` (順序外の穴) | ESTABLISHED / FIN_WAIT / LAST_ACK | 捨てる (データがあれば `out_of_order++`、同乗 FIN も破棄。`len == 0` かつ FIN 無しのインウィンドウ純 ACK は `ESTABLISHED`、および `FIN_WAIT` / `LAST_ACK` で `resp_in_flight == 0` かつ下の未確認 FIN 再送条件に当たらない場合は DROP) | 高速再送を促すペイロード無しの純粋な重複 ACK (`seq = snd_nxt`、`ack = rcv_nxt`、`dup_acks_sent++`。ただし `FIN_WAIT` で `resp_in_flight == 0` かつ `ack == snd_nxt - 1` の未確認 FIN 再送条件に当たる場合を除く) |
    | FIN, 順序どおり (`seq+len == rcv_nxt`、重複データ `len > 0` 同乗) | ESTABLISHED / FIN_WAIT (`resp_in_flight > 0`) | 合体再送されたリクエスト末尾 + FIN。`(win << peer_wscale) < R` なら `resp_wnd_blocked = 1` として DROP。`>= R` なら FIN を受理 (`rcv_nxt += 1`、LAST_ACK、`fin_rcvd++`、ESTABLISHED なら `fin_sent = 1`、`snd_nxt += 1`、`fin_sent++`) し `resp_retransmits++`、`acks_sent++` | `(win << peer_wscale) >= R` なら未確認応答 + 自分の FIN (`seq = snd_una`、`ack = rcv_nxt`、`FIN\|PSH\|ACK`)、未満ならなし |
-   | FIN, 順序どおり (`len == 0`、新規・重複データなし。応答飛行中も含む) | ESTABLISHED | `rcv_nxt += 1`、LAST_ACK、`fin_rcvd++`、`fin_sent = 1` (飛行中の応答は重複送出しない) | 飛行中応答の直後に続く FIN+ACK (`seq = snd_nxt`、`snd_nxt += 1`、`fin_sent++`) |
+   | FIN, 順序どおり（`len == 0`、または未確認応答がなく重複データが同乗） | ESTABLISHED | `rcv_nxt += 1`、LAST_ACK、`fin_rcvd++`、`fin_sent = 1` (飛行中の応答は重複送出しない) | FIN+ACK (`seq = snd_nxt`、`snd_nxt += 1`、`fin_sent++`) |
    | FIN, 順序どおり (`len == 0`、または `resp_in_flight == 0` の順序どおり FIN) | FIN_WAIT | `rcv_nxt += 1`、`fin_rcvd++`。`ack == snd_nxt` なら TIME_WAIT へ遷移し `closed++`、`ack < snd_nxt` (同時クローズ) なら LAST_ACK へ遷移 | `ack == snd_nxt` なら ACK、`ack < snd_nxt` (自分の FIN 未確認) なら相手 FIN を含めた `ack` を載せた FIN+ACK を再送 (`seq = snd_nxt-1`) |
    | ACK (FIN なし), `ack == snd_nxt - 1` かつ `snd_una != snd_nxt` | FIN_WAIT (`resp_in_flight == 0`) | 相手が応答データのみ ACK し自分の FIN が未確認 | FIN+ACK を再送 (`seq = snd_nxt-1`) |
-   | 純 ACK, `ack == snd_nxt` | FIN_WAIT | 自分の FIN が確認された (FIN_WAIT_2 相当)。相手の FIN 待ちのまま維持 | なし |
-   | FIN | LAST_ACK | 自分の FIN+ACK がロスした (相手の FIN 再送。`resp_in_flight > 0` で `snd_una` 未前進なら上の重複行で応答+FIN を再送) | FIN+ACK を再送 (`seq = snd_nxt-1`) |
-   | ACK, `ack == snd_nxt` | LAST_ACK | 削除、`closed++` | なし |
+   | 純 ACK, `ack == snd_nxt` | FIN_WAIT | 自分の FIN が確認された (FIN_WAIT_2 相当)。相手の FIN 待ちのまま維持 | `seq < rcv_nxt` の keepalive には ACK、それ以外はなし |
+   | FIN（順序外の穴を除く） | LAST_ACK | 自分の FIN+ACK がロスした (相手の FIN 再送。`resp_in_flight > 0` で `snd_una` 未前進なら上の重複行で応答+FIN を再送) | FIN+ACK を再送 (`seq = snd_nxt-1`) |
    | 空 ACK, `ack == snd_nxt - 1` | LAST_ACK | 相手の FIN_WAIT_2 プローブ (自分の FIN 未確認) | FIN+ACK を再送 (`seq = snd_nxt-1`) |
    | FIN | TIME_WAIT | 相手の FIN 再送 (`closed` は加算しない) | ACK (現在の `snd_nxt` / `rcv_nxt`、`acks_sent++`) |
    | FIN 以外の ACK | TIME_WAIT | すでにクローズ済み | なし |
-   | SYN 以外 | なし | `stray++` | RST (ACK 付きなら `seq = SEG.ACK`、無ければ `RST\|ACK`) |
-   | ACK, `ack != snd_nxt` | SYN_RCVD | `unexpected++` | RST (`seq = SEG.ACK`) |
-   | 非 RST, `ts_ok` なのに TSopt 欠落 | あり | RFC 7323 3.2。`unexpected++` | なし |
-   | 非 RST, `ts_ok` で `TSval < ts_recent` (PAWS) | あり | RFC 7323 5.2 (24 日超アイドルは除外)。`paws_drops++` | 未確認応答があれば `ack = rcv_nxt` の未確認応答 (`fin_sent` なら `+FIN`、`resp_retransmits++`、`acks_sent++`)、自分の FIN のみ未確認なら `FIN+ACK` (`seq = snd_nxt-1`)、いずれも無ければ裸の ACK (`acks_sent++`、TSopt 付き) |
 
    `--tcp-respond Q:R` で 1 セグメントが次の `Q` 境界を超えて (`req_bytes + n > Q`、`2*Q` 以上の合体再送を含む) 届いた場合の扱い: XDP の受信経路は 1 受信フレームにつき最大 1 フレームしか `XDP_TX` できず、また Linux は再送時に未確認の小さなセグメントを 1 セグメントへ合体 (`tcp_retrans_collapse`、既定で有効) するため、もし `2*Q` セグメントを丸ごと `ack` して応答を 1 回だけ返すと後続リクエストの応答が失われる。そこで `ESTABLISHED` で応答が相手 MSS と MTU に収まる場合 (`tcp_srv_resp_fits`) は、次の `Q` 境界までの `Q - req_bytes` バイトだけを受理して `req_bytes = 0` とし、`ack = 境界` を載せた応答を返して残りのバイト (および末尾に同乗していた `FIN`) を未受理のまま残す (`tcp_srv_resp_fits` を満たさない `resp_too_large` のフローでは応答が出ないため Q 境界で切り詰めず、`--tcp-respond` 無効時と同様にセグメント全体を受理する)。相手側に未確認として残った後続バイトは損失回復または RTO で再送され、1 リクエスト (`Q` バイト) ずつ漏れなく応答される (`Q` が 1 リクエストセグメントより小さい場合も、`Q` 境界を超えた残りのバイトは相手の再送を待って受理されるため、`Q` はリクエストサイズに合わせて設定する)。また境界までの残りバイト数は減算 `Q - req_bytes` で比較するため、`Q` が `UINT32_MAX` 付近でも 32bit ラップアラウンドは起きない。
 
@@ -461,16 +489,18 @@ RST の印があれば、応答の確定または巻き戻し後の `rcv_nxt` �
    設定した外側 VLAN タグが剥がれているときは、`tcp_srv_reply_outer` の最後で `bpf_xdp_adjust_head` によりタグを復元する。
    `--tcp-tunnel` で `infer_qinq` が有効な場合に限り、設定 VID と異なる C タグが 1 枚だけ見えたら内側のタグとみなす。フレームのオフセットは受信時のまま、フローキーと MTU 検査には復元後の VLAN 対を使う。
 
-クライアント側との組み合わせで 1 点変更した: `xdp_tx_tcp` はこれまで全データセグメントに PSH を付けていたが、
-フローの最後のセグメントにだけ付けるようにした。`--tcp-ack-every N` のとき、末尾の端数セグメントが PSH で即 ACK され、
-RTO を待たずに FIN に進めるため。
+クライアントは、一方向の転送では最後のデータセグメントに、往復通信では各リクエストの最後のセグメントに PSH を付ける。
+途中でも、送信後のウィンドウに次の 1 MSS 分が収まらなければ PSH を付ける。
+これにより、`--tcp-ack-every N` で受信数が N に届かなくても、レスポンダは末尾とウィンドウの区切りで直ちに ACK を返す。
+高速再送でも RTO 満了時の再送でも、最初に再送するセグメントには常に PSH を付ける。
+その後の go-back-N 再送では、再送範囲の末尾か、次の 1 MSS 分が収まらない場合に PSH を付ける。
 
 ### 12.5 Go 側 (pkg/xdperf/tcp_server.go)
 
 | フラグ | 既定 | 意味 |
 |---|---|---|
 | `--tcp-server` | off | XDP レスポンダ。`--recv` を含意し `--send` を無効にする。`--swap-resp`、`--rx-device`、`--count`、`--infinite` とは併用不可 |
-| `--tcp-listen [ip]:<port\|lo-hi>[,<port\|lo-hi>...]` | `:5201` | 待ち受け（複数ポート・範囲指定可）。IP 無しは IPv4 any、`[::]:...` は IPv6 any |
+| `--tcp-listen [ip]:<port\|lo-hi>[,<port\|lo-hi>...]` | `:5201` | 待ち受け（複数ポート・範囲指定可）。トンネルでは内側の宛先 IP とポートを指定する。IP 無しは IPv4 any、`[::]:...` は IPv6 any |
 | `--tcp-max-conns` | 262144 | フローテーブルの大きさ (LRU) |
 | `--tcp-ack-every` | 1 | N セグメントごとに ACK |
 | `--tcp-mss` | 1448 / 1428 (VLAN 時 -4)、MTU 上限 | SYN-ACK で広告する MSS |
@@ -486,8 +516,10 @@ RTO を待たずに FIN に進めるため。
 スイーパ (`BatchLookup` で表を舐め、古い `LAST_ACK` と `FIN_WAIT` を `closed_implicit`、古い `SYN_RCVD` を `syn_timeouts` として削除し、古い `TIME_WAIT` は `closed` 計上済みのため加算せず削除) →
 detach 後に経過時間無制限で最終スイープを実行し、`tcp server final statistics` と `--summary-json` (`tcp_server`) に `accepted` / `closed` (`closed + closed_implicit`) / `bytes` / `responses` / `response_bytes` / `resp_too_large` / `resp_retransmits` / `build_errors` 等を出力する (`accepted` / `closed` / `bytes` は `xdperf-sink` の JSON と同じ意味)。
 attach 前の衝突検査 (`pkg/xdperf/tcp_listen_guard.go`) では、待ち受けアドレス（ワイルドカード時は `--device` 自身、bridge / bond / team のマスター連鎖、およびそれらの上に積まれた同一 netns 内の任意の VID の VLAN・macvlan・ipvlan 等のアドレスを再帰的に収集）上の通信中コネクション (`ESTABLISHED` / `SYN_SENT` / `SYN_RECV` / `CLOSE_WAIT`、および所有プロセスのあるクローズ待ち状態) のローカルポートが `--tcp-listen` に含まれる場合に既存接続への stray `RST` 送出を防ぐためエラー終了し（リスト構文でのポート除外やエフェメラル範囲除外・専用アドレス利用を案内）、所有プロセスのないクローズ待ち状態 (`FIN_WAIT1` / `FIN_WAIT2` / `CLOSING` / `LAST_ACK`)・ホストの `LISTEN` ソケット・`ip_local_port_range` との重複（および `/proc` や netlink が読めない場合。ただし IPv6 無効で `/proc/net/tcp6` が存在しない場合を除く）は警告する。別の network namespace 内のソケット（macvlan 上の Pod や bridge 配下のコンテナ等）、Open vSwitch ブリッジ（`ovs-system`）配下のアドレス、`--tcp-tunnel` 時の VXLAN・GENEVE・下位デバイス未指定 GRE/IPIP トンネルの内側アドレス、および転送トラフィックは検査しない。
-`--tcp-respond` を指定すると、1 秒ごとの表示行と `--summary-json` の `tcp_server` に、`responses`、`response_bytes`、`resp_retransmits`、`resp_too_large` の累積値を 0 でも出力する。
-指定しない場合はこの 4 項目を省略する。
+`--tcp-respond` を指定すると、1 秒ごとの表示行と `--summary-json` の `tcp_server` に、`responses`、`response_bytes`、`resp_retransmits`、`resp_too_large`、`resp_wnd_suppressed` の累積値を 0 でも出力する。
+指定しない場合はこの 5 項目を省略する。
+`mtu_drops` と `ts_missing` は応答設定にかかわらず最終統計と JSON に出す。
+1 秒ごとの表示では `busy_drops` と `paws_drops` のいずれかが増えたときに両方の増分を出す。
 
 表示例:
 
@@ -497,7 +529,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 
 ### 12.6 検証 (examples/tcpstream に追加)
 
-- `v4srv` / `v6srv` / `v4vlansrv` / `v6vlansrv`: 受信 ns で `xdperf run --tcp-server` を動かし、`--tcp` クライアントから流す。
+- `v4srv` / `v6srv` / `v4vlansrv` / `v6vlansrv`: 受信 ns で `xdperf run --tcp-server` を動かし、`tcpflow.go` クライアントから流す。
   合格条件は送信側 `done == F`、`bytes_acked == F*B`、サーバ側 `accepted == closed == F`、`bytes_rcvd == F*B`。
 - `v4ack2srv`: `--tcp-ack-every 2` で同じことをする (末尾 PSH の確認)。
 - `linux4` / `linux6`: 送信 ns で Linux の TCP クライアント (`socat`) から `/dev/zero` を B バイト流し、サーバ側の
@@ -520,6 +552,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 - 推定が無効な場合、タグが 2 枚見える場合、S タグだけが見える場合は、外側 VID が設定と異なれば `XDP_PASS` とし、`vlan_mismatch` に数える。推定が有効な場合、別の VLAN の C タグ 1 枚と内側だけが残った QinQ を区別できない。内外が同じ VID なら両タグをフレーム内に残す。設定 VID に一致するタグは通常モードでも TPID と PCP を保持する。
 - GRE v0 はオプションなし、またはキーのみ（`ikey == okey`）に対応する。32 ビットのキーは変更せず返信する。ip6gre / ip6tnl では外側 IPv6 直後の [Linux の encap limit](https://github.com/torvalds/linux/blob/master/net/ipv6/ip6_tunnel.c#L965-L976)（8 バイトの Destination Options、オプション種別 4、長さ 1 とパディング）を 1 個だけ保持する。
 - GRE のチェックサム (C)、ルーティング (R)、シーケンス (S)、外側 IPv4 のオプション・フラグメント、上記以外の外側 IPv6 拡張ヘッダは `XDP_PASS`。GRE・IPIP・IPv6 カプセル化のプロトコル番号または対象 UDP ポートで識別できた場合に `tunnel_unsupported` を加算する。診断のためにたどる IPv6 拡張ヘッダは最大 4 個で、後続断片の UDP ポートは推測しない。どちらのカウンタも内側 TCP の照合前に数え、最終統計と `--summary-json` の `tcp_server` に出す。
+- トンネルの解析は 1 段までで、GRE の中の VXLAN や多段の GTP-U は `XDP_PASS` とする。L2 トンネル内の ARP と IPv6 ND もカーネルへ渡す。内側の近隣解決にはカーネル側のトンネルインターフェースか、対向の静的な近隣エントリが必要になる。
 - SRv6、GTP-U 拡張ヘッダ、多段 MPLS、内側 IPv6 の拡張ヘッダも `XDP_PASS`。
 - 自前の再送タイマーが無いので、相手が再送してこない限り SYN-ACK / FIN+ACK は再送されない。Linux クライアントは
   SYN / FIN を再送するので実用上は問題ない。
@@ -589,7 +622,7 @@ tcp-server: active 64 accepted 64 closed 0 | 9.401 Gbps rcvd, 811,922 segs/s, 81
 テンプレートが最大セグメント長ちょうどだと、フルサイズのセグメントはサイズ調整をしないので `data_end` が変わらない。
 その結果、前回そのページを使った側の長さが残る。veth では、対向の XDP プログラムが同じページをその場で 54 バイトの ACK に縮めて返している。
 対策として、live frames に渡すフレームを最大セグメント長 + 1 バイトにし、毎回 `bpf_xdp_adjust_tail` が走るようにした。
-example のレスポンダケースでは `bad_length == 0` も検査する。
+`tcpstream` のストリーム転送とリクエスト応答のテストでは、レスポンダの最終統計で `bad_length`、`unexpected`、`ts_missing`、`mtu_drops` がすべて 0 であることも確認する。
 
 2 回目のレビュー:
 
@@ -664,6 +697,6 @@ count の共有予算と lease、完了フローの照合、duration とシグ�
 TCP 設定は `window_segs`、`mss`、`rto_ms`、`ip_id`、集合単位の `tcp_port_base` に移した。
 既定値は順に 32、MTU に合わせて自動、200 ms、`flow`、10000 である。
 `tcpflow.go` での設定名と使用例は [プラグイン README](../../plugins/tcpflow.go/README.md) を参照。
-`--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp` は responder 専用として残し、`--tcp-server` なしの明示指定は拒否する。
+`--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp`、`--tcp-vlan-proto`、`--tcp-tunnel`、`--tcp-respond`、`--tcp-close-after`、`--tcp-respond-file` は `--tcp-server` 専用で、クライアントでの明示指定は環境変数も含めて拒否する。
 送信側の VLAN は経路の 802.1Q VLAN 子から自動で決まる。
 802.1ad などは自動生成では拒否し、詳細の固定は `base_packet` に指定する。

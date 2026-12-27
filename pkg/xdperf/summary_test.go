@@ -212,7 +212,7 @@ func TestTCPConnectionSummary(t *testing.T) {
 }
 
 func TestTCPServerSummaryRespondFields(t *testing.T) {
-	respondKeys := []string{"responses", "response_bytes", "resp_too_large", "resp_retransmits"}
+	respondKeys := []string{"responses", "response_bytes", "resp_too_large", "resp_retransmits", "resp_wnd_suppressed"}
 
 	t.Run("respond_off_omits_respond_keys", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "summary.json")
@@ -231,6 +231,11 @@ func TestTCPServerSummaryRespondFields(t *testing.T) {
 			t.Fatal(err)
 		}
 		srv := got["tcp_server"].(map[string]any)
+		for _, k := range []string{"mtu_drops", "ts_missing"} {
+			if srv[k] != float64(0) {
+				t.Errorf("missing zero counter %q in %s", k, data)
+			}
+		}
 		for _, k := range respondKeys {
 			if v, exists := srv[k]; exists {
 				t.Errorf("key %q = %v present when --tcp-respond is off", k, v)
@@ -278,6 +283,9 @@ func TestTCPServerSummaryRespondFields(t *testing.T) {
 			RespRetransmits:   2,
 			VlanMismatch:      7,
 			TunnelUnsupported: 9,
+			MtuDrops:          4,
+			TsMissing:         6,
+			RespWndSuppressed: 8,
 		}
 		offData, err := json.Marshal(newTCPServerSummary(s, sw, false))
 		if err != nil {
@@ -305,10 +313,13 @@ func TestTCPServerSummaryRespondFields(t *testing.T) {
 			t.Fatal(err)
 		}
 		for k, want := range map[string]float64{
-			"responses":        3,
-			"response_bytes":   240,
-			"resp_too_large":   1,
-			"resp_retransmits": 2,
+			"responses":           3,
+			"response_bytes":      240,
+			"resp_too_large":      1,
+			"resp_retransmits":    2,
+			"mtu_drops":           4,
+			"ts_missing":          6,
+			"resp_wnd_suppressed": 8,
 		} {
 			if onMap[k] != want {
 				t.Errorf("newTCPServerSummary(respond=true)[%q] = %v, want %v", k, onMap[k], want)

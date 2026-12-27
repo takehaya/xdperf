@@ -50,12 +50,17 @@ If `udp_port` differs from `tcp_port`, run a separate `xdperf-sink -proto udp -l
 To count UDP replies at the sender, use a UDP echo server and add `--recv`; the sink only counts incoming UDP.
 TCP replies are handled regardless of `--recv`.
 
-`--count N` limits the total UDP and TCP frames sent by TX workers, including TCP control frames and retransmissions.
+Without `--infinite`, `--count N` limits the total UDP and TCP frames sent by TX workers, including TCP control frames and retransmissions.
 RX replies, idle iterations, and build failures do not consume the budget.
 The run ends below N if the TCP flow completes first.
-At N, it skips drain and lingers for 2×RTO; unfinished flows produce a warning and exit 0 unless a flow failed.
-Duration or a signal starts drain: UDP stops while TCP closes.
-Choose `--count` or `--duration`; because this set contains packets, duration requires PPS.
+At the frame limit, the sender waits 2×RTO and warns if flows remain unfinished.
+A signal during this wait starts a FIN drain. A second signal during drain resets open flows with RST.
+These closing frames fall outside the limit.
+An unfinished flow alone does not change the exit status. A failed flow causes a nonzero exit.
+The single TCP flow here uses no port reuse, so `--tcp-flow-report` writes its row at shutdown.
+In runs that reuse ports, dropped streaming records (`tcp.ringbuf_drops`) also cause a nonzero exit.
+When duration expires, UDP stops and TCP drains.
+Use `--duration` with `--pps` for a timed run, or `--infinite --count N` to use N as the packet pool size.
 
 This plugin supplies both variant types from Wasm.
 Standalone `--tcp` has been removed; use `tcpflow.go` for TCP-only traffic.

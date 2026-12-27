@@ -193,11 +193,14 @@ type tcpServerSummary struct {
 	ChallengeAcks       uint64  `json:"challenge_acks"`
 	BusyDrops           uint64  `json:"busy_drops"`
 	PawsDrops           uint64  `json:"paws_drops"`
+	MtuDrops            uint64  `json:"mtu_drops"`
+	TsMissing           uint64  `json:"ts_missing"`
 	VlanMismatch        uint64  `json:"vlan_mismatch"`
 	TunnelUnsupported   uint64  `json:"tunnel_unsupported"`
 	Responses           *uint64 `json:"responses,omitempty"`
 	ResponseBytes       *uint64 `json:"response_bytes,omitempty"`
 	RespTooLarge        *uint64 `json:"resp_too_large,omitempty"`
+	RespWndSuppressed   *uint64 `json:"resp_wnd_suppressed,omitempty"`
 	RespRetransmits     *uint64 `json:"resp_retransmits,omitempty"`
 	BuildErrors         uint64  `json:"build_errors"`
 }
@@ -211,6 +214,7 @@ func ensureTCPServerRespondSummary(srv *tcpServerSummary, respond bool) {
 		srv.ResponseBytes = nil
 		srv.RespTooLarge = nil
 		srv.RespRetransmits = nil
+		srv.RespWndSuppressed = nil
 		return
 	}
 	if srv.Responses == nil {
@@ -221,6 +225,9 @@ func ensureTCPServerRespondSummary(srv *tcpServerSummary, respond bool) {
 	}
 	if srv.RespTooLarge == nil {
 		srv.RespTooLarge = new(uint64)
+	}
+	if srv.RespWndSuppressed == nil {
+		srv.RespWndSuppressed = new(uint64)
 	}
 	if srv.RespRetransmits == nil {
 		srv.RespRetransmits = new(uint64)

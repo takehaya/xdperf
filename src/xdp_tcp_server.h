@@ -149,21 +149,24 @@ struct tcp_srv_stats {
     __u64 recycled;
     __u64 table_full;
     __u64 stray;      // segments without a flow entry: answered with RST
-    __u64 unexpected; // non-ACK, bad ACK in SYN_RCVD, ACK beyond snd_nxt, or missing negotiated TSopt
+    __u64 unexpected; // non-ACK, bad ACK in SYN_RCVD, or ACK beyond snd_nxt
     __u64 build_errors;
     __u64 rst_sent;
-    __u64 reset_est;          // RSTs that removed an established (or closing) flow
-    __u64 recycled_est;       // new SYNs that replaced an established (or closing) flow
-    __u64 bad_len;            // IP / TCP lengths or options inconsistent with the frame: dropped
-    __u64 challenge_acks;     // ACKs sent for a SYN on an established flow or an RST off rcv_nxt (RFC 5961)
-    __u64 busy_drops;         // packets dropped due to per-flow trylock or BPF_NOEXIST contention
-    __u64 paws_drops;         // segments rejected by RFC 7323 PAWS check
-    __u64 responses_sent;     // single-segment responses sent (--tcp-respond)
-    __u64 bytes_sent;         // response payload bytes sent (--tcp-respond)
-    __u64 resp_too_large;     // responses suppressed because R + opts > peer MSS or frame > MTU
-    __u64 resp_retransmits;   // retransmissions of an unacknowledged response
-    __u64 vlan_mismatch;      // configured VID mismatch passed to the kernel
-    __u64 tunnel_unsupported; // recognized tunnel with unsupported outer headers
+    __u64 reset_est;           // RSTs that removed an established (or closing) flow
+    __u64 recycled_est;        // new SYNs that replaced an established (or closing) flow
+    __u64 bad_len;             // IP / TCP lengths or options inconsistent with the frame: dropped
+    __u64 challenge_acks;      // ACKs sent for a SYN on an established flow or an RST off rcv_nxt (RFC 5961)
+    __u64 busy_drops;          // packets dropped due to per-flow trylock or BPF_NOEXIST contention
+    __u64 paws_drops;          // segments rejected by RFC 7323 PAWS check
+    __u64 mtu_drops;           // SYNs for which tunnel headers leave less than the minimum MSS
+    __u64 ts_missing;          // segments missing a negotiated Timestamps option
+    __u64 responses_sent;      // single-segment responses sent (--tcp-respond)
+    __u64 bytes_sent;          // response payload bytes sent (--tcp-respond)
+    __u64 resp_too_large;      // responses suppressed because R + opts > peer MSS or frame > MTU
+    __u64 resp_retransmits;    // retransmissions of an unacknowledged response
+    __u64 resp_wnd_suppressed; // response retransmissions withheld because the peer window is too small
+    __u64 vlan_mismatch;       // configured VID mismatch passed to the kernel
+    __u64 tunnel_unsupported;  // recognized tunnel with unsupported outer headers
 };
 
 enum {
@@ -1646,12 +1649,14 @@ enum {
     TCP_SRV_B_STRAY = 13,
     TCP_SRV_B_UNEXPECTED = 14,
     TCP_SRV_B_RST_SENT = 15,
-    TCP_SRV_B_BAD_LEN = 16,
+    TCP_SRV_B_MTU_DROPS = 16,
     TCP_SRV_B_CHALLENGE_ACKS = 17,
     TCP_SRV_B_PAWS_DROPS = 18,
-    TCP_SRV_B_RESP_SENT = 19,
-    TCP_SRV_B_RESP_TOO_LARGE = 20,
-    TCP_SRV_B_RESP_RETRANSMITS = 21,
+    TCP_SRV_B_TS_MISSING = 19,
+    TCP_SRV_B_RESP_SENT = 20,
+    TCP_SRV_B_RESP_TOO_LARGE = 21,
+    TCP_SRV_B_RESP_RETRANSMITS = 22,
+    TCP_SRV_B_RESP_WND_SUPPRESSED = 23,
 
     TCP_SRV_S_ACCEPTED = 1U << TCP_SRV_B_ACCEPTED,
     TCP_SRV_S_DATA_SEGS = 1U << TCP_SRV_B_DATA_SEGS,
@@ -1669,18 +1674,21 @@ enum {
     TCP_SRV_S_STRAY = 1U << TCP_SRV_B_STRAY,
     TCP_SRV_S_UNEXPECTED = 1U << TCP_SRV_B_UNEXPECTED,
     TCP_SRV_S_RST_SENT = 1U << TCP_SRV_B_RST_SENT,
-    TCP_SRV_S_BAD_LEN = 1U << TCP_SRV_B_BAD_LEN,
+    TCP_SRV_S_MTU_DROPS = 1U << TCP_SRV_B_MTU_DROPS,
     TCP_SRV_S_CHALLENGE_ACKS = 1U << TCP_SRV_B_CHALLENGE_ACKS,
     TCP_SRV_S_PAWS_DROPS = 1U << TCP_SRV_B_PAWS_DROPS,
+    TCP_SRV_S_TS_MISSING = 1U << TCP_SRV_B_TS_MISSING,
     TCP_SRV_S_RESP_SENT = 1U << TCP_SRV_B_RESP_SENT,
     TCP_SRV_S_RESP_TOO_LARGE = 1U << TCP_SRV_B_RESP_TOO_LARGE,
     TCP_SRV_S_RESP_RETRANSMITS = 1U << TCP_SRV_B_RESP_RETRANSMITS,
+    TCP_SRV_S_RESP_WND_SUPPRESSED = 1U << TCP_SRV_B_RESP_WND_SUPPRESSED,
 };
 
 #define TCP_SRV_S_DATA_MASK (TCP_SRV_S_ACCEPTED | TCP_SRV_S_DATA_SEGS | TCP_SRV_S_ACKS_SENT)
 #define TCP_SRV_S_CTRL_MASK ((1U << 10) - 1 - TCP_SRV_S_DATA_MASK)
-#define TCP_SRV_S_ERR_MASK (((1U << 19) - 1) ^ ((1U << 10) - 1))
-#define TCP_SRV_S_RESP_MASK ((1U << 19) | (1U << 20) | (1U << 21))
+#define TCP_SRV_S_ERR_MASK ((TCP_SRV_S_RESP_SENT - 1) ^ (TCP_SRV_S_DUP_ACKS_SENT - 1))
+#define TCP_SRV_S_RESP_MASK                                                                                                        \
+    (TCP_SRV_S_RESP_SENT | TCP_SRV_S_RESP_TOO_LARGE | TCP_SRV_S_RESP_RETRANSMITS | TCP_SRV_S_RESP_WND_SUPPRESSED)
 
 // tcp_srv_decide and the helpers it calls, and tcp_srv_recycle, run with
 // f->busy held whenever xdp_rx_tcp_server found a flow (a pre-segment snapshot
@@ -1816,7 +1824,7 @@ static __always_inline enum tcp_srv_verdict tcp_srv_on_syn(const struct tcp_srv_
         return TCP_SRV_ABNORMAL_ACK;
     }
     if (!tcp_srv_clamp_mss(cfg, rep, l4_off, &d->mss)) {
-        d->stats |= TCP_SRV_S_BAD_LEN;
+        d->stats |= TCP_SRV_S_MTU_DROPS;
         return TCP_SRV_DROP;
     }
     if (f && f->state == TS_SYN_RCVD && f->rcv_nxt == seg->seq + 1) {
@@ -1859,7 +1867,7 @@ static __always_inline enum tcp_srv_verdict tcp_srv_check_ts(const struct tcp_sr
         return TCP_SRV_NEXT;
     if (!seg->opt_has_ts) {
         // RFC 7323 3.2: drop non-RST segment missing negotiated TSopt.
-        d->stats |= TCP_SRV_S_UNEXPECTED;
+        d->stats |= TCP_SRV_S_TS_MISSING;
         return TCP_SRV_DROP;
     }
     if ((__s32)(seg->opt_tsval - f->ts_recent) < 0 && (now <= f->last_ns || now - f->last_ns < TCP_SRV_PAWS_IDLE_NS)) {
@@ -2032,6 +2040,7 @@ static __always_inline enum tcp_srv_verdict tcp_srv_retrans_inflight(struct tcp_
 {
     if (tcp_srv_peer_wnd(f, seg) < f->resp_in_flight) {
         f->resp_wnd_blocked = 1;
+        d->stats |= TCP_SRV_S_RESP_WND_SUPPRESSED;
         return TCP_SRV_DROP;
     }
     f->resp_wnd_blocked = 0;
@@ -2051,6 +2060,7 @@ static __always_inline enum tcp_srv_verdict tcp_srv_in_order_fin_inflight(struct
     if (seg->payload_len > 0) {
         if (tcp_srv_peer_wnd(f, seg) < f->resp_in_flight) {
             f->resp_wnd_blocked = 1;
+            d->stats |= TCP_SRV_S_RESP_WND_SUPPRESSED;
             return TCP_SRV_DROP;
         }
         f->rcv_nxt += 1;
@@ -2474,9 +2484,10 @@ __noinline int tcp_srv_commit_stats(void)
         st->stray += (m >> TCP_SRV_B_STRAY) & 1;
         st->unexpected += (m >> TCP_SRV_B_UNEXPECTED) & 1;
         st->rst_sent += (m >> TCP_SRV_B_RST_SENT) & 1;
-        st->bad_len += (m >> TCP_SRV_B_BAD_LEN) & 1;
+        st->mtu_drops += (m >> TCP_SRV_B_MTU_DROPS) & 1;
         st->challenge_acks += (m >> TCP_SRV_B_CHALLENGE_ACKS) & 1;
         st->paws_drops += (m >> TCP_SRV_B_PAWS_DROPS) & 1;
+        st->ts_missing += (m >> TCP_SRV_B_TS_MISSING) & 1;
     }
     if (m & TCP_SRV_S_RESP_MASK) {
         if (m & TCP_SRV_S_RESP_SENT) {
@@ -2485,6 +2496,7 @@ __noinline int tcp_srv_commit_stats(void)
         }
         st->resp_too_large += (m >> TCP_SRV_B_RESP_TOO_LARGE) & 1;
         st->resp_retransmits += (m >> TCP_SRV_B_RESP_RETRANSMITS) & 1;
+        st->resp_wnd_suppressed += (m >> TCP_SRV_B_RESP_WND_SUPPRESSED) & 1;
     }
     return 0;
 }

@@ -28,8 +28,8 @@ The plugin supplies connection counts and byte targets.
 | `timestamps` | `false` | Offer TCP Timestamps and use them after negotiation |
 | `payload_pattern` | None | Repeated base64 pattern of at most 256 bytes |
 | `flow_variable_params` | None | SDK variant-level variable_params; vary the inner source IP of an explicit tcp_base per flow |
-| `connections` | omitted | Total TCP connection attempts across the 4 flow slots; `0` repeats until `--duration`, `--count`, or `--infinite` |
-| `cps` | `0` | Target initial TCP connection attempts/second (requires `connections`, rejects `--pps`; use `--count` or `--infinite` with this plugin) |
+| `connections` | omitted | Total TCP connection attempts across the 4 slots. With `0`, repeat until the frame limit, duration or a signal. Infinite mode requires `--infinite --count N` |
+| `cps` | `0` | Target initial TCP connection attempts per second. A positive value requires `connections` and either `--count N` or `--infinite --count N` (N sets the packet pool size in infinite mode) |
 | `port_reuse_delay_ms` | `60000` | Quarantine after DONE/FAILED (requires `connections`; 0 = default, explicit values >= `1000`) |
 
 Zero or omitted tuning fields use the defaults above.
@@ -40,12 +40,18 @@ Otherwise, the host resolves the route and neighbor for `dst_ip:tcp_port`.
 The sample UDP packet uses IPv4 only.
 For TCP over IPv6, supply an IPv6 `tcp_base` and keep the UDP addresses as IPv4.
 
-`--count N` limits total UDP and TCP frames sent by TX workers, including TCP control frames and retransmissions.
+Without `--infinite`, `--count N` limits the total UDP and TCP frames sent by TX workers, including TCP control frames and retransmissions.
 RX replies, idle iterations, and build failures do not consume the budget.
-All TCP flows completing first ends the run below N.
-At N, the sender skips drain and lingers for 2×RTO; unfinished flows produce a warning and exit 0 unless a flow failed.
-Duration and signals start TCP drain.
-This plugin includes packets, so choose count or duration, and supply PPS with duration.
+If all TCP flows finish first, the run ends below N.
+At the frame limit, the sender waits 2×RTO and warns if flows remain unfinished.
+A signal during this wait starts a FIN drain. A second signal during drain resets open flows with RST.
+These closing frames fall outside the limit.
+Unfinished flows alone do not change the exit status.
+A failed flow or a dropped streaming `--tcp-flow-report` record (`tcp.ringbuf_drops`) causes a nonzero exit.
+A duration timeout also starts a FIN drain.
+This plugin always includes UDP packets.
+Use `--count N` for a frame limit, `--duration D --pps P` for a timed run, or `--infinite --count N` to use N as the packet pool size.
+With a positive `cps`, choose one of the two forms that take `--count` because `--pps` is incompatible with `cps`.
 Weights do not guarantee actual frame or byte ratios.
 See the [mixed traffic guide](../../docs/ja/mixed_variants.md) for SDK JSON, tunnel limits, startup time, and RX diagnostics.
 

@@ -78,8 +78,10 @@ packet 側は有限の重み付き Diff プールを使うため、丸めも生�
 `flows[].bytes` は uint64 の十進文字列です。
 `"65536"` のように指定し、CLI の `1g` のような接尾辞は使えません。
 `"0"` は `--count`、`--duration`、または `--infinite` が必要な無制限フローです。
-フロー番号は TCP バリアント順、各 `flows` 配列順に割り当て、1 次元構成での送信元ポートは `tcp_port_base + フロー添字` (省略時の先頭は 10000) になります。
-`connections` を指定したバリアントは割り当てポート数ぶんのポート範囲を占有するため、後続バリアントの送信元ポートはその分ずれます (2 次元展開時は K 個の送信元 IP で割り当てポート範囲を共有し、`tcp_flow_map` の添字は `K×P` ぶん占有します)。
+TCP バリアント順に、`tcp_port_base` (既定 10000) から送信元ポートを割り当てます。
+1 次元グループの先頭ポートを `port_first` とすると、グループ内の添字 i の送信元ポートは `port_first + i` です。
+2 次元グループでは K 個の送信元 IP が P 個のポートを共有し、送信元 IP とポートの組が一意になります。
+次のグループの `flow_first` は K×P、`port_first` と外側 UDP のポート計算に使うオフセットは P だけ進みます。
 全グループ間でポートを共有せず、ポート範囲は 65535 以下に収めます。
 
 ## パケットの複数パラメータを sequential で変化させる
@@ -166,7 +168,8 @@ IPv4 オプション、IP 断片、上表以外の IPv6 拡張ヘッダは受理
 `kind` は `ipv4`、`ipv6`、`udp`、`gtpu` で、外側から内側の解析順に指定します。
 `ipv4_checksums` は外側 IPv4 ヘッダ先頭、`udp_checksums[].offset` は外側 UDP ヘッダ先頭です。
 外側 UDP の `mode: "zero"` は IPv4 だけ、IPv6 は `"lco"` が必須です。
-任意の `udp_source_port` は `base + フロー番号 % count` でフロー別のポートを固定します。
+`udp_source_port` を指定すると、外側 UDP の送信元ポートは `base + ((内側 TCP の送信元ポート - tcp_port_base) % count)` になります。
+2 次元グループで同じポートを共有する K 個のフローは、外側 UDP の送信元ポートも同じです。
 修正表の欠落や構造との不一致はエラーになります。
 具体的な修正表は [ひな型設計](design_tcp_flow_template.md#段階-2-の修正表) を参照してください。
 
@@ -174,17 +177,18 @@ RX は内側の IP、TCP ポートで照合し、外側 IP、MAC、VNI、GRE key
 送信と異なるトンネルや、カプセル化が外れた応答も受理します。
 ACK/RST は受信した外側ヘッダのスワップではなく、送信テンプレートから再構築します。
 トンネル内の ARP/ND はホストへ渡します。
-この対応範囲は混合モードのもので、`--tcp-server` のトンネル対応を意味しません。
+受信側の [`--tcp-server --tcp-tunnel`](tcp_stream.md) は、対応する対称トンネル 1 段の内側の宛先 IP とポートを `--tcp-listen` と照合し、受信したカプセル化を使って返信します。
 Linux 対向の例は [tcp-vxlan](../../examples/tcp-vxlan/README.md) と [tcp-tunnels](../../examples/tcp-tunnels/README.md) を参照してください。
 
 ## 終了条件と起動時間を確認する
 
-`--count N` は TX worker が送る packet と TCP のフレーム総数の上限です。
+`--infinite` を使わない場合、明示した `--count N` は TX worker が送る packet と TCP のフレーム総数の上限です。
 SYN、データ、FIN、再送、プローブ、RST を含み、idle、build 失敗、RX 側のその場応答 ACK/RST は含みません。
 全 TCP フローが先に完了すれば N 未満で終了します。
-上限に達すると drain を待たず、2×RTO の linger 後に終了します。
-未完了フローが残っている場合は `count reached before N flows completed` を Warn で出力し、失敗したフローも、最後の往復の前に相手が閉じたフローもなければ、終了コードは 0 です。
-予算が残っていないため RST は送らず、対向の未完了接続はタイムアウトで解消されます。
+上限に達すると、通常は drain に入らず 2×RTO だけ待って終了します。
+待機中にシグナルを受けると drain に移り、開いている接続を FIN で閉じます。drain 中にもう一度受けると RST を送ります。
+終了時に未完了フローが残っている場合は `count reached before N flows completed` を Warn で出力します。
+未完了の警告だけなら終了コードは 0 です。フローの失敗、短い応答や最終往復前の切断、`--tcp-flow-report` の逐次出力時の記録欠落 (`tcp.ringbuf_drops`) があれば非 0 になります。
 時間指定とシグナルによる終了では、従来どおりパケット送信を止めて TCP を drain します。
 この drain / abort で送る閉鎖用フレームは `--count` の制限に含めません。
 混合の `--count` の上限は 9223372036854775807 です。
@@ -210,7 +214,7 @@ Diff プール長は従来どおり `min(count, 131072 × worker 数)` で、列
 `--rx-device` と `--swap-resp` は混合モードでは使えません。
 宛先、接続数、バイト数、TCP 設定はプラグインから渡します。
 `window_segs`、`mss`、`rto_ms` の 0 は既定値 (32、自動、200 ms)、空の `ip_id` は `flow` を使います。
-`--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp` は responder 専用です。
+`--tcp-mss`、`--tcp-rto`、`--tcp-vlan-id`、`--tcp-vlan-pcp`、`--tcp-vlan-proto`、`--tcp-tunnel`、`--tcp-respond`、`--tcp-close-after`、`--tcp-respond-file` は `--tcp-server` 専用です。環境変数での指定にも同じ制限があります。
 window、MSS、RTO、IPv4 ID は各 TCP グループの設定、送信元ポート先頭は集合の `tcp_port_base` で指定します。
 
 起動時は基底 BPF をロードした後、プラグイン応答を検証し、混合専用の 4 プログラムを追加ロードします。

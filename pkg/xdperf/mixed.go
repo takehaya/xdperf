@@ -587,11 +587,11 @@ func tcpGroupGrid(group int, g *mixedGroup, ports int) ([]net.IP, error) {
 		return nil, nil
 	}
 	if rawCard, seq := tcpFlowParamRawCardinality(g.variant.Params); seq && rawCard > maxGridIPsPerGroup {
-		return nil, fmt.Errorf("TCP variant %d: 2D source IP range (%d) exceeds maximum %d source IPs per group", group, rawCard, maxGridIPsPerGroup)
+		return nil, fmt.Errorf("TCP group %d: 2D source IP range (%d) exceeds maximum %d source IPs per group", group, rawCard, maxGridIPsPerGroup)
 	}
 	distinctIPs, err := collectTCPGroupSourceIPs(g.variant, maxGridIPsPerGroup)
 	if err != nil {
-		return nil, fmt.Errorf("TCP variant %d: %w", group, err)
+		return nil, fmt.Errorf("TCP group %d: %w", group, err)
 	}
 	if len(distinctIPs) <= 1 {
 		return nil, nil
@@ -633,7 +633,7 @@ func fillGridPorts(grids []mixedGrid, remFlows uint64, unset int) error {
 				p = uint64(grids[group].wantPorts)
 			}
 			if p < 1 {
-				return fmt.Errorf("TCP variant %d: insufficient flow budget for %d source IPs", group, kIPs)
+				return fmt.Errorf("TCP group %d: insufficient flow budget for %d source IPs", group, kIPs)
 			}
 			grids[group].ports = uint32(p)
 			remFlows -= p * kIPs
