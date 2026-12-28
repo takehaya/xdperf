@@ -302,10 +302,15 @@ This split decides which groups expand in two dimensions. A group with K source 
 If the overall flow limit (2,097,152) further reduces the ports of the two-dimensional groups, the freed ports go only to the one-dimensional repeating groups.
 Each added port also needs one flow, so the two-dimensional split is recomputed to stay within the limit.
 Other two-dimensional groups do not get the freed ports, even if they are short of ports.
+Each extra port in a two-dimensional group needs one flow per source IP, so increasing its share can force another group to give up flows.
+XDPerf keeps the split because no setting specifies which group should give up flows.
 
 For example, with `port_base: 10000`, a group with 4 source IPs (`connections: 200000`) and a group with 256 source IPs (`connections: 0`) each get 27,768 of the 55,536 ports.
 The flow limit cuts the second group to 7,758 ports, and the difference of 20,010 ports stays unused.
-The first group has 111,072 combinations of source IP and port (4 × 27,768), so the remaining 88,928 connections reuse ports whose quarantine has ended.
+The first group has 111,072 distinct source IP and port pairs (4 × 27,768), so the remaining 88,928 attempts must reuse pairs after the quarantine set by `port_reuse_delay_ms`.
+
+When the flow limit leaves ports unused, XDPerf warns once for each two-dimensional group where `connections` exceeds the number of distinct source IP and port pairs.
+In this example, the warning for the first group reports 88,928 attempts that require reuse (`reuse_attempts`) and 20,010 unused ports (`idle_ports`).
 
 With `connections`, finished ports can be reused after a quarantine.
 `port_reuse_delay_ms` is 60000 ms when omitted or 0, and an explicit value must be at least 1000 ms.
