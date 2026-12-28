@@ -568,37 +568,106 @@ func TestPrepareMixed65536Flows(t *testing.T) {
 }
 
 func TestMixedPortHandOff(t *testing.T) {
+	warning := func(group int, connections uint64, tuples uint32, reuse uint64, idle, free int) observer.LoggedEntry {
+		return observer.LoggedEntry{
+			Entry: zapcore.Entry{Level: zap.WarnLevel, Message: "TCP flow cap leaves ports idle. Reusing a source IP and port pair requires waiting for port_reuse_delay_ms"},
+			Context: []zap.Field{
+				zap.Int("group", group), zap.Uint64("connections", connections),
+				zap.Uint32("unique_tuples", tuples), zap.Uint64("reuse_attempts", reuse),
+				zap.Int("idle_ports", idle), zap.Int("free_flows", free), zap.Int("max_flows", 2097152),
+			},
+		}
+	}
 	for _, tt := range []struct {
 		name     string
 		base     uint16
 		variants []guest.PacketVariant
 		ports    []uint32
+		flows    []uint32
+		idle     uint32
+		warnings []observer.LoggedEntry
 	}{
 		// 100000 connections need 25000 ports across four addresses.
-		{"finite grid", 10000, []guest.PacketVariant{tcpGridVariant(4, 100000), repeatingTCPVariant(0, "1")}, []uint32{25000, 30536}},
+		{
+			name: "finite grid", base: 10000,
+			variants: []guest.PacketVariant{tcpGridVariant(4, 100000), repeatingTCPVariant(0, "1")},
+			ports:    []uint32{25000, 30536}, flows: []uint32{100000, 30536},
+		},
 		// Of 20 ports, the grid needs ceil(9/4) = 3. Split the 17 left
 		// between two repeating groups, giving the first the odd port.
-		{"odd remainder", 65516, []guest.PacketVariant{repeatingTCPVariant(0, "1"), tcpGridVariant(4, 9), repeatingTCPVariant(0, "1")}, []uint32{9, 3, 8}},
-		{"finite recipient", 65516, []guest.PacketVariant{tcpGridVariant(4, 9), repeatingTCPVariant(7, "1"), repeatingTCPVariant(0, "1")}, []uint32{3, 7, 10}},
-		{"another grid", 65516, []guest.PacketVariant{tcpGridVariant(4, 12), tcpGridVariant(2, 0)}, []uint32{3, 17}},
+		{
+			name: "odd remainder", base: 65516,
+			variants: []guest.PacketVariant{repeatingTCPVariant(0, "1"), tcpGridVariant(4, 9), repeatingTCPVariant(0, "1")},
+			ports:    []uint32{9, 3, 8}, flows: []uint32{9, 12, 8},
+		},
+		{
+			name: "finite recipient", base: 65516,
+			variants: []guest.PacketVariant{tcpGridVariant(4, 9), repeatingTCPVariant(7, "1"), repeatingTCPVariant(0, "1")},
+			ports:    []uint32{3, 7, 10}, flows: []uint32{12, 7, 10},
+		},
+		{
+			name: "another grid", base: 65516,
+			variants: []guest.PacketVariant{tcpGridVariant(4, 12), tcpGridVariant(2, 0)},
+			ports:    []uint32{3, 17}, flows: []uint32{12, 34},
+		},
 		// The finite recipient only needs 30000 of the 55536 ports.
-		{"flow cap and finite recipient", 10000, []guest.PacketVariant{tcpGridVariant(256, 0), repeatingTCPVariant(30000, "1")}, []uint32{8074, 30000}},
+		{
+			name: "flow cap and finite recipient", base: 10000,
+			variants: []guest.PacketVariant{tcpGridVariant(256, 0), repeatingTCPVariant(30000, "1")},
+			ports:    []uint32{8074, 30000}, flows: []uint32{2066944, 30000}, idle: 17462,
+		},
+		// The tcp_stream example splits 55536 ports in half. The first grid
+		// keeps 4 * 27768 flows. The second fits (2097152 - 111072) / 256
+		// whole ports, leaving 32 flows and 55536 - 27768 - 7758 idle ports.
+		{
+			name: "flow cap leaves ports idle", base: 10000,
+			variants: []guest.PacketVariant{tcpGridVariant(4, 200000), tcpGridVariant(256, 0)},
+			ports:    []uint32{27768, 7758}, flows: []uint32{111072, 1986048}, idle: 20010,
+			warnings: []observer.LoggedEntry{warning(0, 200000, 111072, 88928, 20010, 32)},
+		},
+		{
+			name: "1D takes all freed ports", base: 10000,
+			variants: []guest.PacketVariant{tcpGridVariant(4, 200000), tcpGridVariant(256, 0), repeatingTCPVariant(0, "1")},
+			ports:    []uint32{18512, 7788, 29236}, flows: []uint32{74048, 1993728, 29236},
+		},
+		{
+			name: "both grids reuse tuples", base: 10000,
+			variants: []guest.PacketVariant{tcpGridVariant(64, 1200000), tcpGridVariant(256, 3600000)},
+			ports:    []uint32{16384, 4096}, flows: []uint32{1048576, 1048576}, idle: 35056,
+			warnings: []observer.LoggedEntry{
+				warning(0, 1200000, 1048576, 151424, 35056, 0),
+				warning(1, 3600000, 1048576, 2551424, 35056, 0),
+			},
+		},
+		{
+			name: "finite grid needs no reuse", base: 10000,
+			variants: []guest.PacketVariant{tcpGridVariant(4, 100000), tcpGridVariant(256, 0)},
+			ports:    []uint32{25000, 7801}, flows: []uint32{100000, 1997056}, idle: 22735,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			resp := mixedResponse()
 			resp.VariablePacketTemplate.TCPPortBase = tt.base
 			resp.VariablePacketTemplate.Variants = tt.variants
-			x := &Xdperf{cfg: mixedConfig(), Logger: zap.NewNop()}
+			core, logs := observer.New(zap.WarnLevel)
+			x := &Xdperf{cfg: mixedConfig(), Logger: zap.New(core)}
 			if err := x.prepareMixed(resp); err != nil {
 				t.Fatal(err)
 			}
+			checkLogs(t, logs.FilterFieldKey("idle_ports"), tt.warnings)
 			port, flow := uint32(tt.base), uint32(0)
 			for i, g := range x.mixed.groups {
 				if uint32(g.portFirst) != port || g.portCount != tt.ports[i] || g.flowFirst != flow {
 					t.Fatalf("group %d starts at port %d, flow %d with %d ports, want %d, %d, %d", i, g.portFirst, g.flowFirst, g.portCount, port, flow, tt.ports[i])
 				}
+				if g.flowCount != tt.flows[i] {
+					t.Fatalf("group %d: got %d flows, want %d", i, g.flowCount, tt.flows[i])
+				}
 				port += tt.ports[i]
-				flow += tt.ports[i] * g.gridIPs
+				flow += tt.flows[i]
+			}
+			if got := 65536 - port; got != tt.idle {
+				t.Fatalf("got %d idle ports, want %d", got, tt.idle)
 			}
 			if flow > 2097152 || port > 65536 || int(flow) != x.mixed.connections {
 				t.Fatalf("end port %d, flows %d, plan %d", port, flow, x.mixed.connections)

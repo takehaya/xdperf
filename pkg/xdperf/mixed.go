@@ -687,7 +687,31 @@ func (x *Xdperf) layoutMixedGroups(plan *mixedPlan, portBase int, alloc []int, g
 	plan.cps = uint32(min(sumCPS, math.MaxUint32))
 	plan.portReuseDelay = maxReuseDelay
 	plan.flows, plan.connections = int(slotCursor), int(flowCursor)
+	x.warnGridReuse(plan, 65536-portBase-portCursor)
 	return targets, exchange, nil
+}
+
+// A grid can need more ports even when the flow cap cut only another
+// grid's share. Count idle ports after the last hand-off to 1D groups.
+func (x *Xdperf) warnGridReuse(plan *mixedPlan, idlePorts int) {
+	if x.Logger == nil || idlePorts <= 0 {
+		return
+	}
+	for i := range plan.groups {
+		g := &plan.groups[i]
+		if g.gridIPs <= 1 || g.attempts <= uint64(g.flowCount) {
+			continue
+		}
+		x.Logger.Warn("TCP flow cap leaves ports idle. Reusing a source IP and port pair requires waiting for port_reuse_delay_ms",
+			zap.Int("group", i),
+			zap.Uint64("connections", g.attempts),
+			zap.Uint32("unique_tuples", g.flowCount),
+			zap.Uint64("reuse_attempts", g.attempts-uint64(g.flowCount)),
+			zap.Int("idle_ports", idlePorts),
+			zap.Int("free_flows", maxTCPFlows-plan.connections),
+			zap.Int("max_flows", maxTCPFlows),
+		)
+	}
 }
 
 func (x *Xdperf) placeMixedGroup(group int, g *mixedGroup, ports int, grid mixedGrid) {
