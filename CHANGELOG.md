@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.2](https://github.com/takehaya/xdperf/compare/v0.25.1...v0.25.2) (2026-12-28)
+
+
+### 🐛 Bug Fixes
+
+* **tcp:** warn when grids reuse tuples while ports sit idle ([#230](https://github.com/takehaya/xdperf/issues/230)) ([d8b0891](https://github.com/takehaya/xdperf/commit/d8b0891605ce5a18813031b4396c98b430750db3))
+
 ## [0.25.1](https://github.com/takehaya/xdperf/compare/v0.25.0...v0.25.1) (2026-12-27)
 
 
